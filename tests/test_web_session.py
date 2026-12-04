@@ -69,6 +69,9 @@ def test_who_switches_android_shelf_between_people(web, conn, cfg, clock):
     r = web.client.get("/android")
     assert "Приложение Марии" in r.text and "Приложение владельца" not in r.text
     assert web.client.get("/api/android/status").json()["apps"] == {"ru.guest.app": "queued"}
+    linked = web.client.get("/android?person=1")
+    assert "Приложение владельца" in linked.text and "Приложение Марии" not in linked.text
+    web.client.get("/android")  # переход с person действует в этой вкладке, cookie хранит прежний выбор
     assert web.client.post("/android/apps/ru.owner.app/remove").status_code == 404    # чужая полка — не его
     page = web.client.get("/?os=apple")                                       # Apple-раздел — полка Apple ID №1
     assert page.status_code == 200 and "owner@example" in page.text

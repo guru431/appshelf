@@ -112,7 +112,7 @@ class _Running:
     password: str = field(repr=False)
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple | None = None          # (intent, flow_id, info)
-    error: IpatoolError | None = None
+    error: tuple[type[IpatoolError], str, str] | None = None
 
 
 @dataclass
@@ -124,7 +124,19 @@ class _Finishing:
     code: bytes = field(repr=False)      # SHA-256 кода первого запроса
     done: threading.Event = field(default_factory=threading.Event)
     outcome: object = None               # что передал settle: у signin — (user_id, account_id)
-    error: IpatoolError | None = None
+    error: tuple[type[IpatoolError], str, str] | None = None
+
+
+def _rejection(error, *secrets) -> tuple[type[IpatoolError], str, str] | None:
+    if not isinstance(error, IpatoolError):
+        return None
+    code, message = error.error, error.message
+    for secret in filter(None, secrets):
+        if code == secret:
+            code = "error"
+        if secret in message:
+            message = "Apple отклонила вход"
+    return type(error), code, message
 
 
 class LoginFlow:
@@ -187,7 +199,7 @@ class LoginFlow:
             if not same or not other.done.wait(self.join_wait) or (other.result is None and other.error is None):
                 raise LoginInProgress()
             if other.error is not None:
-                raise LoginJoined(other.error)
+                raise LoginJoined(other.error[0](*other.error[1:]))
             return other.result
         p = None
         try:
@@ -205,7 +217,7 @@ class LoginFlow:
             p = pending
             mine.result = (intent, flow_id, None)
         except BaseException as e:
-            mine.error = e if isinstance(e, IpatoolError) else None
+            mine.error = _rejection(e, password)
             self.discard(intent)
             raise
         finally:
@@ -247,7 +259,7 @@ class LoginFlow:
             if other is None or not other.done.wait(self.join_wait):
                 raise LoginExpired()
             if other.error is not None:
-                raise LoginJoined(other.error)
+                raise LoginJoined(other.error[0](*other.error[1:]))
             if other.outcome is None:
                 raise LoginExpired()
             if not hmac.compare_digest(digest, other.code):
@@ -258,7 +270,7 @@ class LoginFlow:
                 raise LoginExpired()
             return p.intent, p.tool.login(p.intent.email, p.password, code)
         except BaseException as e:
-            mine.error = e if isinstance(e, IpatoolError) else None
+            mine.error = _rejection(e, p.password, code)
             self.discard(p.intent)
             self.settle(flow_id, None)
             raise

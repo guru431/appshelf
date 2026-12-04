@@ -53,6 +53,8 @@ google-play-protocol; форматы источников — `tests/data/*/READ
   `.venv/Scripts/python -m pytest -q tests/test_web_browser.py -m integration`.
 - Докачка, пауза и фоновая отправка APK (Windows, Chromium и локальный HTTP-сервер, без внешней сети):
   `.venv/Scripts/python -m pytest -q tests/test_upload_browser.py -m integration`.
+- Откат установки юнитов и публикация комплекта ipatool (локальные подмены Git Bash, без сервера):
+  `.venv/Scripts/python -m pytest -q tests/test_deploy.py -m integration`.
 - Выкладка: `bash deploy/deploy.sh` (куда — `.env`). Сборка ipatool — после выкладки, тоже со своей машины:
   `bash deploy/build-ipatool.sh` (Docker на сервере нет — сборка на хосте `APPSHELF_BUILD_SSH` из `.env`).
 - Запасная ссылка входа: `appshelf login-link --email <Apple ID>`, новый токен полки: `appshelf rotate-token --email

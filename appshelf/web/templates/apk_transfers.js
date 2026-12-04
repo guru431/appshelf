@@ -5,7 +5,7 @@
   if (!root.indexedDB || !root.crypto || !root.crypto.subtle) return;
   var currentUser = worker ? 0 : Number(document.currentScript.dataset.uploadUser || 0);
   if (!worker && !currentUser) return;
-  if (!worker) root.ApkUploads = true;
+  if (!worker) root.ApkUploads = {};
   var opened, registration, tray;
   var running = new Map(), controllers = new Map(), localFiles = new Map(), views = new Map(), intents = new Map();
   var trayItems = new Map(), pendingRows = new Map();
@@ -16,7 +16,7 @@
       request.onupgradeneeded = function () { request.result.createObjectStore('uploads', {keyPath: 'key'}); };
       request.onsuccess = function () { resolve(request.result); };
       request.onerror = function () { reject(request.error); };
-    });
+    }).catch(function (error) { opened = null; throw error; });
     return opened;
   }
   async function read(key) {
@@ -372,10 +372,14 @@
       }
       // Новая версия карточки продолжается только из её формы: каталог с открытым диалогом источника.
       item.link.textContent = 'Выбрать тот же файл для продолжения';
-      item.link.href = record.package ? record.target + '?person=' + currentUser + '#source-' + encodeURIComponent(record.package)
-        : record.target + '/add?person=' + currentUser + '#add-file';
+      item.link.href = resumeUrl(record.target, record.package);
       item.link.hidden = !!(record.blob || localFiles.has(record.key));
     });
+  }
+  function resumeUrl(target, packageName) {
+    var person = '?person=' + currentUser;
+    return packageName ? target + person + '#source-' + encodeURIComponent(packageName)
+      : target + '/add' + person + '#add-file';
   }
   async function renderPending() {
     // «Добавить»: загрузки на сервере, которых нет в лотке этого браузера (другое устройство, очищенные данные).
@@ -390,7 +394,7 @@
         return item && typeof item.id === 'string' && typeof item.filename === 'string' &&
           typeof item.updated_at === 'string' && Number.isFinite(item.received) && Number.isFinite(item.size);
       })) throw new Error('invalid pending uploads');
-      var local = new Set((await read()).filter(function (r) {
+      var local = new Set((await read().catch(function () { return []; })).filter(function (r) {
         return r.owner === currentUser && r.state !== 'done';
       }).map(function (r) { return r.session; }));
       items = value.uploads.filter(function (item) { return !local.has(item.id); });
@@ -431,7 +435,14 @@
         } catch (_) { error.textContent = 'Нет связи с сервером. Повторите отмену позже'; }
         button.disabled = false;
       };
-      body.append(title, meta, error); row.append(body, button); list.append(row); pendingRows.set(item.id, row);
+      body.append(title, meta);
+      if (item.mine) {
+        var resume = document.createElement('a');
+        resume.textContent = 'Выбрать тот же файл и продолжить';
+        resume.href = resumeUrl(item.public ? '/android/public' : '/android', item.package);
+        body.append(resume);
+      }
+      body.append(error); row.append(body, button); list.append(row); pendingRows.set(item.id, row);
     });
     section.hidden = !pendingRows.size;
   }
@@ -454,25 +465,38 @@
       box.querySelector('[data-upload-progress]').removeAttribute('value');
       box.querySelector('[data-upload-controls]').hidden = true;
       box.scrollIntoView({block: 'nearest'});
+      var storageFailed = false;
       try {
         if (!file.size || file.size > 1073741824) throw new Error('Выберите непустой APK до 1 ГБ');
         var api = new URL(form.dataset.uploadApi, location.origin); api.searchParams.set('person', currentUser);
         var hash = await fingerprint(file), packageName = form.dataset.uploadPackage || '';
         var key = currentUser + ':' + api.pathname + ':' + packageName + ':' + hash;
-        var record = await read(key);
+        var record;
+        try { record = await read(key); }
+        catch (error) { storageFailed = true; throw error; }
         if (!record || record.state === 'done') record = {key: key, clientId: random(), owner: currentUser,
           endpoint: api.pathname + api.search, package: packageName, target: form.dataset.uploadTarget,
           size: file.size, fingerprint: hash, filename: file.name, name: form.elements.name ? form.elements.name.value : '', loaded: 0};
         record.blob = file; record.state = 'uploading'; record.message = ''; record.updated = Date.now();
         try { await edit(key, function () { return record; }); }
-        catch (error) { record.blob = null; await edit(key, function () { return record; }); localFiles.set(key, file); }
+        catch (error) {
+          record.blob = null;
+          try { await edit(key, function () { return record; }); }
+          catch (failure) { storageFailed = true; throw failure; }
+          localFiles.set(key, file);
+        }
         views.set(key, {form: form, button: button, label: label, inputs: inputs});
         await refresh(key); await kick(key);
       } catch (error) {
         form.removeAttribute('aria-busy'); button.disabled = false;
         inputs.forEach(function (input) { input.element.disabled = input.disabled; });
+        if (storageFailed) {
+          if (root.ApkUploads.multipart) root.ApkUploads.multipart(form);
+          else HTMLFormElement.prototype.submit.call(form);
+          return;
+        }
         box.querySelector('[data-upload-status]').textContent = error.message || 'Не удалось подготовить докачку. Попробуйте другой браузер';
-        await renderTray();
+        await renderTray().catch(function () {});
       }
     });
   });

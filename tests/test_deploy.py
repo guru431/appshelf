@@ -38,16 +38,17 @@ def test_failed_health_rolls_back_even_when_diagnostics_fail(tmp_path):
     env = {**os.environ, "OLD": previous.as_posix(), "ENV_FILE": env_file.as_posix(), "R": tmp_path.as_posix()}
     stub = """
 rolled_back=0
+timeout() { shift 2; "$@"; }
 systemctl() {
   case "$1" in
     restart) [ "$rolled_back" = 1 ];;
+    stop) return 0;;
     status) return 3;;
     reset-failed) return 0;;
   esac
 }
 journalctl() { return 1; }
-restore_previous() { rolled_back=1; echo restored; }
-install_units() { echo units; }
+restore_release() { rolled_back=1; echo restored; echo units; }
 sudo() {
   if [ "$2" = www-data ]; then printf 200; else cat >/dev/null; fi
 }
@@ -64,6 +65,7 @@ def test_curl_receives_deadline_and_partial_response_is_not_success():
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     restart = re.search(r"(?ms)^restart_and_check\(\) \{.*?^\}", text).group()
     stub = """
+timeout() { shift 2; "$@"; }
 systemctl() { return 0; }
 sudo() {
   [[ "$*" == *"--max-time 0."* ]] || { printf 200; return 0; }
@@ -91,40 +93,50 @@ def test_failed_swap_puts_previous_code_back():
     # mv, упавший посреди подмены, оставлял на диске смесь нового и прежнего кода
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     swap = text.index('mv "$NEW/$p" "$R/$p"')
-    assert text.index("trap restore_previous ERR") < swap < text.index("trap - ERR")
+    assert text.index("trap on_exit EXIT") < text.index("\nrelease_pending=1\n") < swap
+    assert text.index("restore_release ||", text.index("on_exit()")) < text.index("reinstall_package ||")
 
 
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
-@pytest.mark.parametrize("env_lines, mounted, refused", [
-    (["APPSHELF_PUB=/mnt/share"], "/mnt/share", "APPSHELF_PUB"),
-    (["APPSHELF_PUB=/mnt/share"], "", "APPSHELF_PUB"),               # шара не смонтирована — видно по fstab
-    (["APPSHELF_PUB='/mnt/share/'"], "", "APPSHELF_PUB"),
-    (["APPSHELF_PUB=/mnt/share/appshelf"], "", None),
-    (["APPSHELF_BACKUP_DIR=/mnt/backup"], "/mnt/backup", "APPSHELF_BACKUP_DIR"),
-    (['APPSHELF_BACKUP_DIR="/mnt/backup"'], "", "APPSHELF_BACKUP_DIR"),
-    (["APPSHELF_PUB=/mnt/share/appshelf", "APPSHELF_BACKUP_DIR=/mnt/backup/appshelf"], "", None),
-    ([], "", None),
-])
-def test_install_refuses_mount_point_as_archive_or_backup_dir(tmp_path, env_lines, mounted, refused):
-    # пустая точка монтирования — тоже каталог: при отвалившейся шаре IPA или снимки базы легли бы на локальный диск,
-    # а проверка одним mountpoint пропускала неверную настройку, пока шара не смонтирована
+def test_install_refuses_mount_point_as_archive_or_backup_dir(tmp_path):
+    # Один интерпретатор Git Bash проверяет все варианты, включая ещё не смонтированные шары из fstab.
+    cases = [
+        (["APPSHELF_PUB=/mnt/mounted"], "/mnt/mounted", "APPSHELF_PUB"),
+        (["APPSHELF_PUB=/mnt/share"], "", "APPSHELF_PUB"),
+        (["APPSHELF_PUB='/mnt/share/'"], "", "APPSHELF_PUB"),
+        (["APPSHELF_PUB=/mnt/share/appshelf"], "", ""),
+        (["APPSHELF_BACKUP_DIR=/mnt/mounted"], "/mnt/mounted", "APPSHELF_BACKUP_DIR"),
+        (['APPSHELF_BACKUP_DIR="/mnt/backup"'], "", "APPSHELF_BACKUP_DIR"),
+        (["APPSHELF_PUB=/mnt/share/appshelf", "APPSHELF_BACKUP_DIR=/mnt/backup/appshelf"], "", ""),
+        ([], "", ""),
+    ]
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
-    check = text[text.index("# пустая точка монтирования"):text.index("if id -nG appshelf")]
-    env_file = tmp_path / "appshelf.env"
-    env_file.write_text("\n".join(["APPSHELF_OWNER=owner@example.test", *env_lines, ""]), encoding="utf-8")
-    wrapper = '''
-mountpoint() { [ "$1" = -q ] && [ -n "$MOCK_MOUNTED" ] && [ "${2%/}" = "$MOCK_MOUNTED" ]; }
-findmnt() { [ "$*" = "-rn --fstab -o TARGET" ] && printf '/\\n/boot\\n/mnt/share\\n/mnt/backup\\n'; }
-''' + check + "echo REACHED\n"
-    env = {**os.environ, "ENV_FILE": env_file.as_posix(), "MOCK_MOUNTED": mounted}
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper], env=env,
+    check = re.search(r"(?ms)^check_archive_mounts\(\) \{.*?^\}", text).group()
+    wrapper = check + r'''
+mountpoint() { [ "$1" = -q ] && [ -n "$mounted" ] && [ "${2%/}" = "$mounted" ]; }
+fstab=$'/\n/boot\n/mnt/share\n/mnt/backup'
+while [ "$#" -gt 0 ]; do
+  mounted=$2
+  if check_archive_mounts "$1" "$fstab" 2>"$3"; then echo ok; else echo refused; fi
+  shift 3
+done
+'''
+    args, diagnostics = [], []
+    for i, (lines, mounted, refused) in enumerate(cases):
+        env_file, err_file = tmp_path / f"case-{i}.env", tmp_path / f"case-{i}.err"
+        env_file.write_text("\n".join(["APPSHELF_OWNER=owner@example.test", *lines, ""]), encoding="utf-8")
+        args.extend((env_file.as_posix(), mounted, err_file.as_posix()))
+        diagnostics.append((err_file, refused))
+    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper, "check", *args],
                             capture_output=True, text=True, encoding="utf-8", timeout=5)
-    if refused:
-        assert result.returncode == 1 and f"ОШИБКА: {refused}=" in result.stderr
-        assert "REACHED" not in result.stdout
-    else:
-        assert result.returncode == 0, result.stderr
-        assert "REACHED" in result.stdout
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["refused" if refused else "ok" for _, refused in diagnostics]
+    for err_file, refused in diagnostics:
+        log = err_file.read_text(encoding="utf-8")
+        if refused:
+            assert f"ОШИБКА: {refused}=" in log
+        else:
+            assert not log
 
 
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
@@ -252,7 +264,7 @@ def test_package_flag_covers_every_failed_exit():
     armed = text.index("\npackage_pending=1\n")
     assert text.index("trap on_exit EXIT") < armed < text.index('"${NEW}[fourpda]"')
     success = text.index("if restart_and_check; then\n")
-    assert text.index("  package_pending=0\n", success) < text.index("  exit 0\n", success)
+    assert text.index("    package_pending=0\n", success) < text.index("    exit 0\n", success)
     # ручной откат: прежний пакет — из $OLD, пока прежний код ещё там (build/ остаётся в $OLD, не в $R)
     hint = text.index("Автооткат невозможен")
     assert text.index("--force-reinstall $OLD", hint) < text.index("mv $OLD/\\$p $R/", hint)
@@ -302,8 +314,8 @@ def test_failed_healthcheck_rolls_back_to_previous_code():
     text, _ = install_rollback_check()
     failed = text.index("не ответил 200 на /healthz")
     check = text.index("<<'PY'", failed)
-    back = text.index("  restore_previous\n", check)
-    assert check < back < text.index("  install_units\n", back) < text.index("restart_and_check", back)
+    back = text.index("  if ! restore_release;", check)
+    assert check < back < text.index("restart_and_check", back)
 
 
 def test_build_refuses_host_without_machine_id():
@@ -337,7 +349,7 @@ def test_ipatool_source_hash_matches_between_build_and_deploy():
     build = (DEPLOY / "build-ipatool.sh").read_text(encoding="utf-8")
     assert SRC_HASH in install and SRC_HASH.replace("$R", "$D") in docker
     assert '"$OUT.src-sha256"' in docker
-    assert '"$R/bin/ipatool.src-sha256"' in install and '"$R/bin/ipatool.src-sha256"' in build
+    assert '"$IPATOOL_BIN/ipatool.src-sha256"' in install and '"$T/ipatool.src-sha256"' in build
     # порядок файлов в глобе — побайтно, как sorted() в integrity.builds, при любой локали сервера и хоста сборки
     assert "\nexport LC_COLLATE=C" in install and "\nexport LC_COLLATE=C" in docker
 
@@ -426,7 +438,7 @@ def test_ipatool_built_from_deployed_sources_and_checked_on_server_before_swap()
     # библиотеки проверяются на сервере (на хосте сборки они свои), и до замены рабочего бинарника
     build = (DEPLOY / "build-ipatool.sh").read_text(encoding="utf-8")
     assert '"tar -C $R -cf - ipatool"' in build
-    swap = build.index('mv -f "$T/ipatool" "$R/bin/ipatool"')
+    swap = build.index('mv -Tf -- "$B/.current.new" "$B/current"')
     assert build.index('ldd "$T/ipatool"') < swap and build.index('"$T/ipatool" > /dev/null') < swap
 
 
@@ -453,18 +465,18 @@ def test_auth_cache_is_beside_binary_and_root_owned():
     main = (DEPLOY.parent / "ipatool" / "auth" / "main.go").read_text(encoding="utf-8")
     assert 'filepath.Join(filepath.Dir(exe),"ipatool-auth-cache")' in main and '"data"' not in main
     script = server_script()
-    assert 'C="$R/bin/ipatool-auth-cache"' in script and "data/cache" not in script
+    assert 'S="$T/ipatool-auth-cache"' in script and "data/cache" not in script
     prepare = script.index('sudo -u appshelf env XDG_CACHE_HOME="$S" "$T/ipatool-auth" --prepare')
     owned = script.index('sudo chown -R root:root "$S"', prepare)
     links = script.index("-links +1", owned)
     readable = script.index('sudo chmod -R u=rwX,go=rX "$S"', links)
-    assert readable < script.index('sudo mv "$S" "$C"') < script.index('mv -f "$T/ipatool-auth" "$R/bin/ipatool-auth"')
+    assert readable < script.index('sudo mv -T -- "$T" "$G"') < script.index('mv -Tf -- "$B/.current.new" "$B/current"')
 
 
 def test_build_leaves_no_preparing_helper_copy():
     script = server_script()
-    assert ".ipatool-auth-preparing" not in script.replace('rm -rf "$T" "$S" "$R/bin/.ipatool-auth-preparing"', "")
-    assert 'trap "sudo rm -rf $T $S" EXIT' in script
+    assert script.count(".ipatool-auth-preparing") == 1
+    assert 'trap "sudo rm -rf -- $T $B/.current.new" EXIT' in script
 
 
 def test_web_unit_sets_tmpdir():
@@ -523,3 +535,98 @@ def test_install_upgrades_dependencies_like_ci():
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     deps = next(line for line in text.splitlines() if '"${NEW}[fourpda]"' in line)
     assert "--upgrade --upgrade-strategy eager" in deps
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+def test_unit_install_failure_restores_old_code_cli_and_unit_files(tmp_path):
+    text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    lifecycle = re.search(r"(?ms)^on_exit\(\) \{.*?^\}", text).group()
+    swap = text[text.index("restore_previous()"):text.index("configure_backup()")]
+    swap = swap.replace("UNIT_DIR=/etc/systemd/system", 'UNIT_DIR="$MOCK_UNITS"')
+    root = tmp_path / "live"
+    new, old, units = root / ".incoming", root / ".previous", tmp_path / "units"
+    for folder in (root, new, old, units, new / "deploy"):
+        folder.mkdir()
+    for folder, version in ((root, "old"), (new, "new")):
+        (folder / "pyproject.toml").write_text(version)
+    for name in ("web.service", "nightly.service"):
+        (units / f"appshelf-{name}").write_text("installed old " + name)
+        (new / "deploy" / f"appshelf-{name}").write_text("new " + name)
+    script = r"""
+PARTS=(pyproject.toml deploy)
+nightly_timer=0 package_pending=1 units_pending=0 backup_timer_pending=0 release_pending=0
+reinstall_package() { printf 'CLI: %s\n' "$(< "$R/pyproject.toml")"; }
+systemctl() { printf '%s\n' "$*"; }
+install() {
+  if [[ "$3" == *nightly.service ]]; then return 2; fi
+  command install "$@"
+}
+""" + lifecycle + "\ntrap on_exit EXIT\n" + swap
+    env = {**os.environ, "R": root.as_posix(), "NEW": new.as_posix(), "OLD": old.as_posix(),
+           "MOCK_UNITS": units.as_posix()}
+    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script], env=env, capture_output=True, timeout=10)
+    assert result.returncode != 0 and b"CLI: old" in result.stdout and b"daemon-reload" in result.stdout
+    assert (root / "pyproject.toml").read_text() == "old"
+    assert not (root / "deploy").exists()
+    assert (units / "appshelf-web.service").read_text() == "installed old web.service"
+    assert (units / "appshelf-nightly.service").read_text() == "installed old nightly.service"
+
+
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+def test_restart_socket_wait_consumes_health_budget():
+    text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    restart = re.search(r"(?ms)^restart_and_check\(\) \{.*?^\}", text).group().replace("10000000", "200000")
+    stub = """
+timeout() {
+  [[ "$1 $2 $3 $4 $5" == '--signal=KILL 0.200000 systemctl restart appshelf-web' ]] || return 2
+  command timeout "$1" "$2" sleep 3
+}
+sudo() { echo 'unexpected health probe'; printf 200; }
+"""
+    result = subprocess.run([BASH, "-c", stub + restart + "\nrestart_and_check"], capture_output=True, timeout=4)
+    assert result.returncode != 0
+    assert b"unexpected health probe" not in result.stdout
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_ipatool_publishes_all_release_files_at_once(tmp_path, interrupt):
+    text = server_script()
+    publish = text[text.index('  sudo install -d -o root -g root -m 0755 "$B/releases"'):
+                   text.index('  echo "OK: $B/current/ipatool"')]
+    stage, previous = tmp_path / ".incoming", tmp_path / "releases" / "release.old"
+    contents = ("ipatool", "ipatool-auth", "ipatool.src-sha256", "ipatool-auth.src-sha256",
+                "ipatool-auth-cache/assets")
+    for folder, version in ((stage, "new"), (previous, "old")):
+        (folder / "ipatool-auth-cache").mkdir(parents=True)
+        for file in contents:
+            (folder / file).write_text(version)
+    current = tmp_path / "current"
+    if os.name == "nt":
+        # MSYS ln creates a copy by default. Model the link itself with a file on Windows.
+        current.write_text("releases/release.old")
+    else:
+        current.symlink_to("releases/release.old", target_is_directory=True)
+    wrapper = r'''
+sudo() {
+  case "$1" in
+    install) mkdir -p "${!#}";;
+    sync) return 0;;
+    ln)
+      if [ "$MOCK_WINDOWS" = 1 ]; then printf '%s' "$4" > "$5"; else command "$@"; fi ;;
+    mv)
+      if [ "$2" = "-Tf" ] && [ "$MOCK_INTERRUPT" = 1 ]; then return 75; fi
+      command "$@" ;;
+    *) command "$@" ;;
+  esac
+}
+'''.lstrip() + publish
+    env = {**os.environ, "B": tmp_path.as_posix(), "T": stage.as_posix(),
+           "MOCK_WINDOWS": str(int(os.name == "nt")), "MOCK_INTERRUPT": str(int(interrupt))}
+    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper], env=env, capture_output=True, timeout=10)
+    assert result.returncode == (75 if interrupt else 0), result.stderr
+    target = tmp_path / (current.read_text() if os.name == "nt" else os.readlink(current))
+    assert [(target / file).read_text() for file in contents] == ["old" if interrupt else "new"] * len(contents)
+    assert [(previous / file).read_text() for file in contents] == ["old"] * len(contents)

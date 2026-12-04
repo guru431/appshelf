@@ -417,6 +417,10 @@ def test_restore_set_detects_source_drift_and_resumes_with_verified_files(monkey
     version, token = cli_shelf(cfg, clock, tmp_path)
     out = tmp_path / "set"
     args = ["restore-set", "--out", str(out)]
+    assert cli.main([*args, "--estimate"]) == 0
+    initial = capsys.readouterr().out
+    assert "Файлов: 4" in initial and "пригодная копия: 0" in initial and token not in initial
+    assert not out.exists() and not (tmp_path / ".set.appshelf-partial").exists()
     original = integrity.shutil.copyfile
     with closing(store.connect(cfg.db)) as c:
         digest = c.execute("SELECT sha256 FROM versions").fetchone()[0]
@@ -432,6 +436,9 @@ def test_restore_set_detects_source_drift_and_resumes_with_verified_files(monkey
         assert "архив изменился во время копирования" in capsys.readouterr().err
         c.execute("UPDATE versions SET sha256=?", (digest,))
 
+    assert cli.main([*args, "--estimate"]) == 0
+    reusable = sum(f.stat().st_size for f in version.iterdir())
+    assert f"пригодная копия: {reusable} байт" in capsys.readouterr().out
     copied = []
 
     def record(src, dest):

@@ -3,13 +3,16 @@
 Upstream и закреплённый коммит — `UPSTREAM`. Наши изменения — `patches/NN-*.patch`, применяются по
 порядку (`git apply`). Собирает `deploy/build-ipatool.sh` с машины разработчика: выложенные на сервер
 `UPSTREAM` и патчи — в одноразовом контейнере `debian:trixie` на хосте с Docker (`APPSHELF_BUILD_SSH` в `.env`,
-не задан — на самом сервере). Результат — `/var/_sh/appshelf/bin/ipatool` (root) и рядом `ipatool.src-sha256` —
+не задан — на самом сервере). Результат — `/var/_sh/appshelf/bin/current/ipatool` (root) и рядом `ipatool.src-sha256` —
 сумма `UPSTREAM` и патчей: `deploy/install.sh` сверяет её с выложенными и при расхождении просит пересборку.
 
-Вход в Apple (патч 11) выполняет `bin/ipatool-auth`: закреплённый в `auth/UPSTREAM` Go-ipatool и адаптер
-`auth/*.go`, собранный тем же скриптом (отпечаток — `bin/ipatool-auth.src-sha256`, сумма `auth/UPSTREAM` и
-`auth/*.go`), и его кэш библиотек `bin/ipatool-auth-cache`. Устройство — [auth/README.md](auth/README.md).
+Вход в Apple (патч 11) выполняет `bin/current/ipatool-auth`: закреплённый в `auth/UPSTREAM` Go-ipatool и адаптер
+`auth/*.go`, собранный тем же скриптом (отпечаток — `bin/current/ipatool-auth.src-sha256`, сумма `auth/UPSTREAM` и
+`auth/*.go`), и его кэш библиотек `bin/current/ipatool-auth-cache`. Устройство — [auth/README.md](auth/README.md).
 Сборку обоих и их возраст показывает и `appshelf check` на сервере.
+На сервере `bin/current` указывает на целый выпуск под `bin/releases/`. Установщик переключает указатель
+после подготовки кэша и проверки обоих бинарников. Старые выпуски остаются на диске для процессов, уже
+запущенных из них. Служба до первой такой сборки умеет запускать прежний `bin/ipatool`.
 
 | Патч | Что меняет |
 |---|---|
@@ -82,6 +85,6 @@ Upstream и закреплённый коммит — `UPSTREAM`. Наши из�
 2. Новый коммит — в `auth/UPSTREAM`; правки адаптера — в `auth/*.go`. Офлайн-проверка — сборка:
    `deploy/build-ipatool-docker.sh` гоняет `go test` адаптера и собирает бинарник.
 3. Выкладка (`deploy/deploy.sh`), сборка (`deploy/build-ipatool.sh`: новый `--prepare` пополнит
-   `bin/ipatool-auth-cache`), затем живой вход в панели (или консольный — README, «Вход и участники») и
+   `bin/current/ipatool-auth-cache`), затем живой вход в панели (или консольный — README, «Вход и участники») и
    `auth info` / `list-purchases` / `list-versions` и полное скачивание IPA от `appshelf`
    с полученной сессией. Успешное чтение покупок само по себе не проверяет скачивание.

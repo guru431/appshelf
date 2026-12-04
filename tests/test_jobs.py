@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import os
 import plistlib
 import socket
@@ -1092,3 +1093,58 @@ def test_move_merges_versions_left_in_old_shelf(ctx, cfg, conn, clock):
     assert sorted(p.name for p in (cfg.archive / new).iterdir()) == ["7-1.0", "9-1.0"]
     assert not (cfg.archive / petr.shelf).exists()
     assert f"/d/{new}/9-1.0/".encode() in (cfg.archive / new / "9-1.0" / "manifest.plist").read_bytes()
+
+
+@pytest.mark.parametrize("good_in_new", [False, True])
+def test_move_resolves_same_name_using_snapshot(cfg, conn, clock, good_in_new):
+    acct = member(conn, clock)
+    seed_app(conn, cfg, clock, app_id=7, versions=("1.0",), make_dirs=False, acct=acct)
+    new = "ab" * 16
+    people.set_shelf_next(conn, acct.id, new)
+    old_dir = shelf_with_version(cfg, acct.shelf)
+    new_dir = shelf_with_version(cfg, new)
+    for folder in (old_dir, new_dir):
+        (folder / "icon.png").write_bytes(ipa.placeholder_png())
+    wrong = old_dir if good_in_new else new_dir
+    (wrong / "app.ipa").write_bytes(b"bad")
+    conn.execute("UPDATE versions SET size=?, sha256=? WHERE account_id=?",
+                 (3, hashlib.sha256(b"ipa").hexdigest(), acct.id))
+
+    jobs.move_shelf(cfg, conn, acct)
+
+    live = people.get_account(conn, acct.id)
+    assert (live.shelf, live.shelf_next) == (new, "")
+    assert not old_dir.parent.exists()
+    assert (new_dir / "app.ipa").read_bytes() == b"ipa"
+    assert f"/d/{new}/".encode() in (new_dir / "manifest.plist").read_bytes()
+
+
+def test_move_keeps_pending_if_old_root_survives_and_redacts_errors(cfg, conn, clock, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from appshelf import cli
+
+    acct = member(conn, clock)
+    new = "ab" * 16
+    people.set_shelf_next(conn, acct.id, new)
+    old_dir = shelf_with_version(cfg, acct.shelf)
+    (cfg.archive / new).mkdir()
+    (old_dir.parent / "unexpected.ipa").write_bytes(b"keep")
+    args = SimpleNamespace(public=False, android=False)
+    assert cli.rotate_token(cfg, conn, args, acct) == 1
+    assert people.get_account(conn, acct.id).shelf_next == new
+    assert (old_dir.parent / "unexpected.ipa").is_file()
+    (old_dir.parent / "unexpected.ipa").unlink()
+    (cfg.archive / new).rename(cfg.archive / "elsewhere")
+    real_replace = os.replace
+
+    def denied(src, dst):
+        if src == old_dir.parent:
+            raise OSError(errno.EACCES, "denied", str(src), None, str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", denied)
+    assert cli.rotate_token(cfg, conn, args, acct) == 1
+    jobs.move_shelves(cfg, conn)
+    log = capsys.readouterr().err
+    assert "EACCES" in log and "ENOTEMPTY" in log
+    assert acct.shelf not in log and new not in log

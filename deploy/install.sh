@@ -19,14 +19,26 @@ if ! grep -qE "^APPSHELF_OWNER=.+" "$ENV_FILE"; then
 fi
 # пустая точка монтирования — тоже каталог: при несмонтированной шаре IPA и снимки базы легли бы на локальный диск.
 # Сверка и с fstab: пока шара не смонтирована, mountpoint неверную настройку не видит.
-FSTAB="$(findmnt -rn --fstab -o TARGET || true)"
-for var in APPSHELF_PUB APPSHELF_BACKUP_DIR; do
-  dir="$(sed -n "s/^$var=//p" "$ENV_FILE" | tail -n 1 | tr -d "\"'")"
-  if [ -n "$dir" ] && { mountpoint -q "$dir" || grep -qxF -- "${dir%/}" <<< "$FSTAB"; }; then
-    echo "ОШИБКА: $var=$dir — сама точка монтирования; нужен подкаталог внутри шары (README, «Что и где»)" >&2
-    exit 1
-  fi
-done
+check_archive_mounts() {
+  local env_file="$1" fstab="$2" line var dir
+  local -A archive_paths=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      APPSHELF_PUB=*|APPSHELF_BACKUP_DIR=*) archive_paths["${line%%=*}"]="${line#*=}";;
+    esac
+  done < "$env_file"
+  for var in APPSHELF_PUB APPSHELF_BACKUP_DIR; do
+    dir="${archive_paths[$var]:-}"
+    dir="${dir//\"/}"
+    dir="${dir//\'/}"
+    if [ -n "$dir" ] && { mountpoint -q "$dir" || [[ $'\n'$fstab$'\n' == *$'\n'"${dir%/}"$'\n'* ]]; }; then
+      echo "ОШИБКА: $var=$dir — сама точка монтирования; нужен подкаталог внутри шары (README, «Что и где»)" >&2
+      return 1
+    fi
+  done
+}
+check_archive_mounts "$ENV_FILE" "$(findmnt -rn --fstab -o TARGET || true)"
 if id -nG appshelf | tr ' ' '\n' | grep -qx "$GROUP"; then
   echo "ОШИБКА: appshelf входит в группу кода $GROUP — APPSHELF_CODE_GROUP в .env должна быть другой" >&2
   exit 1
@@ -45,6 +57,9 @@ fi
 # CLI appshelf (login-link, check, backup) работает пакетом из site-packages, службы — кодом из $R. Пакет ставится до
 # подмены кода; не удалась выкладка — при выходе он снова ставится из $R (после отката там прежний код).
 package_pending=0
+release_pending=0
+units_pending=0
+backup_timer_pending=0
 reinstall_package() {  # из копии: в исходном каталоге pip оставляет build/ и appshelf.egg-info
   local src rc
   src="$(mktemp -d)" || return 1
@@ -55,6 +70,9 @@ reinstall_package() {  # из копии: в исходном каталоге p
   return "$rc"
 }
 on_exit() {
+  if [ "${release_pending:-0}" = 1 ]; then
+    restore_release || echo "ОШИБКА: откат завершился не полностью — прежние файлы в $OLD" >&2
+  fi
   if [ "$package_pending" = 1 ] && [ -e "$R/pyproject.toml" ]; then
     reinstall_package || echo "ВНИМАНИЕ: пакет appshelf в .venv (CLI) не совпадает с кодом $R — поставить его заново" >&2
   fi
@@ -94,30 +112,71 @@ package_pending=1
 rm -rf "$OLD"
 install -d -o root -g root -m 0700 "$OLD"
 restore_previous() {
-  for p in "${PARTS[@]}"; do if [ -e "$OLD/$p" ]; then rm -rf -- "${R:?}/${p:?}"; mv "$OLD/$p" "$R/$p"; fi; done
+  for p in "${PARTS[@]}"; do
+    if [ -e "$OLD/$p" ]; then
+      rm -rf -- "${R:?}/${p:?}" && mv "$OLD/$p" "$R/$p" || return 1
+    elif [ -n "${NEW:-}" ] && [ ! -e "$NEW/$p" ]; then
+      rm -rf -- "${R:?}/${p:?}" || return 1  # этой части до выкладки не было
+    fi
+  done
+}
+UNIT_DIR=/etc/systemd/system
+UNITS=(appshelf-web.service appshelf-nightly.service appshelf-nightly.timer appshelf-backup.service appshelf-backup.timer)
+restore_release() {
+  local u rc=0
+  release_pending=0
+  restore_previous || rc=1
+  if [ "$backup_timer_pending" = 1 ] && [ "$backup_enabled" = 0 ]; then
+    systemctl disable --quiet appshelf-backup.timer || rc=1
+  fi
+  if [ "$units_pending" = 1 ]; then
+    for u in "${UNITS[@]}"; do
+      if [ -e "$OLD/units/$u" ] || [ -L "$OLD/units/$u" ]; then
+        cp -a --remove-destination "$OLD/units/$u" "$UNIT_DIR/$u" || rc=1
+      else
+        rm -f -- "$UNIT_DIR/$u" || rc=1
+      fi
+    done
+    systemctl daemon-reload || rc=1
+  fi
+  if [ "$backup_timer_pending" = 1 ]; then
+    if [ "$backup_enabled" = 1 ]; then systemctl enable --quiet appshelf-backup.timer || rc=1; fi
+    systemctl "$backup_action" appshelf-backup.timer || rc=1
+  fi
+  return "$rc"
 }
 install_units() {
-  for u in appshelf-web.service appshelf-nightly.service appshelf-nightly.timer appshelf-backup.service appshelf-backup.timer; do
-    install -m 0644 "$R/deploy/$u" "/etc/systemd/system/$u"
+  local u
+  for u in "${UNITS[@]}"; do
+    install -m 0644 "$R/deploy/$u" "$UNIT_DIR/$u" || return 1
   done
   systemctl daemon-reload
 }
-# сбой посреди подмены — прежние части на место: иначе на диске смесь нового и прежнего кода
-trap restore_previous ERR
-for p in "${PARTS[@]}"; do  # убранные из репозитория файлы уходят вместе с прежним каталогом
+mkdir "$OLD/units"
+for u in "${UNITS[@]}"; do
+  if [ -e "$UNIT_DIR/$u" ] || [ -L "$UNIT_DIR/$u" ]; then cp -a "$UNIT_DIR/$u" "$OLD/units/"; fi
+done
+# Сбой подмены или установки юнитов возвращает прежние файлы до переустановки CLI в on_exit.
+release_pending=1
+for p in "${PARTS[@]}"; do
   if [ -e "$R/$p" ]; then mv "$R/$p" "$OLD/"; fi
   mv "$NEW/$p" "$R/$p"
 done
-trap - ERR
-rm -rf "$NEW"
-
+units_pending=1
 install_units
-# ночной снимок базы — когда задан его каталог (README «Резервная копия»)
-if grep -qE "^APPSHELF_BACKUP_DIR=.+" "$ENV_FILE"; then
-  systemctl enable --quiet --now appshelf-backup.timer
-else
-  systemctl disable --quiet --now appshelf-backup.timer 2>/dev/null || true
-fi
+
+configure_backup() {
+  backup_enabled=0
+  backup_action=stop
+  if systemctl is-enabled --quiet appshelf-backup.timer; then backup_enabled=1; fi
+  if systemctl is-active --quiet appshelf-backup.timer; then backup_action=start; fi
+  backup_timer_pending=1
+  if grep -qE "^APPSHELF_BACKUP_DIR=.+" "$ENV_FILE"; then
+    systemctl enable --quiet --now appshelf-backup.timer
+  elif [ "$backup_enabled" = 1 ] || [ "$backup_action" = start ]; then
+    systemctl disable --quiet --now appshelf-backup.timer
+  fi
+}
 # spec 2026-10-08 §6: HOME ipatool на каждый Apple ID; 2026-10-28 §6.4: мастер-токены Google Play
 install -d -o appshelf -g appshelf -m 0700 /etc/appshelf/accounts /etc/appshelf/google /etc/appshelf/fourpda /var/lib/appshelf/locks
 install -d -o appshelf -g appshelf -m 0700 /var/lib/appshelf/tmp    # TMPDIR appshelf-web: загрузки APK
@@ -130,45 +189,59 @@ fi
 rm -f /var/lib/appshelf/web-auth /var/lib/appshelf/ipatool.lock
 
 # bin/ipatool собран из выложенных UPSTREAM и патчей? Сборка — отдельно: Docker, минуты
+IPATOOL_BIN="$R/bin"
+if [ -L "$IPATOOL_BIN/current" ]; then IPATOOL_BIN="$(readlink -f "$IPATOOL_BIN/current")"; fi
 want="$(cat "$R/ipatool/UPSTREAM" "$R"/ipatool/patches/*.patch | sha256sum | cut -d' ' -f1)"
-if [ ! -f "$R/bin/ipatool" ] || [ ! -x "$R/bin/ipatool" ] ||
-   [ "$want" != "$(cat "$R/bin/ipatool.src-sha256" 2>/dev/null || true)" ]; then
+if [ ! -f "$IPATOOL_BIN/ipatool" ] || [ ! -x "$IPATOOL_BIN/ipatool" ] ||
+   [ "$want" != "$(cat "$IPATOOL_BIN/ipatool.src-sha256" 2>/dev/null || true)" ]; then
   echo "ВНИМАНИЕ: bin/ipatool собран не из выложенных ipatool/UPSTREAM и патчей — нужна пересборка:" >&2
   echo "  на своей машине: bash deploy/build-ipatool.sh" >&2
 fi
 want_auth="$(cat "$R/ipatool/auth/UPSTREAM" "$R"/ipatool/auth/*.go | sha256sum | cut -d' ' -f1)"
-if [ ! -f "$R/bin/ipatool-auth" ] || [ ! -x "$R/bin/ipatool-auth" ] ||
-   [ "$want_auth" != "$(cat "$R/bin/ipatool-auth.src-sha256" 2>/dev/null || true)" ]; then
+if [ ! -f "$IPATOOL_BIN/ipatool-auth" ] || [ ! -x "$IPATOOL_BIN/ipatool-auth" ] ||
+   [ "$want_auth" != "$(cat "$IPATOOL_BIN/ipatool-auth.src-sha256" 2>/dev/null || true)" ]; then
   echo "ВНИМАНИЕ: native-клиент входа требует сборки: bash deploy/build-ipatool.sh" >&2
 fi
 
 restart_and_check() {
+  local budget=10000000 deadline remaining limit
+  deadline=$(( ${EPOCHREALTIME/./} + budget ))
+  printf -v limit '%d.%06d' "$(( budget / 1000000 ))" "$(( budget % 1000000 ))"
   code=000
-  systemctl restart appshelf-web || return 1
-  # Type=simple: restart возвращается раньше, чем uvicorn загрузил приложение — ждём ответа.
-  # От www-data — так к сокету ходит Apache; /healthz без пароля.
-  local deadline=$(( ${EPOCHREALTIME/./} + 10000000 )) remaining limit
+  # Синхронный restart ждёт ExecStartPost. До его завершения сокет может ещё принадлежать старому процессу.
+  timeout --signal=KILL "$limit" systemctl restart appshelf-web || return 1
   while :; do
     remaining=$(( deadline - ${EPOCHREALTIME/./} ))
     (( remaining >= 1000 )) || return 1
     printf -v limit '%d.%06d' "$(( remaining / 1000000 ))" "$(( remaining % 1000000 ))"
     code=$(sudo -u www-data curl -s -o /dev/null -w "%{http_code}" --max-time "$limit" \
       --unix-socket /run/appshelf/web.sock http://localhost/healthz 2>/dev/null) || code=000
-    if [ "$code" = 200 ]; then return 0; fi
+    if [ "$code" = 200 ] && (( ${EPOCHREALTIME/./} <= deadline )); then return 0; fi
     (( deadline - ${EPOCHREALTIME/./} > 500000 )) || return 1
     sleep 0.5
   done
-  return 1
 }
 if restart_and_check; then
-  package_pending=0
-  rm -rf "$OLD"
-  echo "OK: appshelf-web отвечает на /run/appshelf/web.sock"
-  exit 0
+  if configure_backup; then
+    release_pending=0
+    package_pending=0
+    rm -rf "$OLD" "$NEW"
+    echo "OK: appshelf-web отвечает на /run/appshelf/web.sock"
+    exit 0
+  fi
+  echo "ОШИБКА: не удалось настроить таймер снимка базы" >&2
+else
+  echo "ОШИБКА: appshelf-web не ответил 200 на /healthz за 10 с (от www-data, последний код $code)" >&2
 fi
-echo "ОШИБКА: appshelf-web не ответил 200 на /healthz за 10 с (от www-data, последний код $code)" >&2
 systemctl status appshelf-web --no-pager 2>&1 | tail -n 15 >&2 || true
 journalctl -u appshelf-web -n 20 --no-pager >&2 || true
+# При тайм-ауте клиент systemctl уже завершился, но его задание могло остаться в systemd.
+# Остановить новый процесс до проверки схемы, чтобы он больше не мог изменить базу.
+release_pending=0
+if ! systemctl stop appshelf-web; then
+  echo "ОШИБКА: остановить appshelf-web не удалось, прежний код в $OLD" >&2
+  exit 1
+fi
 # Автооткат — только если база годится прежнему коду, по правилу store.connect: схема не новее его SCHEMA_VERSION
 # или её переход записал в state schema_readable_by не новее (иначе прежний код не стартует: MigrationError).
 DATA="$(sed -n 's/^APPSHELF_DATA=//p' "$ENV_FILE" | tail -n 1 | tr -d "\"'")"
@@ -181,8 +254,10 @@ row = db.execute("SELECT value FROM state WHERE key='schema_readable_by'").fetch
 sys.exit(0 if min(version, int(row[0]) if row else version) <= int(sys.argv[2]) else 1)
 PY
 then
-  restore_previous
-  install_units
+  if ! restore_release; then
+    echo "ОШИБКА: откат завершился не полностью — прежние файлы в $OLD" >&2
+    exit 1
+  fi
   systemctl reset-failed appshelf-web || true
   if restart_and_check; then
     echo "Возвращён прежний код: appshelf-web отвечает. Новая версия НЕ выложена — причина выше." >&2

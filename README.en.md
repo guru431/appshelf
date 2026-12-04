@@ -55,14 +55,14 @@ The web UI is in Russian.
                          ├─ /pwa/    → no password (PWA manifest, icon)
                          └─ /d/      → <archive>/ no password (manifests, IPAs, APKs, icons; path holds a secret token)
     appshelf-web (job worker) ─┐
-    appshelf-nightly (04:30)   ┴─► bin/ipatool (HOME=/etc/appshelf/accounts/<id>, flock locks/<id>.lock) ─► Apple
+    appshelf-nightly (04:30)   ┴─► bin/current/ipatool (HOME=/etc/appshelf/accounts/<id>, flock locks/<id>.lock) ─► Apple
                                └─► android/net.py (https and global addresses only) ─► RuStore, Google Play,
                                    AppGallery, F-Droid, APKPure, GitHub, Codeberg, GitLab, websites (APK)
     appshelf-backup (05:30) ─► database snapshot into APPSHELF_BACKUP_DIR
 
-IPAs are fetched by `bin/ipatool`, a fork of [ipatool-cpp](https://github.com/Sorvigolova/ipatool) with our
+IPAs are fetched by `bin/current/ipatool`, a fork of [ipatool-cpp](https://github.com/Sorvigolova/ipatool) with our
 patches (`ipatool/`): the password is never stored and is passed only via stdin, a `list-purchases`
-command, and exit codes for the wrapper. It hands the Apple sign-in to `bin/ipatool-auth`, a client built from a
+command, and exit codes for the wrapper. It hands the Apple sign-in to `bin/current/ipatool-auth`, a client built from a
 pinned [ipatool](https://github.com/majd/ipatool) (Go) with our adapter (`ipatool/auth/`, see "Sign-in and
 people"). The web part is FastAPI and Jinja2, data lives in SQLite. Design
 document (Russian): [docs/superpowers/specs/2026-10-05-appshelf-design.md](docs/superpowers/specs/2026-10-05-appshelf-design.md).
@@ -72,7 +72,7 @@ Sign-in and multiple Apple IDs: [docs/superpowers/specs/2026-10-08-multi-apple-i
 
 | What | Where |
 |---|---|
-| Code, `.venv`, `bin/ipatool`, `bin/ipatool-auth`, `bin/ipatool-auth-cache` | `/var/_sh/appshelf`, owned by root: appshelf only reads and runs it (hard-coded in `deploy/*.service` and the `deploy/` scripts) |
+| Code, `.venv`, `bin/current/ipatool`, `bin/current/ipatool-auth`, `bin/current/ipatool-auth-cache` | `/var/_sh/appshelf`, owned by root: appshelf only reads and runs it (hard-coded in `deploy/*.service` and the `deploy/` scripts) |
 | Data | `/var/lib/appshelf`: `appshelf.db`, `tmp/`, `locks/`, `status/nightly.stamp` and `status/backup.stamp` (monitoring), `cookie-key`, `uploads/` (chunks of uploaded APKs, see "Android"), `cache/fdroid/` (verified F-Droid catalogs) |
 | IPA archive | `<archive>/<shelf token>/`: each Apple ID has its own random token (`accounts.shelf` in the database; the Apple ID carried over from the first version uses `<archive>/<PUB_TOKEN>/`); `<archive>` is `APPSHELF_PUB` or `/var/lib/appshelf/pub`. May be a network share — then `APPSHELF_PUB` is a subdirectory inside it, not the mount point itself (an empty mount point is a directory too, and IPAs would land on the local disk). The database and `tmp/` stay local (SQLite on CIFS gets corrupted) |
 | Settings | `/etc/appshelf/appshelf.env` (sample: `deploy/appshelf.env.example`), App Store tokens in `/etc/appshelf/accounts/<id>/.ipatool/`, Google Play in `/etc/appshelf/google/<id>/`, 4PDA sessions in `/etc/appshelf/fourpda/` |
@@ -83,7 +83,7 @@ Sign-in and multiple Apple IDs: [docs/superpowers/specs/2026-10-08-multi-apple-i
 - A Linux server (tested on Debian 13), Python ≥ 3.11 with `venv`.
 - Apache 2.4 with `mod_ssl`, `mod_proxy`, `mod_proxy_http`, `mod_headers` and a domain with a valid HTTPS
   certificate: iOS installs over `itms-services` only from trusted HTTPS.
-- Docker, only to build `bin/ipatool`: on the server or on a separate host (`APPSHELF_BUILD_SSH` in `.env`) with
+- Docker, only to build `bin/current/ipatool`: on the server or on a separate host (`APPSHELF_BUILD_SSH` in `.env`) with
   passwordless sudo; the server needs the `libunicorn2t64` package.
 - Optional: a local `sendmail` (e.g. exim4) for emails; for the weekly digest to reach people it must also deliver
   to external addresses (see "Mail").
@@ -146,10 +146,10 @@ Run the server commands as a user with sudo.
    `MAIL_TO`, `APPSHELF_OWNER` (your Apple ID).
 
 4. Code and services: on your machine create `.env` from `.env.example` and run `bash deploy/deploy.sh` (code,
-   dependencies, units; it warns that `bin/ipatool` is not built yet), then on the server
+   dependencies, units; it warns that `bin/current/ipatool` is not built yet), then on the server
    `sudo systemctl enable appshelf-web && sudo systemctl enable --now appshelf-nightly.timer`.
 
-5. `bin/ipatool` and `bin/ipatool-auth`: on your machine run `bash deploy/build-ipatool.sh` → `OK: /var/_sh/appshelf/bin/ipatool`.
+5. `bin/current/ipatool` and `bin/current/ipatool-auth`: on your machine run `bash deploy/build-ipatool.sh` → `OK: /var/_sh/appshelf/bin/current/ipatool`.
 
 6. Apache: a vhost based on `deploy/apache-appshelf.conf` (domain, certificate, archive path; the
    `Referrer-Policy: same-origin`, `nosniff` and HSTS headers unless set globally), then
@@ -177,15 +177,16 @@ token in the link close it to the internet.
 ## Deploy and build
 
     bash deploy/deploy.sh                                          # code + restart; target is in .env (.env.example)
-    bash deploy/build-ipatool.sh                                   # bin/ipatool (after changing ipatool/ and deploying)
+    bash deploy/build-ipatool.sh                                   # bin/current/ipatool (after changing ipatool/ and deploying)
 
 What ships is the committed `HEAD` (`git archive`): with uncommitted changes in the code `deploy.sh` refuses. While
 the nightly check runs (`appshelf-nightly.service`, up to 4 h) the deploy refuses too: that process keeps the old
 code in memory and imports modules lazily; wait for it or stop it (`sudo systemctl stop appshelf-nightly.service`,
 the next night finishes what was interrupted). During the install `appshelf-nightly.timer` is stopped (a missed run
 catches up afterwards), so the check cannot start halfway through the code swap. The new code replaces the old one as a whole and only after `pip`
-succeeds. If `/healthz` does not answer 200 within 10 s, `install.sh` restores the previous code (`.previous`) by
-itself when the database is readable by it, otherwise it prints the manual steps. The `appshelf` package in `.venv`
+succeeds. If unit installation fails, the installer restores the previous files. The service has 10 s from the start
+of the restart to return 200 from `/healthz`. On failure, `install.sh` restores the previous code and units if that version
+can read the database. Otherwise, it prints the manual recovery steps. The `appshelf` package in `.venv`
 (the `.venv/bin/appshelf` CLI runs it; the services run the code in the directory) is installed before the swap; after
 any failed deploy `install.sh` reinstalls it from the code left in the directory, and the manual steps start with it —
 otherwise the CLI would run the rejected version and could move the database to its schema. Every deploy upgrades
@@ -195,11 +196,11 @@ same ones CI tests: a security fix in Pillow, python-multipart and the like reac
 To roll back, deploy the previous
 commit (across a database schema change — only if that migration declared the schema readable by the older code, see
 `SCHEMA_VERSION` in `store.py`). If
-`bin/ipatool` or `bin/ipatool-auth` was not built from the deployed `ipatool/`, `deploy.sh` reminds you to rebuild;
+`bin/current/ipatool` or `bin/current/ipatool-auth` was not built from the deployed `ipatool/`, `deploy.sh` reminds you to rebuild;
 when to rebuild without changes — [ipatool/README.md](ipatool/README.md). `build-ipatool.sh` builds both from the
 `ipatool/` deployed on the server in a throwaway `debian:trixie` container on the `APPSHELF_BUILD_SSH` host (or on
-the server itself if unset), checks them on the server as `appshelf`, prepares `bin/ipatool-auth-cache` and installs
-them only if the server has all their libraries.
+the server itself if unset), checks them on the server as `appshelf`, and switches `bin/current` after both binaries,
+their source hashes, and the sign-in cache are ready. This build is required to pass the 2FA code on stdin.
 
 ## Sign-in and people
 
@@ -249,14 +250,14 @@ To Apple all sign-ins come from the server: the client is Apple Configurator on 
 prompt shows the server's IP location. Each new Apple ID gets its own MAC (`IPATOOL_DEVICE_MAC`, patch 05) — a
 separate "Mac" to Apple.
 
-The sign-in itself is done by `bin/ipatool-auth` (`ipatool/auth/`, details in
+The sign-in itself is done by `bin/current/ipatool-auth` (`ipatool/auth/`, details in
 [ipatool/auth/README.md](ipatool/auth/README.md)): Apple refuses the C++ client's old sign-in (2026-11-08), and
-`bin/ipatool auth login --password-stdin` passes the password on stdin to this client. It signs in with the protocol
+`bin/current/ipatool auth login --password-stdin` passes the password on stdin to this client. It signs in with the protocol
 of current ipatool and imports the store token into the existing encrypted `account` without the password;
-purchase history and downloads stay in `bin/ipatool`. Next to the account lives `adi-state`, the device
+purchase history and downloads stay in `bin/current/ipatool`. Next to the account lives `adi-state`, the device
 provisioning state (key derived from `machine-id`, `0600`); an unreadable one (another machine, corruption) does
 not block sign-in — it runs as a first sign-in and rewrites the file. Apple and Unicorn libraries for sign-in are in
-`bin/ipatool-auth-cache` (root, appshelf only reads it), prepared by `build-ipatool.sh`.
+`bin/current/ipatool-auth-cache` (root, appshelf only reads it), prepared by `build-ipatool.sh`.
 
 Downloads with a native session also use `adi-state`: the C++ client asks the helper
 for a device proof for each file request. After a sign-in change, verify purchase
@@ -265,12 +266,21 @@ history, `list-versions`, and a complete IPA download using the new session.
 A console sign-in is only good for testing the fork: the site does not learn about it, so jobs and the nightly
 check stay idle until you sign in through the panel. If you need it anyway — use the service's path (without
 `--password-stdin` the old sign-in runs), only as `appshelf` and under that Apple ID's lock (otherwise the service
-cannot read the account file or collides with a running download). Take the password from `read -s`: it stays out
-of argv and shell history. On exit code 4 (`auth_code_required`) repeat with `--auth-code <2FA code>`:
+cannot read the account file or collides with a running download). Enter the password for the first step.
+On exit code 4 (`auth_code_required`), repeat the command and enter the code as well. Both values are read with
+`read -s` and passed on stdin.
 
+    ID=1
+    APPLE_ID=user@example.test
+    DEVICE_MAC='' # set to accounts.device_mac when present
     read -rsp 'Apple ID password: ' PW; echo
-    printf '%s\n' "$PW" | sudo -u appshelf env HOME=/etc/appshelf/accounts/<id> IPATOOL_DEVICE_MAC=<accounts.device_mac, if not empty> flock /var/lib/appshelf/locks/<id>.lock /var/_sh/appshelf/bin/ipatool auth login -e <Apple ID> --password-stdin
-    unset PW
+    read -rsp '2FA code (Enter for the first step): ' CODE; echo
+    flags=(--password-stdin)
+    if [[ -n $CODE ]]; then flags+=(--auth-code-stdin); fi
+    { printf '%s\n' "$PW"; if [[ -n $CODE ]]; then printf '%s\n' "$CODE"; fi; } |
+      sudo -u appshelf env HOME="/etc/appshelf/accounts/$ID" IPATOOL_DEVICE_MAC="$DEVICE_MAC" \
+        flock "/var/lib/appshelf/locks/$ID.lock" /var/_sh/appshelf/bin/current/ipatool auth login -e "$APPLE_ID" "${flags[@]}"
+    unset PW CODE flags
 
 The ipatool account is the file `$HOME/.ipatool/account`, and each launch requirement has its own reason:
 - `HOME` only selects whose account to use: every Apple ID has its own `accounts/<id>`. The path is not part of
@@ -405,8 +415,10 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   last one; an upload without a single chunk expires after an hour, and one silent for an hour keeps only what it
   received in reserve. Space reserve: up to 1 GB and at most two unfinished uploads per person, 2 GB per server;
   besides, 3 GB must remain on the data disk after the chunks and the assembly, as for downloads. With no room to
-  continue the browser waits. The no-JS fallback form takes one file per person at a time, with the same space check. The "Незавершённые загрузки" (Unfinished uploads) block on "Add"
-  cancels abandoned ones (the owner sees and cancels everyone's). To continue after the page is closed the browser
+  continue the browser waits. The fallback form works without JavaScript and when IndexedDB is unavailable. It takes
+  one file per person at a time with the same space check. The "Незавершённые загрузки" (Unfinished uploads) list on
+  "Add" opens the right form for your own upload and lets you cancel abandoned transfers (the owner sees all of them).
+  To continue after the page is closed the browser
   keeps a copy of the file until completion or cancellation; if it has no room, choose the same APK again — the
   server's chunks are kept. The service worker sends in the background while the browser allows it. If Android puts
   Firefox to sleep, the upload continues when you return to the site. After assembly the APK passes the usual
@@ -648,7 +660,9 @@ stop working.
 
 If the command reports "перенос не завершён" (move not finished: share failure, Ctrl+C), run it again: it finishes
 the move with the same new token. An unfinished move is also finished by a download, unpublishing, pinning and the
-start of `appshelf-web`; if both directories exist on the share, missing versions move into the new one.
+start of `appshelf-web`; if both directories exist on the share, missing versions move into the new one. When IPA
+version names collide, the installer checks the saved version. If the copies differ and the check cannot identify
+the right one, the move waits for file recovery. The command reports success after the old directory leaves the served archive.
 
 `PUB_TOKEN` names only the directory of the shelf carried over from the first version; after `rotate-token` on that
 shelf no shelf needs it, but keep it in `appshelf.env`: the service does not start without it (32 hex). Directories
@@ -671,7 +685,7 @@ characters. `--json` gives a
 machine-readable report. Exit code: 0 — no problems, 1 — problems found, 2 — the check did not run (archive not
 mounted, no database).
 
-On the server the report ends with lines about the `bin/ipatool` and `bin/ipatool-auth` builds: whether they were
+On the server the report ends with lines about the `bin/current/ipatool` and `bin/current/ipatool-auth` builds: whether they were
 built from the deployed sources, the build date, "older than 90 days" (rebuild after an openssl DSA or once a quarter,
 [ipatool/README.md](ipatool/README.md)); in `--json` — the `"ipatool"` key. They never change the exit code.
 
@@ -693,7 +707,7 @@ once per episode.
 
 ## Backups
 
-Nightly database snapshot — `appshelf-backup.timer` (05:30, after the nightly check): `appshelf backup --daily` puts
+Nightly database snapshot — `appshelf-backup.timer` (05:30, independently of the nightly check): `appshelf backup --daily` puts
 `appshelf-<date>.db` into `APPSHELF_BACKUP_DIR` and keeps the last 14. The directory should not be on the server's
 disk (for example, on the share next to the archive) and is created once in advance as `appshelf` — as a
 subdirectory inside the share, not the mount point itself (with the share gone, snapshots would land on the local
@@ -705,7 +719,8 @@ file; a successful nightly one writes `status/backup.stamp` (see "Monitoring"). 
 archive is refused: Apache serves the archive under `/d/`, and a snapshot holds every shelf token. A snapshot is
 taken from a database of any schema version, including one newer than the code after a rollback. File permissions
 on a share are set by the mount: the snapshot is open to the same users as the archive (Apple ID addresses and names
-are in the IPAs themselves too).
+are in the IPAs themselves too). If the nightly check is still running, the snapshot contains changes committed
+by the time it starts.
 
 A file restore set is a database snapshot and an IPA/APK archive copy. Checking that pair confirms file consistency.
 Sign-ins and automatic updates need a separate check.
@@ -713,7 +728,9 @@ Sign-ins and automatic updates need a separate check.
 `appshelf restore-set --out /backup/appshelf/2026-11-18` prepares both components. Use a new directory in private
 storage outside the served archive. The command moves `appshelf.db` and `pub/` into that directory after checking
 the snapshot, SHA-256 hashes and archive consistency. Retry with the same path after a failure. The command keeps
-its working copy in the sibling directory `.<name>.appshelf-partial` and reuses files that match.
+its working copy in the sibling directory `.<name>.appshelf-partial` and reuses files that match. Before copying,
+it shows the file count, total size, reusable bytes and free space. Add `--estimate` to report space requirements
+without writing to the destination. The required space includes the temporary file used to replace an IPA or APK.
 Keep `appshelf.env` and `cookie-key` separately.
 
 You can also perform these steps manually.

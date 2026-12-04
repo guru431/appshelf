@@ -125,12 +125,12 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         who = request.state.who.id
         if who in app.state.uploading:
             return PlainTextResponse("Предыдущий файл ещё загружается — дождитесь его", status_code=429)
-        length = request.headers.get("content-length", "")
-        size = min(int(length), net.MAX_APK) if length.isdigit() else net.MAX_APK
-        if await run_in_threadpool(env.disk_free, cfg.data_dir) - 2 * size < jobs.RESERVE:
-            return PlainTextResponse(android.NO_ROOM, status_code=507)
         app.state.uploading.add(who)
         try:
+            length = request.headers.get("content-length", "")
+            size = min(int(length), net.MAX_APK) if length.isascii() and length.isdigit() and len(length) <= 10 else net.MAX_APK
+            if await run_in_threadpool(env.disk_free, cfg.data_dir) - 2 * size < jobs.RESERVE:
+                return PlainTextResponse(android.NO_ROOM, status_code=507)
             return await call_next(request)
         finally:
             app.state.uploading.discard(who)

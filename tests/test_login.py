@@ -319,7 +319,7 @@ def test_double_continue_shares_refusal():
     release.set()
     t.join(5)
     j.join(5)
-    assert isinstance(joined["error"], LoginJoined) and joined["error"].error is out["error"]
+    assert isinstance(joined["error"], LoginJoined) and joined["error"].error.error == out["error"].error
 
 
 def test_double_submit_of_code_joins_first_finish():
@@ -371,7 +371,9 @@ def test_code_retry_after_apple_refusal_shares_refusal_not_mismatch():
         f.finish(flow_id, "111111")
     with pytest.raises(LoginJoined) as joined:
         f.finish(flow_id, "123456")
-    assert joined.value.error is first.value and not isinstance(joined.value, LoginExpired)
+    assert joined.value.error.error == first.value.error
+    assert joined.value.error is not first.value and joined.value.error.__traceback__ is None
+    assert isinstance(f._finishing[flow_id].error, tuple)
 
 
 def test_limiter_global_minute_and_apple_id_hour():

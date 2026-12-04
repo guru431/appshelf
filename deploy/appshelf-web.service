@@ -16,7 +16,7 @@ RuntimeDirectory=appshelf
 RuntimeDirectoryMode=0750
 # Перед каждой своей командой systemd возвращает каталогу владельца appshelf:appshelf, а ExecStartPost
 # при Type=simple идёт параллельно подготовке ExecStart: под нагрузкой chgrp затирался (2026-10-05).
-# Ждём сокет — uvicorn уже поднялся, подготовка позади; заодно restart возвращается готовым.
+# Ждём сокет — uvicorn уже поднялся, подготовка позади; install.sh ограничивает ожидание restart и /healthz.
 ExecStartPost=+/bin/sh -c 'until [ -S /run/appshelf/web.sock ]; do sleep 0.1; done; chgrp www-data /run/appshelf'
 # пароль шага входа живёт в памяти — дамп памяти не должен лечь на диск
 LimitCORE=0

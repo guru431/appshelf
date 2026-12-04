@@ -46,6 +46,7 @@ def main(argv=None) -> int:
     restore.add_argument("--deep", action="store_true", help="проверять SHA-256 приложений")
     restore_set = sub.add_parser("restore-set", help="подготовить проверенные снимок базы и копию архива")
     restore_set.add_argument("--out", required=True, type=Path, help="новый каталог в закрытом хранилище")
+    restore_set.add_argument("--estimate", action="store_true", help="оценить место без записи в каталог назначения")
     bak = sub.add_parser("backup", help="согласованный снимок базы: --out — набор восстановления (архив — копией, "
                                         "затем check), --daily — ночной снимок в APPSHELF_BACKUP_DIR")
     how = bak.add_mutually_exclusive_group(required=True)
@@ -69,12 +70,16 @@ def main(argv=None) -> int:
         return daily(cfg, args.keep) if args.daily else backup(cfg, args.out)
     if args.cmd == "restore-set":
         try:
-            out = integrity.prepare_restore(cfg, args.out)
+            out = integrity.prepare_restore(cfg, args.out, estimate_only=args.estimate,
+                                            report_space=lambda space: print(space.text(), flush=True))
         except integrity.BackupError as e:
             print(f"подготовка набора: {integrity.TOKEN_RE.sub('<токен>', str(e))}", file=sys.stderr)
             return 2
         except (integrity.DbError, jobs.ArchiveUnavailable, OSError, sqlite3.Error) as e:
             return read_failure(e, "подготовка набора")
+        if args.estimate:
+            print(out.text())
+            return int(out.required > out.free)
         print(f"проверенный набор: {out}\nконфигурация и cookie-key восстанавливаются отдельно")
         return 0
     if args.cmd == "restore-report":
@@ -127,8 +132,10 @@ def rotate_token(cfg, c, args, acct) -> int:
         print("идёт скачивание или задание этой полки — повторите позже", file=sys.stderr)
         return 1
     except (OSError, sqlite3.Error, KeyboardInterrupt) as e:  # каталог мог уже переехать, а ссылки — ещё нет
-        print(f"перенос не завершён ({type(e).__name__}: {e}) — повторите ту же команду: она доделает перенос "
-              f"с тем же новым токеном", file=sys.stderr)
+        label = f"Android-полка №{shelf.id}" if shelf else f"полка Apple ID №{acct.id}"
+        why = store.fs_error(e) if isinstance(e, OSError) else type(e).__name__
+        print(f"перенос не завершён ({label}, {why}) — повторите ту же команду: она доделает перенос "
+              "с тем же новым токеном", file=sys.stderr)
         return 1
     print("готово: каталог полки переименован, ссылки " + ("на файлы" if shelf else "установки") + " — новые")
     return 0

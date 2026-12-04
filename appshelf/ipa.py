@@ -17,6 +17,9 @@ INFO_RE = re.compile(r"^Payload/[^/]+\.app/Info\.plist$")
 ICON_RE = re.compile(r"^Payload/[^/]+\.app/AppIcon[^/]*\.png$")
 FAMILIES = {1: "iphone", 2: "ipad"}
 PLACEHOLDER_RGB = (142, 142, 147)
+MAX_PLIST = 2 * 1024**2
+MAX_ICON = 16 * 1024**2
+MAX_ICON_PIXELS = 2048**2
 
 
 class IpaError(ValueError):
@@ -36,6 +39,26 @@ class IpaInfo:
     built: str = ""            # YYYY-MM-DD — время Info.plist в zip; releaseDate Apple — дата первого выпуска
 
 
+def _read_member(z: zipfile.ZipFile, entry: zipfile.ZipInfo, limit: int) -> bytes:
+    if entry.file_size > limit:
+        raise IpaError("ресурс IPA превышает допустимый размер")
+    with z.open(entry) as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise IpaError("ресурс IPA превышает допустимый размер")
+    return data
+
+
+def _read_plist(z: zipfile.ZipFile, entry: zipfile.ZipInfo) -> dict:
+    try:
+        value = plistlib.loads(_read_member(z, entry, MAX_PLIST))
+    except (ValueError, KeyError, OSError, zipfile.BadZipFile, OverflowError, RecursionError) as e:
+        raise IpaError("не удалось прочитать метаданные IPA") from e
+    if not isinstance(value, dict):
+        raise IpaError("метаданные IPA должны быть словарём")
+    return value
+
+
 def read_info(path: Path) -> IpaInfo:
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
@@ -44,9 +67,10 @@ def read_info(path: Path) -> IpaInfo:
             raise IpaError("в IPA нет Payload/*.app/Info.plist")
         if "iTunesMetadata.plist" not in names:
             raise IpaError("в IPA нет iTunesMetadata.plist")
-        info = plistlib.loads(z.read(info_name))
-        meta = plistlib.loads(z.read("iTunesMetadata.plist"))
-        y, m, d = z.getinfo(info_name).date_time[:3]
+        entry = z.getinfo(info_name)
+        info = _read_plist(z, entry)
+        meta = _read_plist(z, z.getinfo("iTunesMetadata.plist"))
+        y, m, d = entry.date_time[:3]
     version = str(info.get("CFBundleShortVersionString") or "")
     if not version:
         raise IpaError("в Info.plist нет CFBundleShortVersionString")
@@ -88,19 +112,16 @@ def sha256(path: Path) -> str:
 
 def extract_icon(path: Path) -> bytes:
     """PNG иконки: iTunesArtwork → самая большая AppIcon*.png (часто CgBI) → нейтральная заглушка."""
-    candidates = []
     with zipfile.ZipFile(path) as z:
-        names = z.namelist()
-        if "iTunesArtwork" in names:
-            candidates.append(z.read("iTunesArtwork"))
-        icons = sorted((n for n in names if ICON_RE.match(n)), key=lambda n: z.getinfo(n).file_size, reverse=True)
-        if icons:
-            candidates.append(z.read(icons[0]))
-    for raw in candidates:
-        try:
-            return _to_png(raw)
-        except Exception:  # битая или незнакомая картинка — следующий источник
-            continue
+        icons = sorted((entry for entry in z.infolist()
+                        if ICON_RE.fullmatch(entry.filename) and entry.file_size <= MAX_ICON),
+                       key=lambda entry: entry.file_size, reverse=True)
+        candidates = ([z.getinfo("iTunesArtwork")] if "iTunesArtwork" in z.namelist() else []) + icons[:1]
+        for entry in candidates:
+            try:
+                return _to_png(_read_member(z, entry, MAX_ICON))
+            except Exception:  # битая, слишком большая или незнакомая картинка — следующий источник
+                continue
     return placeholder_png()
 
 
@@ -124,10 +145,16 @@ def _to_png(raw: bytes) -> bytes:
     if raw[12:16] == b"CgBI":  # первый чанк после сигнатуры PNG
         return _cgbi_to_png(raw)
     img = Image.open(io.BytesIO(raw), formats=("PNG", "JPEG"))  # iTunesArtwork бывает и JPEG; прочие декодеры — нет
+    _check_icon_size(*img.size)
     img.load()
     out = io.BytesIO()
     img.convert("RGBA").save(out, "PNG")
     return out.getvalue()
+
+
+def _check_icon_size(width: int, height: int) -> None:
+    if width <= 0 or height <= 0 or width * height > MAX_ICON_PIXELS:
+        raise IpaError("размеры иконки IPA превышают предел")
 
 
 def _chunk(ctype: bytes, data: bytes) -> bytes:
@@ -136,9 +163,11 @@ def _chunk(ctype: bytes, data: bytes) -> bytes:
 
 def _cgbi_to_png(raw: bytes) -> bytes:
     """Apple CgBI → обычный PNG: zlib-заголовок для IDAT, BGRA → RGBA, снять premultiplied alpha."""
-    ihdr, idat, pos = b"", b"", 8
+    ihdr, idat, pos = b"", bytearray(), 8
     while pos + 8 <= len(raw):
         length, ctype = struct.unpack(">I4s", raw[pos:pos + 8])
+        if pos + 12 + length > len(raw):
+            raise IpaError("обрезанный чанк иконки CgBI")
         data = raw[pos + 8:pos + 8 + length]
         if ctype == b"IHDR":
             ihdr = data
@@ -147,8 +176,15 @@ def _cgbi_to_png(raw: bytes) -> bytes:
         elif ctype == b"IEND":
             break
         pos += 12 + length
-    width, height = struct.unpack(">II", ihdr[:8])
-    filtered = zlib.decompressobj(-15).decompress(idat)
+    width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", ihdr)
+    _check_icon_size(width, height)
+    if depth != 8 or color not in (2, 6) or any((compression, filtering, interlace)):
+        raise IpaError("неподдерживаемый формат иконки CgBI")
+    expected = (1 + width * (4 if color == 6 else 3)) * height
+    stream = zlib.decompressobj(-15)
+    filtered = stream.decompress(idat, expected + 1)
+    if len(filtered) != expected or not stream.eof:
+        raise IpaError("неверный объём данных иконки CgBI")
     png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(filtered)) + _chunk(b"IEND", b"")
     b, g, r, a = Image.open(io.BytesIO(png)).convert("RGBA").split()  # Pillow видит BGRA как RGBA
     px = bytearray(Image.merge("RGBA", (r, g, b, a)).tobytes())

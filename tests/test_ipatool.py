@@ -27,14 +27,14 @@ def calls(tool: Ipatool) -> list[dict]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
-def test_login_sends_password_only_via_stdin(tmp_path):
+def test_login_sends_password_and_code_only_via_stdin(tmp_path):
     tool = make_tool(tmp_path, {"auth login": {"code": 0, "out": LOGIN_OK}})
     assert tool.login("owner@example", "S3cret-pw", "123456") == LOGIN_OK
     [call] = calls(tool)
-    assert call["stdin"] == "S3cret-pw\n"
-    assert not any("S3cret-pw" in a for a in call["args"])
+    assert call["stdin"] == "S3cret-pw\n123456\n"
+    assert not any(secret in arg for arg in call["args"] for secret in ("S3cret-pw", "123456"))
     assert call["args"][:2] == ["--format", "json"]
-    assert "--password-stdin" in call["args"] and call["args"][-2:] == ["--auth-code", "123456"]
+    assert "--password-stdin" in call["args"] and call["args"][-1] == "--auth-code-stdin"
 
 
 @pytest.mark.parametrize("code, exc, error", [

@@ -181,9 +181,11 @@ class Ipatool:
     def login(self, email: str, password: str, auth_code: str = "",
               lock_wait: float | None = LOGIN_LOCK_WAIT) -> dict:
         args = ["auth", "login", "-e", email, "--password-stdin"]
+        secret = password + "\n"
         if auth_code:
-            args += ["--auth-code", auth_code]
-        return self.run(args, LOGIN_TIMEOUT, stdin=password + "\n", lock_wait=lock_wait)
+            args.append("--auth-code-stdin")
+            secret += auth_code + "\n"
+        return self.run(args, LOGIN_TIMEOUT, stdin=secret, lock_wait=lock_wait)
 
     def list_purchases(self) -> list[dict]:
         data = self.run(["list-purchases"], HISTORY_TIMEOUT)
@@ -213,10 +215,10 @@ class Ipatool:
 
 
 def for_account(cfg, acct) -> Ipatool:
-    return Ipatool([str(cfg.ipatool_bin)], cfg.accounts_dir / str(acct.id), cfg.locks_dir / f"{acct.id}.lock",
+    return Ipatool([str(cfg.ipatool_executable)], cfg.accounts_dir / str(acct.id), cfg.locks_dir / f"{acct.id}.lock",
                    cfg.ipatool_proxy, acct.device_mac)
 
 
 def for_new(cfg, home: Path, device_mac: str) -> Ipatool:
     """Первый вход нового Apple ID — во временный HOME accounts/.new-*: id у него появится после успеха."""
-    return Ipatool([str(cfg.ipatool_bin)], home, cfg.locks_dir / f"{home.name}.lock", cfg.ipatool_proxy, device_mac)
+    return Ipatool([str(cfg.ipatool_executable)], home, cfg.locks_dir / f"{home.name}.lock", cfg.ipatool_proxy, device_mac)

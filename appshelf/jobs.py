@@ -129,7 +129,7 @@ def describe(e: Exception) -> str:
         return f"ipatool: {e.message}"[:500]
     if isinstance(e, (LowSpace, ArchiveUnavailable, ipa.IpaError)):
         return str(e)[:500]
-    if isinstance(e, OSError) and (e.filename is not None or isinstance(e, shutil.Error)):
+    if isinstance(e, OSError) and (e.filename is not None or e.filename2 is not None or isinstance(e, shutil.Error)):
         # путь в архиве несёт токен полки, а текст видят на карточке — только причина (как android/net.py)
         return f"{type(e).__name__}: {e.strerror or 'сбой файловой операции'}"[:500]
     return f"{type(e).__name__}: {e}"[:500]
@@ -321,6 +321,8 @@ def _remove(cfg: Config, c, accts, check: Callable[[], None] = lambda: None, use
     with ExitStack() as held:
         try:
             held.enter_context(hold(cfg.download_lock, REMOVE_LOCK_WAIT))
+            if user_id is not None:
+                held.enter_context(_google_owner_lock(cfg))
         except IpatoolError as e:
             raise AccountBusy("Android-полка") from e
         for a, lock in zip(accts, locks):
@@ -384,9 +386,9 @@ def _remove(cfg: Config, c, accts, check: Callable[[], None] = lambda: None, use
         for gid in gids:
             play.disconnect(cfg, gid)  # вместе с незавершёнными поколениями токена, под замком подключения
         for a in fresh:
-            store.rmtree_logged(cfg.shelf_root(a))
+            store.rmtree_logged(cfg.shelf_root(a), f"полка Apple ID №{a.id}")
             if a.shelf_next:  # перенос прервался после переименования каталога
-                store.rmtree_logged(cfg.archive / a.shelf_next)
+                store.rmtree_logged(cfg.archive / a.shelf_next, f"полка Apple ID №{a.id}")
         for _, mark in marked:
             store.rmtree_logged(mark)
     for lock in locks:
@@ -406,9 +408,9 @@ def _drop_user_if_empty(c, uid: int):
 
 
 def _drop_android_dirs(cfg: Config, shelf) -> None:
-    store.rmtree_logged(cfg.archive / shelf.shelf)
+    store.rmtree_logged(cfg.archive / shelf.shelf, f"Android-полка №{shelf.id}")
     if shelf.shelf_next:
-        store.rmtree_logged(cfg.archive / shelf.shelf_next)
+        store.rmtree_logged(cfg.archive / shelf.shelf_next, f"Android-полка №{shelf.id}")
 
 
 def _drop_lock(lock) -> None:
@@ -432,24 +434,44 @@ def remove_user(cfg: Config, c, uid: int) -> None:
     _remove(cfg, c, people.accounts_of(c, uid), user_id=uid)
 
 
-def remove_google(cfg: Config, c, gid: int) -> bool:
+class GoogleOwnershipChanged(Exception):
+    pass
+
+
+def _google_owner_lock(cfg: Config):
+    return hold(cfg.locks_dir / "google-owner.lock", REMOVE_LOCK_WAIT)
+
+
+@contextmanager
+def google_guard(cfg: Config, c, gid: int, user_id: int | None):
+    """Связывание, удаление и правки Play сериализуются до изменений базы и файлов."""
+    with ExitStack() as held:
+        try:
+            held.enter_context(_google_owner_lock(cfg))
+        except IpatoolError as e:
+            raise AccountBusy(f"Google-аккаунт №{gid}") from e
+        google = people.get_google(c, gid)
+        if user_id is not None and (google is None or google.user_id != user_id):
+            raise GoogleOwnershipChanged()
+        yield google
+
+
+def remove_google(cfg: Config, c, gid: int, user_id: int | None = None) -> bool:
     """Google-аккаунт; был последним аккаунтом участника — уходят и участник, и его Android-полка (True). Полка
     уходит — под замком скачивания, как rotate_shelf: store_apk не пишет в удаляемый каталог; не дождались или у
     полки либо аккаунта (включая публичную полку) идёт задание — AccountBusy. Архив недоступен при удалении личной
     полки — ArchiveUnavailable, и не удалено ничего. Уже удалён — False."""
-    g = people.get_google(c, gid)
-    if g is None:
-        return False
     with ExitStack() as held:
-        if android_db.shelf_for_user(c, g.user_id) is not None:
-            _archive(cfg)
         try:
             held.enter_context(hold(cfg.download_lock, REMOVE_LOCK_WAIT))
-        except IpatoolError as e:  # аккаунтом могут качать на публичную полку без личной
-            raise AccountBusy(g.email) from e
+        except IpatoolError as e:
+            raise AccountBusy(f"Google-аккаунт №{gid}") from e
+        g = held.enter_context(google_guard(cfg, c, gid, user_id))
+        if g is None:
+            return False
+        if android_db.shelf_for_user(c, g.user_id) is not None:
+            _archive(cfg)
         with store.tx(c):
-            if people.get_google(c, gid) is None:
-                return False
             if _google_running(c, gid):
                 raise AccountBusy(g.email)
             _google_apps_gone(c, gid)
@@ -507,14 +529,15 @@ class LinkConfirmationChanged(Exception):
 def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_conflicts: str | None = None) -> None:
     """«Связать» (spec 2026-10-28 §5): Google-аккаунты и Android-полка уходящего — остающемуся; уходящий удаляется
     вместе со своими запасными ссылками входа. Под замком скачивания — store_apk не пишет в полки посреди переноса
-    (не дождались — AccountBusy); строки — одной транзакцией. Сбой переноса каталога — перенесённые каталоги
-    возвращаются назад, транзакция откатывается, исключение уходит наверх. Каталоги уходящей полки — после COMMIT.
+    (не дождались — AccountBusy); строки — одной транзакцией. Каталоги версий копируются до COMMIT,
+    исходные удаляются после него. Повтор после прерывания может использовать уже проверенную копию.
     У уходящего Apple ID — LinkRefused; у его полки идёт задание или не доделана смена токена — AccountBusy; архив
     недоступен — ArchiveUnavailable."""
     _archive(cfg)
     try:
-        with hold(cfg.download_lock, REMOVE_LOCK_WAIT):
-            moved: list[tuple[Path, Path]] = []  # (откуда, куда) — для возврата при сбое
+        with hold(cfg.download_lock, REMOVE_LOCK_WAIT), _google_owner_lock(cfg):
+            moved: list[tuple[Path, Path]] = []  # сессия 4PDA
+            copied: list[Path] = []
             try:
                 with store.tx(c):
                     if confirmed_conflicts is not None and link_conflicts(c, keep_uid, gone_uid)[1] != confirmed_conflicts:
@@ -522,21 +545,24 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
                     if c.execute("SELECT 1 FROM android_uploads WHERE user_id IN (?,?) AND job_id IS NULL LIMIT 1",
                                  (keep_uid, gone_uid)).fetchone():
                         raise AccountBusy("загрузка APK: завершите или отмените передачу перед связыванием")
-                    drop = _link(cfg, c, keep_uid, gone_uid, moved)
+                    drop = _link(cfg, c, keep_uid, gone_uid, moved, copied)
             except BaseException:
+                for folder in copied:
+                    store.rmtree_logged(folder, "копия APK при связывании")
                 for src, dst in reversed(moved):
                     try:
                         os.replace(dst, src)
-                    except OSError as e:  # шара отвалилась совсем: каталог остался сиротой у остающегося
-                        print(f"appshelf: каталог {dst.name} не возвращён после сбоя связки: {e}", file=sys.stderr)
+                    except OSError as e:
+                        print(f"appshelf: сессия 4PDA №{gone_uid} не возвращена: {store.fs_error(e)}",
+                              file=sys.stderr)
                 raise
+            if drop is not None:
+                _drop_android_dirs(cfg, drop)
     except IpatoolError as e:  # не дождались замка скачивания
         raise AccountBusy(f"участник №{gone_uid}") from e
-    if drop is not None:
-        _drop_android_dirs(cfg, drop)
 
 
-def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list) -> android_db.Shelf | None:
+def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: list[Path]) -> android_db.Shelf | None:
     """Строки связки — в транзакции link_users. → полка уходящего, если её каталоги надо удалить после COMMIT."""
     if people.get_user(c, keep_uid) is None or people.get_user(c, gone_uid) is None:
         raise LinkRefused("участника уже нет")
@@ -555,7 +581,7 @@ def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list) -> android_
     if src is not None and dst is None:  # у остающегося полки нет — полка переходит целиком, каталог на месте
         c.execute("UPDATE android_shelves SET user_id=? WHERE id=?", (keep_uid, src.id))
     elif src is not None:
-        _merge_shelves(cfg, c, src, dst, moved)
+        _merge_shelves(cfg, c, src, dst, copied)
         android_db.delete_shelf(c, src.id)  # остались совпавшие пакеты и задания — их строки прочь
         drop = src
     if old_session.exists():
@@ -565,7 +591,7 @@ def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list) -> android_
     return drop
 
 
-def _merge_shelves(cfg: Config, c, src, dst, moved: list) -> None:
+def _merge_shelves(cfg: Config, c, src, dst, copied: list[Path]) -> None:
     """Пакеты src, которых нет на dst: карточка, версии и ждущие задания — на dst, каталоги — в корень dst (занятое
     строкой или на диске имя — android_db.version_dir). Совпавшие остаются у dst как были."""
     src_root, dst_root = cfg.archive / src.shelf, cfg.archive / dst.shelf
@@ -579,20 +605,58 @@ def _merge_shelves(cfg: Config, c, src, dst, moved: list) -> None:
                     android_db._whats_new_key):
             # у dst карточки этого пакета нет; забытая строка прежних версий кода не должна сорвать связку
             c.execute("UPDATE OR REPLACE state SET key=? WHERE key=?", (key(dst.id, pkg), key(src.id, pkg)))
-        for v in c.execute("SELECT id, dir, version_code FROM android_versions WHERE shelf_id=? AND package=?",
+        for v in c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=?",
                            (src.id, pkg)).fetchall():
-            name = v["dir"]
-            if (dst_root / name).exists() or c.execute("SELECT 1 FROM android_versions WHERE shelf_id=? AND dir=?",
-                                                       (dst.id, name)).fetchone() is not None:
-                name = android_db.version_dir(c, dst.id, dst_root, pkg, v["version_code"])
-            if android_db.ANDROID_DIR_RE.fullmatch(v["dir"]) and (src_root / v["dir"]).is_dir():
-                dst_root.mkdir(exist_ok=True)
-                dst_root.chmod(0o711)  # UMask служб 0077, а в каталог полки заходит Apache (www-data)
-                os.replace(src_root / v["dir"], dst_root / name)
-                moved.append((src_root / v["dir"], dst_root / name))
+            name = _copy_link_version(c, src_root, dst_root, dst.id, v, copied)
             c.execute("UPDATE android_versions SET shelf_id=?, dir=? WHERE id=?", (dst.id, name, v["id"]))
     c.execute(f"UPDATE android_jobs SET shelf_id=? WHERE shelf_id=? AND status='queued' "
               f"AND package NOT IN ({','.join('?' * len(theirs))})", (dst.id, src.id, *theirs))
+
+
+def _copy_link_version(c, src_root: Path, dst_root: Path, shelf_id: int, v, copied: list[Path]) -> str:
+    name = v["dir"]
+    if not android_db.ANDROID_DIR_RE.fullmatch(name):
+        raise ArchiveUnavailable("некорректный каталог версии Android-полки")
+    source = src_root / name
+    # With a legacy interrupted move the source may already be gone. A destination copy
+    # belongs to this version only if it matches the stored size and digest.
+    apk_name = android_db.apk_name(v["package"], v["version_name"])
+
+    def valid(folder: Path) -> bool:
+        file = folder / apk_name
+        return (file.is_file() and (folder / "icon.png").is_file()
+                and file.stat().st_size == v["size"] and ipa.sha256(file) == v["sha256"])
+
+    taken = {r[0] for r in c.execute("SELECT dir FROM android_versions WHERE shelf_id=?", (shelf_id,))}
+    target = dst_root / name
+    if name in taken or target.exists() or not source.is_dir():
+        candidates = [target]
+        base = f'{v["package"]}-{v["version_code"]}'
+        suffix = r"-p[0-9a-f]{32}" if v["role"] == "pending" else r"(?:-\d+)?"
+        candidates.extend(p for p in sorted(dst_root.glob(f"{base}*"))
+                          if p != target and re.fullmatch(re.escape(base) + suffix, p.name))
+        for candidate in candidates:
+            if candidate.name not in taken and valid(candidate):
+                return candidate.name
+        if not source.is_dir():
+            raise ArchiveUnavailable("версия на исходной Android-полке отсутствует, проверенной копии нет")
+        target = dst_root / android_db.version_dir(c, shelf_id, dst_root, v["package"], v["version_code"],
+                                                    pending=v["role"] == "pending")
+    dst_root.mkdir(exist_ok=True)
+    dst_root.chmod(0o711)
+    partial = dst_root / f".link-{v['id']}.partial"
+    if partial.exists():
+        shutil.rmtree(partial)
+    try:
+        shutil.copytree(source, partial)
+        if not valid(partial):
+            raise ArchiveUnavailable("копия APK при связывании не совпала со снимком версии")
+        os.replace(partial, target)
+        copied.append(target)
+    finally:
+        if partial.exists():
+            store.rmtree_logged(partial, "временная копия APK при связывании")
+    return target.name
 
 
 def _android_running(c, shelf_id: int) -> bool:
@@ -624,23 +688,49 @@ def move_shelf(cfg: Config, c, acct) -> None:
 
 
 def _move_files(cfg: Config, c, acct) -> people.Account:
-    """Перенос каталога полки на acct.shelf_next — под замком скачивания вызывающего. Оба каталога есть (перенос
-    прервался, а прежний код успел положить версию в старый) — версии, которых нет в новом, переезжают туда.
-    → строка Apple ID после переноса."""
+    """Сменить токен только после вывода старого каталога из раздачи и обновления manifest.plist."""
     old, new = cfg.shelf_token(acct), acct.shelf_next
     src, dst = cfg.archive / old, cfg.archive / new
-    if src.is_dir() and not dst.exists():
+    if src.exists() and not dst.exists():
+        if not src.is_dir():
+            raise ArchiveUnavailable("вместо старого каталога полки найден файл")
         os.replace(src, dst)
-    elif src.is_dir():
+    elif src.exists():
+        versions = {v["dir"]: v for v in c.execute("SELECT dir, size, sha256 FROM versions WHERE account_id=?",
+                                                   (acct.id,))}
         for d in src.iterdir():
-            if store.DIR_RE.fullmatch(d.name) and not (dst / d.name).exists():
-                os.replace(d, dst / d.name)
-        with suppress(OSError):  # остались чужие файлы — их покажет appshelf check
-            src.rmdir()
+            if not store.DIR_RE.fullmatch(d.name) or not d.is_dir():
+                continue
+            target = dst / d.name
+            if target.exists():
+                _resolve_ipa_collision(d, target, versions.get(d.name))
+            else:
+                os.replace(d, target)
+        src.rmdir()  # непустой или недоступный корень — перенос всё ещё не завершён
     for m in dst.glob("*/manifest.plist"):
         _relink(m, f"{cfg.public_base}/d/{old}/", f"{cfg.public_base}/d/{new}/")
     people.set_shelf(c, acct.id, new)
     return people.get_account(c, acct.id)
+
+
+def _resolve_ipa_collision(src: Path, dst: Path, version) -> None:
+    def digest(folder: Path) -> str:
+        f = folder / "app.ipa"
+        if not all((folder / name).is_file() for name in ("app.ipa", "manifest.plist", "icon.png")):
+            return ""
+        if version is not None and f.stat().st_size != version["size"]:
+            return ""
+        return ipa.sha256(f)
+
+    old, new = digest(src), digest(dst)
+    expected = version["sha256"] if version is not None else ""
+    if (expected and new == expected) or (not expected and old and old == new):
+        shutil.rmtree(src)
+    elif expected and old == expected:
+        shutil.rmtree(dst)
+        os.replace(src, dst)
+    else:
+        raise ArchiveUnavailable("копии IPA расходятся со снимком версии или друг с другом")
 
 
 def _finish_move(cfg: Config, c, acct):
@@ -648,10 +738,11 @@ def _finish_move(cfg: Config, c, acct):
     удалять из него, иначе файлы лягут в прежний каталог, а строки — к новому. Сбой шары — ArchiveUnavailable."""
     if acct is None or not acct.shelf_next:
         return acct
+    _archive(cfg)
     try:
         return _move_files(cfg, c, acct)
     except OSError as e:
-        raise ArchiveUnavailable(f"перенос каталога полки не завершён: {e.strerror or type(e).__name__}") from e
+        raise ArchiveUnavailable(f"перенос каталога полки не завершён: {store.fs_error(e)}") from e
 
 
 def _relink(manifest: Path, old: str, new: str) -> None:
@@ -673,14 +764,16 @@ def move_shelves(cfg: Config, c) -> None:
             try:
                 move_shelf(cfg, c, acct)
             except (ArchiveUnavailable, AccountBusy, OSError) as e:
-                why = "идёт задание или скачивание" if isinstance(e, AccountBusy) else str(e)  # без адреса Apple ID
+                why = ("идёт задание или скачивание" if isinstance(e, AccountBusy)
+                       else store.fs_error(e) if isinstance(e, OSError) else str(e))
                 print(f"appshelf: каталог полки Apple ID №{acct.id} не перенесён: {why}", file=sys.stderr)
     for shelf in android_db.all_shelves(c):
         if shelf.shelf_next:  # смена токена Android-полки прервалась (rotate-token, смена PIN)
             try:
                 android_fetch.rotate_shelf(cfg, c, shelf.id)
             except (ArchiveUnavailable, AccountBusy, OSError) as e:
-                why = "идёт задание или скачивание" if isinstance(e, AccountBusy) else str(e)
+                why = ("идёт задание или скачивание" if isinstance(e, AccountBusy)
+                       else store.fs_error(e) if isinstance(e, OSError) else str(e))
                 print(f"appshelf: каталог Android-полки №{shelf.id} не перенесён: {why}", file=sys.stderr)
 
 

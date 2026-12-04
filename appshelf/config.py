@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 GB = 1024 ** 3
+DEFAULT_IPATOOL = Path("/var/_sh/appshelf/bin/ipatool")
 TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 PROXY_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 HOST_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
@@ -33,6 +34,14 @@ class Config:
     # APPSHELF_PROXIES: имя → http://… или socks5h://… (бывает с паролем) — только для запросов к Google Play
     proxies: dict[str, str] = field(default_factory=dict, repr=False)
     appgallery_host: str = ""    # APPSHELF_APPGALLERY_HOST: хост API AppGallery; "" — android.appgallery.HOST
+
+    @property
+    def ipatool_executable(self) -> Path:
+        # Keep the legacy installation working until the first complete release is published.
+        current = self.ipatool_bin.parent / "current"
+        if self.ipatool_bin == DEFAULT_IPATOOL and current.is_symlink():
+            return current.resolve(strict=True) / "ipatool"
+        return self.ipatool_bin
 
     @property
     def google_dir(self) -> Path:
@@ -109,7 +118,7 @@ def from_env(env=None) -> Config:
         data_dir=Path(env.get("APPSHELF_DATA", "/var/lib/appshelf")),
         pub_token=token,
         public_base=base.rstrip("/"),
-        ipatool_bin=Path(env.get("APPSHELF_IPATOOL", "/var/_sh/appshelf/bin/ipatool")),
+        ipatool_bin=Path(env.get("APPSHELF_IPATOOL", DEFAULT_IPATOOL)),
         ipatool_home=Path(env.get("APPSHELF_IPATOOL_HOME", "/etc/appshelf")),
         ipatool_proxy=env.get("IPATOOL_PROXY", ""),
         mail_to=env.get("MAIL_TO", ""),

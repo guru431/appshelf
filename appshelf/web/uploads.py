@@ -93,8 +93,10 @@ def register(app, w, scope, shelf_of, ensure):
         def cancel():
             try:
                 with w.conn() as c:
-                    return JSONResponse(manager.cancel_client(c, request.state.who.id, payload.get("client_id")),
-                                        headers={"Cache-Control": "no-store"})
+                    shelf = shelf_of(c, request)
+                    result = manager.cancel_client(c, request.state.who.id, shelf.id if shelf else None,
+                                                   payload.get("client_id"))
+                    return JSONResponse(result, headers={"Cache-Control": "no-store"})
             except UploadError as error:
                 return JSONResponse({"error": error.message}, status_code=error.status)
         return await run_in_threadpool(cancel)

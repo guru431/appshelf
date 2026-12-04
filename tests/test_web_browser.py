@@ -607,6 +607,7 @@ def test_android_version_picker_updates_download_details_and_qr(web, make_web, c
             errors = []
             page.on("pageerror", lambda error: errors.append(error))
             page.route("https://apps.example/**", route)
+            page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value: undefined})")
             for theme in ("light", "dark"):
                 active.get(f"/theme?set={theme}")
                 page.goto("https://apps.example" + path)
@@ -628,7 +629,16 @@ def test_android_version_picker_updates_download_details_and_qr(web, make_web, c
                     assert "?version=" in card.locator(".app-qr a").get_attribute("href")
                     assert "?version=" in card.locator(".app-qr img").get_attribute("src")
                 if path == "/android":
-                    assert "?version=" in card.locator(".more [data-copy]").get_attribute("data-copy")
+                    copy = card.locator(".more [data-copy]")
+                    assert "?version=" in copy.get_attribute("data-copy")
+                    card.locator(".more").evaluate("(menu) => {menu.open = true;}")
+                    copy.evaluate("(button) => {button.after(document.createElement('span')); button.click();}")
+                    first_link = page.evaluate("window.getSelection().toString()")
+                    assert first_link == copy.get_attribute("data-copy")
+                    select.select_option(choices[1])
+                    copy.evaluate("(button) => button.click()")
+                    assert page.evaluate("window.getSelection().toString()") == copy.get_attribute("data-copy")
+                    assert first_link != copy.get_attribute("data-copy")
                     page.screenshot(path=str(cfg.data_dir / f"versions-{width}-{theme}.png"), full_page=True)
                 page.reload()
                 assert "3.0" in page.get_by_label("Версия History app", exact=True).locator("option:checked").inner_text()

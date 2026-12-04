@@ -116,3 +116,35 @@ def test_admin_lists_google_and_deletes_google_only_person(gweb, conn, cfg, cloc
     assert "g1@gmail.example" in gweb.client.get(f"/admin/users/{uid}/delete").text
     r = gweb.client.post(f"/admin/users/{uid}/delete", follow_redirects=False)
     assert r.status_code == 303 and people.get_user(conn, uid) is None and people.google_of(conn, uid) == []
+
+
+@pytest.mark.parametrize("operation", ["delete", "play", "play/disconnect"])
+def test_previous_owner_cannot_modify_google_after_link(gweb, cfg, conn, clock, acct, monkeypatch, operation):
+    from appshelf import jobs
+    from appshelf.android import play
+
+    uid, gid = google_only(conn, clock)
+    sign_in(gweb.client, cfg, conn, clock, uid)
+    token = play.token_dir(cfg, gid)
+    token.mkdir(parents=True)
+    (token / "aas").write_text("fixture")
+    guard = jobs.google_guard
+
+    def linked_before_lock(cfg, c, gid, user_id):
+        jobs.link_users(cfg, c, acct.user_id, uid)
+        return guard(cfg, c, gid, user_id)
+
+    if operation == "delete":
+        remove = jobs.remove_google
+
+        def linked_before_delete(cfg, c, gid, user_id):
+            jobs.link_users(cfg, c, acct.user_id, uid)
+            return remove(cfg, c, gid, user_id)
+
+        monkeypatch.setattr(jobs, "remove_google", linked_before_delete)
+    else:
+        monkeypatch.setattr(jobs, "google_guard", linked_before_lock)
+    response = gweb.client.post(f"/google/{gid}/{operation}", data={"oauth_token": "fixture"})
+    assert response.status_code == 404
+    assert people.get_google(conn, gid).user_id == acct.user_id
+    assert (token / "aas").read_text() == "fixture"

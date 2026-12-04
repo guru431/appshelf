@@ -318,3 +318,34 @@ def test_split_note_shown_on_card(pweb, conn, clock, tmp_path, ctx):
     db.set_checked(conn, shelf.id, "ru.example.app", clock.iso(), "same")
     page = pweb.client.get("/android").text
     assert fetch.SPLIT_UPDATE in page and "Google Play" in page
+
+
+def test_play_search_labels_the_accounts_allowed_to_select_the_result(pweb, cfg, conn, clock, monkeypatch):
+    from appshelf.android import search
+
+    second = people.create_google(conn, 1, "g-other", "second@gmail.example", "Второй", clock.iso())
+    uid, foreign = google_only(conn, clock, "g-foreign")
+    for gid in (pweb.gid, second, foreign):
+        people.set_play(conn, gid, "ok", clock.iso())
+
+    def results(query, *, accounts, **kwargs):
+        options = tuple(search.Option("play", query, query, "Пример", "1.0", account=g.id) for g in accounts)
+        yield search.Update("done", result=search.Results(options, ()))
+
+    monkeypatch.setattr(pweb.sources, "search_events", results)
+    owner = pweb.client.get("/android/search", params={"q": "ru.example.app"})
+    assert "owner@gmail.example" in owner.text and "second@gmail.example" in owner.text
+    assert "g-foreign@gmail.example" not in owner.text
+    reader = pweb.new_browser()
+    sign_in(reader, cfg, conn, clock, uid)
+    assert reader.get("/android/public/search", params={"q": "ru.example.app"}).status_code == 403
+    result = reader.get("/android/search", params={"q": "ru.example.app"})
+    assert "owner@gmail.example" not in result.text and "second@gmail.example" not in result.text
+
+
+def test_connect_play_while_another_shelf_downloads(pweb, connects):
+    from appshelf.ipatool import hold
+
+    with hold(pweb.cfg.download_lock):
+        response = pweb.client.post(f"/google/{pweb.gid}/play", data={"oauth_token": OAUTH}, follow_redirects=False)
+    assert response.status_code == 303 and len(connects.calls) == 1

@@ -96,13 +96,14 @@ def nightly_part(result: str) -> str:
     return next((p for p in result.split(SEP) if p.startswith("Android:")), "")
 
 
-def _job_view(j, filename: str = "") -> dict:
+def _job_view(j, filename: str = "", *, edit: bool = True) -> dict:
     """filename — имя файла докачки (android_uploads), если в задании его нет: подпись вместо «Свой файл»."""
     p = json.loads(j["payload"] or "{}")
-    title = (p.get("name") or (p.get("ref") if j["kind"] == "add" else "") or p.get("filename") or filename
-             or "Свой файл")
-    return {"id": j["id"], "status": j["status"], "error": j["error"], "title": title,
-            "query": p.get("ref", "") if j["kind"] == "add" else "",
+    private_link = not edit and p.get("source") == "link"
+    ref = p.get("ref", "") if j["kind"] == "add" and not private_link else ""
+    title = (p.get("name") or ref or p.get("filename") or filename or ("APK по ссылке" if private_link else "Свой файл"))
+    return {"id": j["id"], "status": j["status"], "error": "источник недоступен" if private_link else j["error"],
+            "title": title, "query": ref,
             "split_only": p.get("split_only", False), "alternatives": p.get("alternatives", [])}
 
 
@@ -350,7 +351,7 @@ def _register_scope(app, w, scope: Scope):
             # задания без карточки: ссылка и свой файл, пока пакет не известен, и их ошибки — до «Скрыть»
             files = dict(c.execute("SELECT job_id, filename FROM android_uploads WHERE shelf_id=? AND job_id IS NOT NULL",
                                    (shelf.id,)).fetchall()) if shelf else {}
-            pending = [_job_view(j, files.get(j["id"], "")) for j in db.open_jobs(c, shelf.id)
+            pending = [_job_view(j, files.get(j["id"], ""), edit=edit) for j in db.open_jobs(c, shelf.id)
                        if j["package"] not in cards or json.loads(j["payload"] or "{}").get("split_only")] if shelf else []
             busy = shelf is not None and db.has_active(c, shelf.id)
             waiting = {a.package: store.android_waiting_reason(c, shelf.id, a.package)
@@ -443,6 +444,7 @@ def _register_scope(app, w, scope: Scope):
                         html = TEMPLATES.get_template("android_search_results.html").render(
                             found=result.options, search_errors=result.errors, on_shelf=on_shelf, saved_hashes=saved_hashes,
                             sources=SOURCES, prefix=p, complete=update.kind == "done",
+                            play_labels={g.id: g.email for g in accounts} if len(accounts) > 1 else {},
                             post_url=lambda path: mutation_url(path, request.state.acct, request.state.who))
                         yield message(update.kind, {"html": html, "count": len(result.options),
                                                    "errors": len(result.errors)})
@@ -512,6 +514,8 @@ def _register_scope(app, w, scope: Scope):
         if original is None or action not in ("download", "page"):
             return not_found()
         source, ref = original["source"], original["source_ref"]
+        if source == "link" and scope.public and not is_owner(request):
+            return not_found()
         try:
             if action == "download":
                 if source in ("upload", "play"):

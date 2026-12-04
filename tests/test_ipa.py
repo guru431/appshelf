@@ -89,3 +89,20 @@ def test_icon_opens_only_png_and_jpeg(tmp_path):
     Image.new("RGB", (8, 8), (255, 0, 0)).save(gif, "GIF")
     png = ipa.extract_icon(make_ipa(tmp_path / "a.ipa", artwork=gif.getvalue(), app_icon=png_bytes((0, 255, 0, 255))))
     assert pixel(png) == (0, 255, 0, 255)
+
+
+def test_oversized_metadata_fails_without_reading_payload(tmp_path, monkeypatch):
+    monkeypatch.setattr(ipa, "MAX_PLIST", 64)
+    with pytest.raises(ipa.IpaError, match="метаданные IPA"):
+        ipa.read_info(make_ipa(tmp_path / "large.ipa"))
+
+
+def test_oversized_artwork_and_cgbi_fall_back(tmp_path, monkeypatch):
+    import struct
+
+    cgbi = cgbi_bytes((200, 100, 50, 255))
+    ihdr = cgbi.index(b"IHDR") + 4
+    invalid = cgbi[:ihdr] + struct.pack(">I", 65536) + cgbi[ihdr + 4:]
+    monkeypatch.setattr(ipa, "MAX_ICON", 1024)
+    app = make_ipa(tmp_path / "large.ipa", artwork=b"x" * 2048, app_icon=invalid)
+    assert ipa.extract_icon(app) == ipa.placeholder_png()

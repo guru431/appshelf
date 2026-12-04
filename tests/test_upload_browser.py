@@ -95,10 +95,15 @@ def test_owner_sees_other_local_upload_and_its_latest_progress(upload_server, lo
         context = browser_context(browser, upload_server)
         try:
             page = context.new_page()
-            page.route("**/android/uploads?*", lambda route: route.fulfill(json={"uploads": [transfer]}))
+            own = dict(transfer, id="b" * 32, filename="mine.apk", mine=True, public=True, package="ru.example.app")
+            page.route("**/android/uploads?*", lambda route: route.fulfill(json={"uploads": [transfer, own]}))
             page.goto(upload_server.base + "/android/add")
-            row = page.locator("[data-pending-list] .row")
+            rows = page.locator("[data-pending-list] .row")
+            row = rows.filter(has_text="member.apk")
             playwright.expect(row).to_contain_text("10:00 UTC")
+            assert row.get_by_role("link", name="Выбрать тот же файл и продолжить").count() == 0
+            resume = rows.filter(has_text="mine.apk").get_by_role("link", name="Выбрать тот же файл и продолжить")
+            assert resume.get_attribute("href") == "/android/public?person=1#source-ru.example.app"
             page.evaluate("""session => new Promise((resolve, reject) => {
               const req = indexedDB.open('appshelf-apk-uploads', 1);
               req.onerror = () => reject(req.error);
@@ -380,4 +385,33 @@ def test_quota_fallback_reselects_file_without_reuploading_saved_parts(upload_se
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
         finally:
             server.state.hold = False
+            browser.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", [
+    "indexedDB.open = () => { throw new DOMException('Denied', 'SecurityError'); }",
+    "IDBObjectStore.prototype.put = () => { throw new DOMException('Full', 'QuotaExceededError'); }",
+])
+def test_unavailable_indexeddb_submits_selected_file_as_multipart(upload_server, conn, tmp_path, local_chromium, failure):
+    playwright, executable = local_chromium
+    file = make_apk(tmp_path / "fallback.apk")
+    with playwright.sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=executable, headless=True)
+        context = browser_context(browser, upload_server)
+        try:
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script(failure)
+            page.goto(upload_server.base + "/android/add#add-file")
+            form = page.locator("form[data-apk-upload]")
+            form.locator("input[type=file]").set_input_files(file)
+            with page.expect_response(lambda response: response.request.method == "POST"
+                                      and "/android/add/upload" in response.url) as reply:
+                form.get_by_role("button", name="Загрузить", exact=True).click()
+            assert reply.value.status == 303
+            assert conn.execute("SELECT COUNT(*) FROM android_uploads").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
+        finally:
+            context.close()
             browser.close()

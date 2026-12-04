@@ -1,6 +1,5 @@
 <script>
 (function () {
-  if (window.ApkUploads) return;
   if (!window.XMLHttpRequest || !window.FormData) return;
   function size(bytes) {
     if (bytes < 1048576) return Math.ceil(bytes / 1024) + ' КБ';
@@ -9,8 +8,7 @@
   document.querySelectorAll('form[data-apk-upload]').forEach(function (form) {
     var active = false, feedback = form.querySelector('[data-upload-feedback]');
     var progress = form.querySelector('[data-upload-progress]'), status = form.querySelector('[data-upload-status]');
-    form.addEventListener('submit', function (event) {
-      event.preventDefault();
+    function send() {
       if (active) return;
       var file = form.elements.file.files[0];
       if (!file) { form.reportValidity(); return; }
@@ -74,7 +72,15 @@
       } catch (error) {
         fail('Не удалось начать отправку APK. Выберите файл заново и повторите загрузку.');
       }
+    }
+    form.addEventListener('apk-multipart', send);
+    if (!window.ApkUploads) form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      send();
     });
   });
+  if (window.ApkUploads) window.ApkUploads.multipart = function (form) {
+    form.dispatchEvent(new Event('apk-multipart'));
+  };
 }());
 </script>

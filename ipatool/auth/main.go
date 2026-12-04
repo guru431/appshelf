@@ -1,9 +1,8 @@
 // Appshelf adapter for the pinned upstream native Apple authentication engine.
-// Passwords stay on stdin/in memory. Only the C++ client writes account files.
+// Passwords and one-time codes stay on stdin/in memory. Only the C++ client writes account files.
 package main
 
 import (
-    "bufio"
     "bytes"
     "context"
     "crypto/rand"
@@ -73,7 +72,7 @@ func main() {
     log.SetOutput(io.Discard)
     zerolog.SetGlobalLevel(zerolog.Disabled)
     if len(os.Args)==2 && os.Args[1]=="--help" {
-        fmt.Println("Appshelf native Apple login: password via stdin; --prepare preloads verified assets")
+        fmt.Println("Appshelf native Apple login: password and 2FA code via stdin; --prepare preloads verified assets")
         return
     }
     exe,err:=os.Executable()
@@ -107,12 +106,13 @@ func main() {
         return
     }
     values:=map[string]string{}
-    stdinPassword:=false
+    stdinPassword,stdinCode:=false,false
     for i:=1;i<len(os.Args);i++ {
         arg:=os.Args[i]
         switch arg {
         case "auth","login":
         case "--password-stdin": stdinPassword=true
+        case "--auth-code-stdin": stdinCode=true
         case "-e","--email","--auth-code","--format":
             if i+1>=len(os.Args) { fail(1,"usage","missing authentication argument") }
             i++; values[arg]=os.Args[i]
@@ -121,11 +121,10 @@ func main() {
     }
     email:=values["-e"]; if email=="" { email=values["--email"] }
     if email=="" || !stdinPassword { fail(1,"usage","email and password stdin are required") }
-    reader:=bufio.NewReader(io.LimitReader(os.Stdin,65537))
-    password,readErr:=reader.ReadString('\n')
-    if readErr!=nil && readErr!=io.EOF { fail(1,"usage","password stdin could not be read") }
-    password=strings.TrimSuffix(strings.TrimSuffix(password,"\n"),"\r")
-    if password=="" || len(password)>65536 { fail(1,"usage","invalid password input") }
+    if stdinCode && values["--auth-code"]!="" { fail(1,"usage","choose one authentication code input") }
+    password,code,inputErr:=loginInput(os.Stdin,stdinCode)
+    if inputErr!=nil { fail(1,"usage",inputErr.Error()) }
+    if !stdinCode { code=values["--auth-code"] }
     // Match the outer ipatool timeout while keeping every password-bearing process bounded.
     timer:=time.AfterFunc(110*time.Second,func(){ fail(1,"timeout","native Apple authentication timed out") })
     defer timer.Stop()
@@ -139,15 +138,15 @@ func main() {
     if !filepath.IsAbs(home) { fail(1,"usage","absolute account HOME required") }
     config:=filepath.Join(home,".ipatool")
     if err=os.MkdirAll(config,0700); err!=nil { fail(1,"save_failed","account directory unavailable") }
-    jar,err:=loadCookies(config,values["--auth-code"]!="")
+    jar,err:=loadCookies(config,code!="")
     if err!=nil { fail(1,"save_failed","authentication cookies unavailable") }
     keychain:=&deviceState{path:filepath.Join(config,"adi-state")}
     if keychain.usable()!=nil { fail(1,"save_failed","Apple device state cannot be saved on this machine") }
     client:=appstore.NewAppStore(appstore.Args{Keychain:keychain,CookieJar:jar,
         Machine:fixedMachine{identity.GUID,home},OperatingSystem:operatingsystem.New()})
     event("start",0)
-    result,err:=client.Login(appstore.LoginInput{Email:email,Password:password,AuthCode:values["--auth-code"]})
-    password=""
+    result,err:=client.Login(appstore.LoginInput{Email:email,Password:password,AuthCode:code})
+    password,code="",""
     if err!=nil { exit,code,message:=errorCode(err); fail(exit,code,message) }
     result.Account.Password=""
     payload,err:=json.Marshal(result.Account)

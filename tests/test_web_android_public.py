@@ -481,3 +481,21 @@ def test_public_fourpda_copy_is_refreshed_only_by_copying(web, conn, clock):
     assert "копия не удалась" in page and f"/android/public/apps/{PKG}/retry" not in page
     web.client.post(f"/android/public/apps/{PKG}/retry")
     assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE shelf_id=?", (public.id,)).fetchone()[0] == 0
+
+
+def test_direct_source_and_job_details_are_private(web, member, conn, tmp_path, monkeypatch):
+    from appshelf.android import net
+
+    url = "https://source.example/app.apk?signature=temporary"
+    monkeypatch.setattr(net, "check_url", lambda value: value)
+    monkeypatch.setattr(web.sources, "download_url", lambda source, ref: ref, raising=False)
+    assert web.client.post("/android/public/add/link", data={"url": url}, follow_redirects=False).status_code == 303
+    assert url in web.client.get("/android/public").text
+    page = member.get("/android/public")
+    assert url not in page.text and "APK по ссылке" in page.text
+    web.sources.apks[url] = make_apk(tmp_path / "direct.apk")
+    work(web, conn)
+    download = f"/android/public/apps/{PKG}/source/download"
+    assert member.get(download, follow_redirects=False).status_code == 404
+    response = web.client.get(download, follow_redirects=False)
+    assert response.status_code == 302 and response.headers["Location"] == url

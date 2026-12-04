@@ -444,9 +444,55 @@ def _clean_restore_archive(root: Path, files: dict[Path, str]) -> None:
     prune(root)
 
 
-def prepare_restore(cfg: Config, out: Path) -> Path:
+@dataclass(frozen=True)
+class RestoreSpace:
+    files: int
+    total: int
+    reused: int
+    to_copy: int
+    required: int
+    free: int
+
+    def text(self) -> str:
+        return (f"Файлов: {self.files}, объём: {self.total} байт, пригодная копия: {self.reused} байт, "
+                f"к копированию: {self.to_copy} байт, требуется свободных: {self.required} байт, "
+                f"свободно: {self.free} байт")
+
+
+def _restore_plan(files, source: Path, archive: Path, snapshot: Path):
+    remaining = []
+    total = reused = growth = peak = 0
+    for relative, digest in files.items():
+        src, target = source / relative, archive / relative
+        if not src.is_file() or src.resolve() != src:
+            raise BackupError("файл архива недоступен или изменился — повторите подготовку")
+        if target.resolve() != target or (target.exists() and not target.is_file()):
+            raise BackupError("в рабочем каталоге набора обнаружен посторонний объект")
+        size = src.stat().st_size
+        total += size
+        expected = digest or ipa.sha256(src)
+        old_size = target.stat().st_size if target.is_file() else 0
+        if target.is_file() and old_size == size and ipa.sha256(target) == expected:
+            reused += size
+            continue
+        remaining.append((src, target, expected))
+        peak = max(peak, growth + size)  # старый файл ещё занимает место до os.replace
+        growth += size - old_size
+    database_size = snapshot.stat().st_size
+    peak = max(peak, growth + database_size)
+    volume = archive
+    while not volume.exists():
+        volume = volume.parent
+    estimate = RestoreSpace(len(files) + 1, total + database_size, reused, total + database_size - reused,
+                            peak, shutil.disk_usage(volume).free)
+    return remaining, estimate
+
+
+def prepare_restore(cfg: Config, out: Path, *, estimate_only: bool = False, report_space=None) -> Path | RestoreSpace:
     """Copy the snapshot's archive files and atomically publish a verified, resumable recovery set."""
     out = out.parent.resolve() / out.name
+    if not out.parent.is_dir():
+        raise BackupError("родительский каталог назначения должен существовать")
     stage = out.with_name(f".{out.name}.appshelf-partial")
     outside_archive(cfg, out)
     outside_archive(cfg, stage)
@@ -455,33 +501,37 @@ def prepare_restore(cfg: Config, out: Path) -> Path:
         if out.exists() or out.is_symlink():
             raise BackupError("для набора нужен новый каталог назначения")
         marker = stage / ".appshelf-restore"
-        if not stage.exists() and not stage.is_symlink():
+        if not estimate_only and not stage.exists() and not stage.is_symlink():
             stage.mkdir(mode=0o700)
             marker.touch(mode=0o600, exist_ok=False)
-        if (not stage.is_dir() or stage.resolve() != stage or marker.is_symlink() or not marker.is_file()
+        if (stage.exists() or stage.is_symlink()) and (
+                not stage.is_dir() or stage.resolve() != stage or marker.is_symlink() or not marker.is_file()
                 or os.name != "nt" and (stage.stat().st_uid != os.geteuid() or stage.stat().st_mode & 0o077)):
             raise BackupError("нужен закрытый рабочий каталог, созданный командой restore-set")
         archive = stage / "pub"
-        archive.mkdir(exist_ok=True)
+        if not estimate_only:
+            archive.mkdir(exist_ok=True)
         if archive.resolve() != archive:
             raise BackupError("в рабочем каталоге набора обнаружена ссылка")
         snapshot = backup(cfg.db, Path(tmp))
         with closing(open_ro(snapshot)) as c:
             files = _restore_inventory(cfg, c)
-        _clean_restore_archive(archive, files)
         source = jobs._archive(cfg).resolve()
         part = stage / ".file.partial"
         if part.is_symlink() or (part.exists() and not part.is_file()):
             raise BackupError("в рабочем каталоге набора обнаружен посторонний объект")
-        part.unlink(missing_ok=True)
+        if not estimate_only:
+            _clean_restore_archive(archive, files)
+            part.unlink(missing_ok=True)
+        plan, space = _restore_plan(files, source, archive, snapshot)
+        if estimate_only:
+            return space
+        if report_space is not None:
+            report_space(space)
+        if space.required > space.free:
+            raise BackupError("на целевом томе недостаточно места для набора восстановления")
         try:
-            for relative, digest in files.items():
-                src, target = source / relative, archive / relative
-                if not src.is_file() or src.resolve() != src:
-                    raise BackupError("файл архива недоступен или изменился — повторите подготовку")
-                expected = digest or ipa.sha256(src)
-                if target.is_file() and ipa.sha256(target) == expected:
-                    continue
+            for src, target, expected in plan:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, part)
                 if ipa.sha256(part) != expected:
@@ -511,7 +561,9 @@ def builds(cfg: Config, today: date) -> list[str]:
     """Собраны ли bin/ipatool и bin/ipatool-auth из выложенных исходников и когда — для appshelf check, на его код
     возврата не влияет. Отпечаток — как в deploy/install.sh: SHA-256 подряд UPSTREAM и патчей (у ipatool-auth —
     UPSTREAM и *.go), дата сборки — время файла отпечатка. Исходников рядом с bin/ нет (не сервер) — пусто."""
-    src, bin_dir = cfg.ipatool_bin.parent.parent / "ipatool", cfg.ipatool_bin.parent
+    src = cfg.ipatool_bin.parent.parent / "ipatool"
+    tool = cfg.ipatool_executable
+    bin_dir = tool.parent
     if not src.is_dir():
         return []
     lines = []
@@ -525,7 +577,7 @@ def builds(cfg: Config, today: date) -> list[str]:
         except FileNotFoundError:  # исходников этой сборки в выложенном коде нет — сверять не с чем
             continue
         stamp = bin_dir / f"{name}.src-sha256"
-        executable = cfg.ipatool_bin if name == "ipatool" else bin_dir / name
+        executable = tool if name == "ipatool" else bin_dir / name
         if not executable.is_file() or not os.access(executable, os.X_OK):
             lines.append(f"{name}: исполняемый файл отсутствует или недоступен — пересоберите")
             continue

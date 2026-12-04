@@ -121,7 +121,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
             return link_page(request, keep, gone, "Список удаляемых версий изменился. Проверьте его и подтвердите заново", 409)
         except jobs.LinkRefused as e:  # у уходящего появился Apple ID, пока шёл запрос
             return link_page(request, keep, gone, str(e) if "4PDA" in str(e) else BOTH_APPLE, 400, refused=True)
-        except jobs.ArchiveUnavailable:
+        except (jobs.ArchiveUnavailable, OSError):
             return link_page(request, keep, gone, LINK_ARCHIVE_DOWN, 503)
         except jobs.AccountBusy:
             return link_page(request, keep, gone, ANDROID_BUSY, 409)
@@ -164,7 +164,9 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
             return PlainTextResponse("not found", status_code=404)
         try:
             with w.conn() as c:
-                gone = jobs.remove_google(w.cfg, c, gid)
+                gone = jobs.remove_google(w.cfg, c, gid, g.user_id)
+        except jobs.GoogleOwnershipChanged:
+            return PlainTextResponse("not found", status_code=404)
         except jobs.ArchiveUnavailable:
             return google_confirm(request, g, ARCHIVE_DOWN, 503)
         except jobs.AccountBusy:
@@ -190,25 +192,31 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         g = own_google(request, gid)
         if g is None:
             return PlainTextResponse("not found", status_code=404)
-        if any(u.role == people.OWNER for u in request.state.users):
+        owner = any(u.role == people.OWNER for u in request.state.users)
+        if owner:
             proxy = proxy.strip()
             if proxy and proxy not in w.cfg.proxies:
                 return connect_page(request, g, NO_PROXY, 400)
         elif proxy:
             return connect_page(request, g, OWNER_PROXY, 403)
-        else:
-            proxy = g.proxy  # выбрал владелец раньше
         if not oauth_token.strip():
             return connect_page(request, g, NO_TOKEN, 400)
 
-        def connected(country):
-            with w.conn() as c, store.tx(c):
-                if people.get_google(c, g.id) is None:
-                    raise play.PlayAccountGone("Google-аккаунт удалён")
-                people.set_proxy(c, g.id, proxy)
-                people.set_play(c, g.id, "ok", w.now(), country)
         try:
-            play.connect(w.cfg, g.id, g.email, oauth_token.strip(), proxy, on_saved=connected)
+            with w.conn() as c, jobs.google_guard(w.cfg, c, g.id, g.user_id) as current:
+                if not owner:
+                    proxy = current.proxy  # выбрал владелец раньше
+
+                def connected(country):
+                    with store.tx(c):
+                        people.set_proxy(c, g.id, proxy)
+                        people.set_play(c, g.id, "ok", w.now(), country)
+
+                play.connect(w.cfg, g.id, current.email, oauth_token.strip(), proxy, on_saved=connected)
+        except jobs.GoogleOwnershipChanged:
+            return PlainTextResponse("not found", status_code=404)
+        except jobs.AccountBusy:
+            return connect_page(request, g, ANDROID_BUSY, 409)
         except play.PlayError as e:  # тексты без токенов (play.py)
             return connect_page(request, g, str(e), 400)
         except net.FetchError as e:
@@ -231,10 +239,13 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         g = own_google(request, gid)
         if g is None:
             return PlainTextResponse("not found", status_code=404)
-        def disconnected():
-            with w.conn() as c:
-                people.set_play(c, g.id, "none", w.now())
-        play.disconnect(w.cfg, g.id, on_removed=disconnected)
+        try:
+            with w.conn() as c, jobs.google_guard(w.cfg, c, g.id, g.user_id):
+                play.disconnect(w.cfg, g.id, on_removed=lambda: people.set_play(c, g.id, "none", w.now()))
+        except jobs.GoogleOwnershipChanged:
+            return PlainTextResponse("not found", status_code=404)
+        except jobs.AccountBusy:
+            return PlainTextResponse(ANDROID_BUSY, status_code=409)
         return back("/apple")
 
     @app.get("/apple/add", response_class=HTMLResponse)

@@ -494,19 +494,20 @@ copied.setAttribute('role', 'status');
 copied.setAttribute('data-copy-status', '');
 copied.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';
 document.body.append(copied);
+var manualCopy = new WeakMap();
 addEventListener('click', function (e) {   // «Скопировать ссылку»: адрес — в data-copy; буфер недоступен — показать адрес
   var b = e.target.closest && e.target.closest('[data-copy]');
   if (!b) return;
   e.preventDefault();
   var link = b.getAttribute('data-copy');
   function show() {   // показанный адрес выделен: остаётся «Скопировать» системного меню
-    var code = b.nextElementSibling;
+    var code = manualCopy.get(b);
     if (!code) {
       code = document.createElement('code');
-      code.textContent = link;
       b.after(code);
+      manualCopy.set(b, code);
     }
-    if (code.tagName !== 'CODE') return;
+    code.textContent = b.getAttribute('data-copy');
     var range = document.createRange(), selection = getSelection();
     range.selectNodeContents(code);
     selection.removeAllRanges();

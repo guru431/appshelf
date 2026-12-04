@@ -308,7 +308,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         # шага нет — возможно, это повторное «Войти»: finish отдаст итог первого запроса, если код тот же
         code = "".join(code.split())
         if pending is not None:
-            if not (code.isdigit() and len(code) == 6):  # опечатка в форме — не попытка входа, шаг не расходуем
+            if not (code.isascii() and code.isdigit() and len(code) == 6):  # опечатка в форме — не попытка входа, шаг не расходуем
                 return again("Код — 6 цифр", 400, step=2)
         if pending is not None and pending.account_id is not None:
             with w.conn() as c:

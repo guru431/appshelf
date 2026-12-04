@@ -887,3 +887,36 @@ def test_check_with_stale_shelf_writes_to_new_dir(ctx, cfg, conn, clock, tmp_pat
     ctx.sources._latest[PKG] = Latest(2, "", True)
     assert fetch.check_app(ctx.env, conn, shelf, db.get_app(conn, shelf.id, PKG), tmp_path / "w") == "updated"
     assert on_shelf(cfg, new) == [f"{PKG}-1", f"{PKG}-2"] and not (cfg.archive / shelf.shelf).exists()
+
+
+@pytest.mark.parametrize("kind", ["add", "upload"])
+def test_failed_first_apk_publication_updates_card_and_job(ctx, cfg, conn, clock, tmp_path, monkeypatch, kind):
+    shelf = shelf_of(conn, clock)
+    path = make_apk(tmp_path / "app.apk")
+    ref = "https://example.test/app.apk"
+    ctx.sources.apks[ref] = path
+    payload = {"source": "link", "ref": ref} if kind == "add" else {"path": str(path)}
+    real_replace = fetch.os.replace
+
+    def fail_archive_write(src, dst):
+        if dst.parent == cfg.archive / shelf.shelf:
+            raise OSError("test archive write failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fetch.os, "replace", fail_archive_write)
+    result = run(ctx, conn, shelf, kind, clock, **payload)
+    app = db.get_app(conn, shelf.id, PKG)
+    assert result["package"] == PKG and result["status"] == "error"
+    assert app["status"] == "error" and app["last_error"] == result["error"]
+    assert db.current_version(conn, shelf.id, PKG) is None
+
+
+def test_recover_marks_old_card_without_a_live_job(conn, clock):
+    shelf = shelf_of(conn, clock)
+    db.put_app(conn, shelf.id, PKG, "Пример", "upload", "", clock.iso())
+    waiting = "ru.example.waiting"
+    db.put_app(conn, shelf.id, waiting, waiting, "link", "https://example.test/next.apk", clock.iso())
+    db.enqueue(conn, shelf.id, "add", clock.iso(), payload={"source": "link", "ref": "https://example.test/next.apk"})
+    fetch.recover(conn, clock.iso())
+    assert db.get_app(conn, shelf.id, PKG)["status"] == "error"
+    assert db.get_app(conn, shelf.id, waiting)["status"] == "queued"

@@ -1,5 +1,5 @@
 [Unit]
-Description=appshelf — ночной снимок базы в 05:30, после ночной проверки
+Description=appshelf — ночной снимок базы в 05:30 независимо от ночной проверки
 
 [Timer]
 OnCalendar=*-*-* 05:30:00

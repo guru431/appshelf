@@ -54,6 +54,10 @@ class Uploads:
         moment = datetime.fromisoformat(now)
         cutoff, empty = (moment - TTL).isoformat(), (moment - EMPTY_TTL).isoformat()
         with LOCK:
+            # Квитанции из снимка SQLite не содержат локальных файлов докачки.
+            for (upload_id,) in c.execute("SELECT id FROM android_uploads WHERE job_id IS NULL").fetchall():
+                if not self.folder(upload_id).is_dir():
+                    c.execute("DELETE FROM android_uploads WHERE id=?", (upload_id,))
             for row in c.execute("SELECT u.* FROM android_uploads u WHERE "
                                  "(u.updated_at < ? OR (u.job_id IS NULL AND u.parts='{}' AND u.updated_at < ?) "
                                  "OR NOT EXISTS (SELECT 1 FROM users WHERE id=u.user_id) "
@@ -92,7 +96,7 @@ class Uploads:
                         "AND EXISTS (SELECT 1 FROM users WHERE id=u.user_id) "
                         "AND EXISTS (SELECT 1 FROM android_shelves WHERE id=u.shelf_id)",
                         (upload_id, user_id, shelf_id)).fetchone()
-        if row is None:
+        if row is None or row["job_id"] is None and not self.folder(upload_id).is_dir():
             raise UploadError(404, "Загрузка недоступна. Отмените эту передачу и выберите файл заново")
         age = datetime.fromisoformat(now) - datetime.fromisoformat(row["updated_at"])
         if row["job_id"] is None and (age > TTL or age > EMPTY_TTL and not json.loads(row["parts"])):
@@ -121,12 +125,13 @@ class Uploads:
         """Незавершённые загрузки участника (владельцу — всех) для страницы «Добавить»."""
         with LOCK, store.tx(c):
             self.cleanup(c, now)
-            rows = c.execute("SELECT u.*, p.name AS person FROM android_uploads u JOIN users p ON p.id=u.user_id "
+            rows = c.execute("SELECT u.*, p.name AS person, s.user_id IS NULL AS public FROM android_uploads u "
+                             "JOIN users p ON p.id=u.user_id JOIN android_shelves s ON s.id=u.shelf_id "
                              "WHERE u.job_id IS NULL AND (? OR u.user_id=?) ORDER BY u.created_at",
                              (everyone, user_id)).fetchall()
         return [{"id": r["id"], "filename": r["filename"], "name": r["name"], "package": r["package"],
                  "size": r["size"], "received": self.received(r), "updated_at": r["updated_at"],
-                 "person": r["person"], "mine": r["user_id"] == user_id} for r in rows]
+                 "person": r["person"], "mine": r["user_id"] == user_id, "public": bool(r["public"])} for r in rows]
 
     def by_id(self, c, upload_id: str):
         """Любая загрузка — для отмены владельцем со страницы «Добавить»."""
@@ -136,13 +141,20 @@ class Uploads:
             raise UploadError(404, "Загрузка уже отменена или завершена")
         return row
 
-    def cancel_client(self, c, user_id: int, client_id) -> dict:
+    @staticmethod
+    def _client_upload(c, user_id: int, client_id: str):
+        return c.execute("SELECT * FROM android_uploads WHERE user_id=? AND (client_id=? OR id=(SELECT upload_id "
+                         "FROM android_upload_clients WHERE user_id=? AND client_id=?))",
+                         (user_id, client_id, user_id, client_id)).fetchone()
+
+    def cancel_client(self, c, user_id: int, shelf_id: int | None, client_id) -> dict:
         """Отмена передачи, чей ответ на создание не дошёл до браузера: по её client_id, без номера загрузки."""
         if not isinstance(client_id, str) or not HEX.fullmatch(client_id):
             raise UploadError(400, "Неверные сведения о файле")
         with LOCK:
-            row = c.execute("SELECT * FROM android_uploads WHERE user_id=? AND client_id=?",
-                            (user_id, client_id)).fetchone()
+            row = self._client_upload(c, user_id, client_id)
+            if row is not None and row["shelf_id"] != shelf_id:
+                raise UploadError(409, "Эта передача закреплена за другой полкой")
             if row is not None and row["job_id"] is not None:
                 return {"job_id": row["job_id"]}
             if row is not None:
@@ -169,8 +181,7 @@ class Uploads:
                     or not c.execute("SELECT 1 FROM android_shelves WHERE id=?", (shelf_id,)).fetchone()
                     or package and not db.get_app(c, shelf_id, package)):
                 raise UploadError(404, "Полка или приложение больше не существует")
-            previous = c.execute("SELECT * FROM android_uploads WHERE user_id=? AND client_id=?",
-                                 (user_id, client)).fetchone()
+            previous = self._client_upload(c, user_id, client)
             if previous is not None:
                 if (previous["shelf_id"], previous["size"], previous["fingerprint"], previous["package"]) != (
                         shelf_id, size, fingerprint, package):
@@ -180,6 +191,7 @@ class Uploads:
                                  "AND fingerprint=? AND package=? AND job_id IS NULL ORDER BY created_at DESC LIMIT 1",
                                  (user_id, shelf_id, size, fingerprint, package)).fetchone()
             if previous is not None:
+                c.execute("INSERT INTO android_upload_clients VALUES (?,?,?)", (user_id, client, previous["id"]))
                 return self.view(previous)
             moment, rows = datetime.fromisoformat(now), c.execute("SELECT * FROM android_uploads").fetchall()
             mine = [item for item in rows if item["user_id"] == user_id and item["job_id"] is None]

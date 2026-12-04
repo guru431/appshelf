@@ -5,6 +5,7 @@
 WAL, busy_timeout и явные транзакции BEGIN IMMEDIATE (tx). Версия схемы — PRAGMA user_version."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 # Откат — выложить прежний коммит: базу новее себя код берёт, только если её переход записал в state
 # schema_readable_by самую старую годную ей версию кода, иначе MigrationError. Правило для переходов с версии 4:
 # лишь добавляющий столбцы с умолчаниями или таблицы, которых прежний код не читает, пишет туда прежний
@@ -146,6 +147,9 @@ CREATE TABLE IF NOT EXISTS android_uploads (id TEXT PRIMARY KEY, user_id INTEGER
     client_id TEXT NOT NULL, package TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL,
     size INTEGER NOT NULL, fingerprint TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL, job_id INTEGER, UNIQUE(user_id, client_id));
+CREATE TABLE IF NOT EXISTS android_upload_clients (
+    user_id INTEGER NOT NULL, client_id TEXT NOT NULL, upload_id TEXT NOT NULL, PRIMARY KEY (user_id, client_id));
+CREATE INDEX IF NOT EXISTS android_upload_clients_upload ON android_upload_clients (upload_id);
 CREATE TABLE IF NOT EXISTS pin_attempts (key TEXT PRIMARY KEY, count INTEGER NOT NULL, first_at TEXT NOT NULL,
     blocked_until TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS google_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -276,7 +280,7 @@ def _upgrade(c, owner_email: str) -> None:
         if version >= SCHEMA_VERSION:
             return
         tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version in (4, 5, 6, 7, 8, 9, 10):  # Additive tables and defaulted columns keep older code compatible.
+        if version in (4, 5, 6, 7, 8, 9, 10, 11):  # Additive tables and defaulted columns keep older code compatible.
             _create(c)
             for table, column in V8_COLUMNS:
                 if column.split()[0] not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
@@ -296,6 +300,8 @@ def _upgrade(c, owner_email: str) -> None:
             _fill_v4(c)
         else:
             _create(c)
+        c.execute("""CREATE TRIGGER IF NOT EXISTS android_upload_clients_cleanup AFTER DELETE ON android_uploads
+                     BEGIN DELETE FROM android_upload_clients WHERE upload_id=old.id; END""")
         # Старые схемы 1–3 имеют отдельный путь перехода: новые столбцы нужны и им.
         for table, column in V9_COLUMNS + V10_COLUMNS:
             if column.split()[0] not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
@@ -753,15 +759,21 @@ def remove_version(c, aid: int, root: Path, app_id: int, version_id: int, snapsh
 def remove_dirs(root: Path, names) -> None:
     for name in names:
         if DIR_RE.fullmatch(name):  # имя из базы, но rmtree без проверки формы не делаем
-            rmtree_logged(root / name)
+            rmtree_logged(root / name, f"версия {name}")
 
 
-def rmtree_logged(path: Path) -> None:
+def fs_error(exc: OSError) -> str:
+    """Описание системной ошибки без имён файлов и текста составных ошибок shutil."""
+    code = errno.errorcode.get(exc.errno)
+    return f"{type(exc).__name__} ({code})" if code else type(exc).__name__
+
+
+def rmtree_logged(path: Path, label: str = "каталог архива") -> None:
     """Удаление каталога на шаре после коммита: строк в базе уже нет, повторить удаление нечем — ошибка
     (EBUSY, EIO, шара отвалилась) идёт в журнал службы, чтобы остаток было видно. Каталога нет — не ошибка."""
     def log(func, p, exc):
         if not isinstance(exc, FileNotFoundError):
-            print(f"appshelf: не удалось удалить {p}: {exc}", file=sys.stderr)
+            print(f"appshelf: не удалось удалить ({label}): {fs_error(exc)}", file=sys.stderr)
 
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=log)

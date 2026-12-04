@@ -375,7 +375,7 @@ def test_upload_cleanup_failure_does_not_stop_worker(web, cfg, conn, capsys, mon
     def busy(path, ignore_errors=False, onerror=None, onexc=None, **kwargs):
         if str(path) != str(orphan):
             return real(path, ignore_errors=ignore_errors, onerror=onerror, onexc=onexc, **kwargs)
-        error = PermissionError("busy")
+        error = PermissionError(13, "busy", str(orphan))
         if ignore_errors:
             return None
         if onexc:
@@ -386,7 +386,8 @@ def test_upload_cleanup_failure_does_not_stop_worker(web, cfg, conn, capsys, mon
 
     monkeypatch.setattr(shutil, "rmtree", busy)
     uploads.Uploads(cfg).cleanup(conn, web.app.state.worker.env.now())
-    assert "busy" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "EACCES" in err and orphan.name not in err
     monkeypatch.setattr(uploads.Uploads, "cleanup", lambda *args: (_ for _ in ()).throw(OSError("uploads root")))
     worker = web.app.state.worker
     worker.recover()
@@ -413,3 +414,72 @@ def test_lost_part_is_invalidated_for_retry_without_losing_other_parts(cfg, conn
     assert state["parts"] == {"0": hashlib.sha256(b"abc").hexdigest()}
     manager.part(conn, row, 1, b"def", hashlib.sha256(b"def").hexdigest(), clock.iso())
     assert manager.finish(conn, row, clock.iso())["job_id"] is not None
+
+
+def test_backup_receipt_without_local_chunks_can_restart(web, conn, cfg, clock, acct, tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+    from appshelf import integrity
+
+    raw = b"old chunk"
+    initial = web.client.post("/android/uploads", json=payload(raw)).json()
+    assert post_part(web.client, "/android/uploads/" + initial["id"], acct.user_id, 0, raw).status_code == 200
+    restored = replace(cfg, data_dir=tmp_path / "restored")
+    integrity.backup(cfg.db, restored.data_dir)
+    with closing(store.connect(restored.db)) as c:
+        manager = uploads.Uploads(restored)
+        shelf = db.shelf_for_user(c, acct.user_id)
+        with pytest.raises(uploads.UploadError) as expired:
+            manager.get(c, initial["id"], acct.user_id, shelf.id, clock.iso())
+        assert expired.value.status == 404
+        fresh = manager.create(c, acct.user_id, shelf.id, payload(raw), clock.iso())
+        assert fresh["id"] != initial["id"] and not fresh["parts"]
+        row = manager.get(c, fresh["id"], acct.user_id, shelf.id, clock.iso())
+        manager.part(c, row, 0, raw, hashlib.sha256(raw).hexdigest(), clock.iso())
+        assert manager.finish(c, row, clock.iso())["job_id"]
+
+
+def test_cancel_reselected_upload_by_client_id_releases_parts(web, conn, cfg, acct):
+    raw = b"same file"
+    initial = web.client.post("/android/uploads", json=payload(raw)).json()
+    endpoint = "/android/uploads/" + initial["id"]
+    assert post_part(web.client, endpoint, acct.user_id, 0, raw).status_code == 200
+    second = web.new_browser()
+    second.cookies.update(web.client.cookies)
+    alias = "b" * 32
+    assert second.post("/android/uploads", json=payload(raw, client_id=alias)).json()["id"] == initial["id"]
+    assert second.post("/android/public/uploads/cancel", json={"client_id": alias}).status_code == 409
+    assert second.post("/android/uploads/cancel", json={"client_id": alias}).json() == {"cancelled": True}
+    assert not web.client.get("/android/uploads").json()["uploads"]
+    assert not uploads.Uploads(cfg).folder(initial["id"]).exists()
+    assert conn.execute("SELECT COUNT(*) FROM android_upload_clients").fetchone()[0] == 0
+
+
+def test_multipart_reserves_person_before_disk_check(web, acct, monkeypatch):
+    from threading import Event
+
+    checked, release = Event(), Event()
+    env = web.app.state.w.env
+
+    def disk_free(path):
+        if not checked.is_set():
+            checked.set()
+            assert release.wait(5)
+            return jobs.RESERVE
+        return 50 * jobs.GB
+
+    monkeypatch.setattr(env, "disk_free", disk_free)
+
+    def send():
+        return web.client.post(f"/android/add/upload?person={acct.user_id}", files={"file": ("sample.apk", b"sample")},
+                               follow_redirects=False)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(send)
+        try:
+            assert checked.wait(5)
+            assert pool.submit(send).result(timeout=5).status_code == 429
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 507
+    assert send().status_code == 303

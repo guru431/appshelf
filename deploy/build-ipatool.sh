@@ -1,6 +1,6 @@
 #!/bin/bash
 # Сборка bin/ipatool с машины разработчика, после deploy/deploy.sh: bash deploy/build-ipatool.sh
-# Собирается выложенное на сервер (/var/_sh/appshelf/ipatool) — с ним deploy/install.sh сверяет bin/ipatool.src-sha256.
+# Собирается выложенное на сервер (/var/_sh/appshelf/ipatool) — с ним deploy/install.sh сверяет bin/current/ipatool.src-sha256.
 # Сборка — deploy/build-ipatool-docker.sh на хосте с Docker и sudo без пароля: APPSHELF_BUILD_SSH=user@host в .env
 # (необязательные APPSHELF_BUILD_SSH_PORT, APPSHELF_BUILD_SSH_KEY), без него — на самом сервере. Бинарник идёт через
 # эту машину на сервер, проверяется там от appshelf (ldd, справка) и ставится от root. Сервер — APPSHELF_SSH*, как у deploy.sh.
@@ -36,11 +36,13 @@ trap '"${BUILD[@]}" "sudo -n rm -rf -- $W" || true' EXIT
   set -euo pipefail
   export LC_COLLATE=C
   shopt -s nullglob
-  R=/var/_sh/appshelf; T="$R/bin/.incoming"; C="$R/bin/ipatool-auth-cache"; S="$R/bin/.ipatool-auth-cache"
-  sudo rm -rf "$T" "$S" "$R/bin/.ipatool-auth-preparing"   # последнее — копия helper от прежних сборок
+  R=/var/_sh/appshelf; B="$R/bin"; T="$B/.incoming"; S="$T/ipatool-auth-cache"
+  C="$B/current/ipatool-auth-cache"
+  if [ ! -d "$C" ]; then C="$B/ipatool-auth-cache"; fi
+  sudo rm -rf -- "$T" "$B/.current.new" "$B/.ipatool-auth-preparing"
   # 0711: appshelf исполняет проверяемые копии, но не видит распакованного архива
   sudo install -d -o root -g root -m 0711 "$T"
-  trap "sudo rm -rf $T $S" EXIT
+  trap "sudo rm -rf -- $T $B/.current.new" EXIT
   sudo tar --no-same-owner -xf - -C "$T"
   want=$(cat "$R/ipatool/UPSTREAM" "$R"/ipatool/patches/*.patch | sha256sum)
   want_auth=$(cat "$R/ipatool/auth/UPSTREAM" "$R"/ipatool/auth/*.go | sha256sum)
@@ -73,15 +75,18 @@ trap '"${BUILD[@]}" "sudo -n rm -rf -- $W" || true' EXIT
     exit 1
   fi
   sudo chmod -R u=rwX,go=rX "$S"
-  sudo rm -rf "$C.previous"
-  if [ -d "$C" ]; then sudo mv "$C" "$C.previous"; fi
-  sudo mv "$S" "$C"
-  sudo rm -rf "$C.previous"
-  sudo mv -f "$T/ipatool" "$R/bin/ipatool"   # rename: задание, запускающее ipatool, не застанет полузаписанный файл
-  sudo install -o root -g root -m 0644 "$T/bin/ipatool.src-sha256" "$R/bin/ipatool.src-sha256"
-  sudo mv -f "$T/ipatool-auth" "$R/bin/ipatool-auth"
-  sudo install -o root -g root -m 0644 "$T/bin/ipatool-auth.src-sha256" "$R/bin/ipatool-auth.src-sha256"
-  echo "OK: $R/bin/ipatool"
+  sudo install -o root -g root -m 0644 "$T/bin/ipatool.src-sha256" "$T/ipatool.src-sha256"
+  sudo install -o root -g root -m 0644 "$T/bin/ipatool-auth.src-sha256" "$T/ipatool-auth.src-sha256"
+  sudo rm -rf -- "$T/bin"
+  # Бинарники разрешают путь к соседу и кэшу от /proc/self/exe. Каждый запущенный процесс остаётся в своём выпуске.
+  sudo install -d -o root -g root -m 0755 "$B/releases"
+  G="$(sudo mktemp -d "$B/releases/release.XXXXXXXX")"
+  sudo mv -T -- "$T" "$G"
+  sudo ln -s -- "releases/${G##*/}" "$B/.current.new"
+  sudo sync -f "$B"
+  sudo mv -Tf -- "$B/.current.new" "$B/current"
+  sudo sync -f "$B"
+  echo "OK: $B/current/ipatool"
   '"'"'' || {
   rc=$?
   if [ "$rc" -eq 75 ]; then echo "appshelf: на сервере уже идёт выкладка или установка ipatool" >&2; fi

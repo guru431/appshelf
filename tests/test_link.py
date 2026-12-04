@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from appshelf import ipatool, jobs, people
+from appshelf import ipa, ipatool, jobs, people
 from appshelf.android import db
 from helpers import make_account, owner
 
@@ -20,16 +20,18 @@ def put_version(cfg, conn, clock, uid, package, code, signer="A"):
     root = cfg.archive / shelf.shelf
     name = db.version_dir(conn, shelf.id, root, package, code)
     (root / name).mkdir(parents=True)
-    (root / name / "app.apk").write_text(f"{uid}:{package}:{code}")
+    apk = root / name / db.apk_name(package, str(code))
+    apk.write_text(f"{uid}:{package}:{code}")
+    (root / name / "icon.png").write_bytes(b"png")
     db.put_app(conn, shelf.id, package, package, "rustore", package, clock.iso())
-    db.add_version(conn, root, shelf.id, package, db.NewApk(str(code), code, 24, 34, "", signer, "rustore", 10,
-                                                            "0" * 64, name), clock.iso())
+    db.add_version(conn, root, shelf.id, package, db.NewApk(str(code), code, 24, 34, "", signer, "rustore", apk.stat().st_size,
+                                                            ipa.sha256(apk), name), clock.iso())
     return shelf
 
 
 def files(cfg, shelf) -> dict:
     root = cfg.archive / shelf.shelf
-    return {p.parent.name: p.read_text() for p in root.glob("*/app.apk")} if root.exists() else {}
+    return {p.parent.name: p.read_text() for p in root.glob("*/*.apk")} if root.exists() else {}
 
 
 def rows(conn, shelf) -> list:
@@ -120,7 +122,7 @@ def test_link_moves_dirs_with_rename(ctx, cfg, conn, clock):
     g = google_only(conn, clock, "g1")
     keep = put_version(cfg, conn, clock, own.user_id, "ru.z", 1)
     (cfg.archive / keep.shelf / "ru.x-5").mkdir()                                # каталог без строки — занят
-    (cfg.archive / keep.shelf / "ru.x-5" / "app.apk").write_text("чужой")
+    (cfg.archive / keep.shelf / "ru.x-5" / "ru.x-5.apk").write_text("чужой")
     put_version(cfg, conn, clock, g, "ru.x", 5)
     jobs.link_users(cfg, conn, own.user_id, g)
     assert ("ru.x", 5, "ru.x-5-2") in rows(conn, keep)
@@ -174,3 +176,30 @@ def test_link_refused_when_gone_has_apple(ctx, cfg, conn, clock):
     with pytest.raises(jobs.LinkRefused):
         jobs.link_users(cfg, conn, g, petr.user_id)                             # Apple ID не переходит никогда
     assert people.get_account(conn, petr.id).user_id == petr.user_id and people.get_user(conn, g) is not None
+
+
+@pytest.mark.parametrize("legacy_move", [False, True])
+def test_link_recovers_verified_copy_after_crash(cfg, conn, clock, legacy_move):
+    import shutil
+    from contextlib import closing
+    from appshelf import store
+
+    own = owner(conn, clock)
+    uid = google_only(conn, clock, "g1")
+    keep = put_version(cfg, conn, clock, own.user_id, "ru.z", 1)
+    gone = put_version(cfg, conn, clock, uid, "ru.x", 1)
+    src = cfg.archive / gone.shelf / "ru.x-1"
+    taken = cfg.archive / keep.shelf / src.name
+    taken.mkdir()
+    target = taken.with_name("ru.x-1-2")
+    if legacy_move:
+        os.replace(src, target)
+    else:
+        shutil.copytree(src, target)
+
+    with closing(store.connect(cfg.db)) as resumed:
+        jobs.link_users(cfg, resumed, own.user_id, uid)
+    assert ("ru.x", 1, target.name) in rows(conn, keep)
+    assert files(cfg, keep)[target.name] == f"{uid}:ru.x:1"
+    assert not (cfg.archive / gone.shelf).exists()
+    assert not taken.with_name("ru.x-1-3").exists()

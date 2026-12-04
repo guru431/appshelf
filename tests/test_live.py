@@ -27,7 +27,7 @@ ENV = deploy_env()
 KEY = ENV.get("APPSHELF_SSH_KEY", "")
 SSH = ["ssh", "-o", "BatchMode=yes", "-p", ENV.get("APPSHELF_SSH_PORT", "22"),
        *(["-i", str(Path(KEY).expanduser()), "-o", "IdentitiesOnly=yes"] if KEY else []), ENV.get("APPSHELF_SSH", "")]
-BIN = "/var/_sh/appshelf/bin/ipatool"
+BIN = "/var/_sh/appshelf/bin/current/ipatool"
 # accounts.device_mac Apple ID №1: '' у перенесённого из версии 1 (настоящий MAC сервера), иначе — свой
 DEVICE_MAC = ("sudo -u appshelf /var/_sh/appshelf/.venv/bin/python -c \"import sqlite3; print(sqlite3.connect("
               "'file:/var/lib/appshelf/appshelf.db?mode=ro', uri=True).execute("

@@ -73,7 +73,7 @@ index 37a9422..3ee065f 100644
  static void cmd_list_purchases(const Args& args) {
      std::string passphrase = get(args, "keychain-passphrase", "");
  
-@@ -1590,7 +1643,27 @@ int main(int argc, char** argv) {
+@@ -1590,7 +1643,28 @@ int main(int argc, char** argv) {
  
      if (cmd == "auth info" || cmd == "account") {
          cmd_show_account(args);
@@ -96,6 +96,7 @@ index 37a9422..3ee065f 100644
 +                fail(1, "error", "native authentication helper could not start");
 +            }
 +            if (errno != ENOENT) fail(1, "error", "native authentication helper unavailable");
++            if (get(args, "auth-code-stdin") == "true") fail(1, "usage", "native authentication helper required");
 +        }
 +#endif
          cmd_login(args);
