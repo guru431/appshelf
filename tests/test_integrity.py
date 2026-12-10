@@ -412,6 +412,7 @@ def test_read_failures_never_print_shelf_paths(monkeypatch, tmp_path, clock, cap
     assert ("Apple ID №" if failure is OSError else "SQLite") in out.err
 
 
+@pytest.mark.integration
 def test_restore_set_detects_source_drift_and_resumes_with_verified_files(monkeypatch, tmp_path, clock, capsys):
     cfg = cli_env(monkeypatch, tmp_path)
     version, token = cli_shelf(cfg, clock, tmp_path)

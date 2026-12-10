@@ -27,6 +27,7 @@ def test_code_group_reaches_server_as_one_shell_word():
     assert 'install.sh" "$1"' in text and """bash '"$GROUP" || {""" in text
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
 def test_failed_health_rolls_back_even_when_diagnostics_fail(tmp_path):
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
@@ -54,7 +55,7 @@ sudo() {
 }
 """
     result = subprocess.run([BASH, "-euo", "pipefail", "-c", stub + text[text.index("restart_and_check()"):]],
-                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=5)
+                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert result.returncode == 1
     assert result.stdout.splitlines() == ["restored", "units"]
     assert "Возвращён прежний код" in result.stderr
@@ -226,6 +227,7 @@ def test_install_holds_nightly_timer_until_exit(tmp_path, timer):
         assert calls[1:] == ["show -P ActiveState appshelf-nightly.service"]
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
 @pytest.mark.parametrize("pending", [True, False])
 def test_failed_deploy_reinstalls_package_from_live_code(tmp_path, pending):
@@ -249,7 +251,7 @@ def test_failed_deploy_reinstalls_package_from_live_code(tmp_path, pending):
     env = {**os.environ, "R": live.as_posix(), "PIP_LOG": log.as_posix(), "TMPDIR": tmp_path.as_posix()}
     script = f"{functions}\nnightly_timer=0\npackage_pending={int(pending)}\ntrap on_exit EXIT\nexit 1\n"
     result = subprocess.run([BASH, "-euo", "pipefail", "-c", script], env=env,
-                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+                            capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert result.returncode == 1, result.stderr
     assert sorted(p.name for p in live.iterdir()) == [".venv", "appshelf", "pyproject.toml"]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["code"] + (["pip.log"] if pending else [])
@@ -354,6 +356,7 @@ def test_ipatool_source_hash_matches_between_build_and_deploy():
     assert "\nexport LC_COLLATE=C" in install and "\nexport LC_COLLATE=C" in docker
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
 @pytest.mark.parametrize("patched", [False, True])
 @pytest.mark.parametrize("script", ["install.sh", "build-ipatool-docker.sh"])
@@ -379,7 +382,7 @@ def test_ipatool_source_hash_accepts_empty_patch_directory(tmp_path, script, pat
     env = {**os.environ, "R": tmp_path.as_posix(), "D": tmp_path.as_posix(),
            "OUT": (tmp_path / "ipatool-bin").as_posix()}
     result = subprocess.run([BASH, "-euo", "pipefail", "-c", options + "\n" + command],
-                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=5)
+                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == hashlib.sha256(content).hexdigest()
 

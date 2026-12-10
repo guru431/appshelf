@@ -16,6 +16,10 @@ COPY = "/android/public/add/from-shelf"
 
 def copy_data(web):
     page = web.client.get(COPY, params={"package": PKG})
+    return copy_form(page)
+
+
+def copy_form(page):
     return {"package": PKG,
             "snapshot": re.search(r'name="snapshot" value="([a-f0-9]+)"', page.text).group(1),
             "digest": re.findall(r'name="digest" value="([a-f0-9]+)"', page.text)}
@@ -33,11 +37,11 @@ def add_personal(web, conn, tmp_path, source="link"):
 
 
 def test_public_copy_preview_compares_hashes_and_refuses_stale_versions(web, conn, tmp_path):
-    mine = add_personal(web, conn, tmp_path)
+    add_personal(web, conn, tmp_path)
     page = web.client.get('/android/public/add/from-shelf', params={'package': PKG})
     assert page.status_code == 200 and 'Добавить выбранные версии' in page.text
     assert 'Ночные обновления' in page.text and db.public_shelf(conn) is None  # Preview is read-only.
-    data = copy_data(web)
+    data = copy_form(page)
     version = make_apk(tmp_path / 'newer.apk', version_code=2, version_name='2.0')
     web.client.post('/android/add/upload', files={'file': ('newer.apk', version.read_bytes())})
     work(web, conn)
@@ -251,6 +255,7 @@ def test_copy_only_owner_shelf_even_when_member_is_active(web, member, cfg, conn
     assert json.loads(job["payload"])["from_shelf"] == mine.id
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("existing", [False, True])
 def test_copy_history_makes_old_versions_available_to_public_guests(web, member, conn, clock, tmp_path, existing):
     mine = add_personal(web, conn, tmp_path)
@@ -303,6 +308,7 @@ def test_copy_history_makes_old_versions_available_to_public_guests(web, member,
     assert [dict(v) for v in db.list_apps(conn, public.id)[0].versions] == before
 
 
+@pytest.mark.integration
 def test_sync_history_preserves_public_source_latest_and_pending_decision(web, cfg, conn, clock, tmp_path):
     mine = add_personal(web, conn, tmp_path)
     path = make_apk(tmp_path / "private-key.apk", version_code=2, cert=b"PRIVATE-KEY")

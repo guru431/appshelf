@@ -1,6 +1,6 @@
 import shutil
 import sqlite3
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +10,7 @@ from starlette.testclient import TestClient
 from appshelf import apk, jobs, nightly, removed, store
 from appshelf.config import GB, Config
 from appshelf.web.app import create_app
+from appshelf.web.common import TEMPLATES
 from android_fakes import FakeSources
 from helpers import HOST, TOKEN, Clock, FakeTool, ShelfClient, owner, sign_in
 
@@ -110,8 +111,9 @@ def conn(cfg, request):
 def empty_db_template(tmp_path_factory):
     """Each fast test opens its own DB. The worker initializes the common empty schema once."""
     path = tmp_path_factory.getbasetemp() / "empty.sqlite"
-    with closing(store.connect(path)) as c:
-        c.execute("PRAGMA journal_mode=DELETE")
+    # Closing the only connection checkpoints the schema into the file before it is copied.
+    # Keep WAL mode so each copy can open without switching journal modes again.
+    store.connect(path).close()
     return path
 
 
@@ -139,10 +141,15 @@ def ctx(cfg, clock):
 
 
 @pytest.fixture
-def make_web(clock, request):
+def make_web(clock, request, monkeypatch):
     """Приложение с подменами. tools[id] — ipatool Apple ID (HOME — accounts/<id>); queue — ipatool первых входов
     новых Apple ID по порядку (пусто — свежий FakeTool), выданные — в new_tools (у каждого .home и .mac);
     sent — (тема, текст); sources — источники APK (FakeSources); kw — прочие параметры create_app."""
+    integration = request.node.get_closest_marker("integration")
+    if not integration:
+        # Fast tests render real templates from the checkout, which is static during a run.
+        monkeypatch.setattr(TEMPLATES.env, "auto_reload", False)
+
     def make(cfg, conn, **kw):
         wb = SimpleNamespace(tools={}, queue=[], new_tools=[], sent=[], free={"bytes": 50 * GB},
                              sources=FakeSources())
@@ -163,7 +170,7 @@ def make_web(clock, request):
         wb.client = ShelfClient(wb.app, base_url=f"https://{HOST}")
         clients.callback(wb.client.close)
         # Browser tests start the app's lifespan in their own HTTP server.
-        if not request.node.get_closest_marker("integration"):
+        if not integration:
             clients.enter_context(wb.client)
 
         def new_browser():
