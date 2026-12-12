@@ -7,7 +7,7 @@ from starlette.testclient import TestClient
 
 from appshelf import people
 from appshelf.android import db
-from helpers import AUTH, HOST, WHO, make_account, sign_in
+from helpers import AUTH, HOST, WHO, ShelfClient, make_account, sign_in
 from test_web_google import signed_uids
 
 
@@ -90,15 +90,32 @@ def test_delete_last_google_of_google_only_person_signs_out_only_him(gweb, conn,
     sign_in(gweb.client, cfg, conn, clock, uid)
     r = gweb.client.get(f"/google/{gid}/delete")
     assert r.status_code == 200 and "g1@gmail.example" in r.text and "последний аккаунт" in r.text
-    r = gweb.client.post(f"/google/{gid}/delete", follow_redirects=False)
+    r = gweb.client.approve(f"/google/{gid}/delete", follow_redirects=False)
     assert (r.status_code, r.headers["location"]) == (303, "/apple")
     assert people.get_user(conn, uid) is None and db.get_shelf(conn, shelf.id) is None
     assert signed_uids(gweb.client, cfg, conn, clock) == [1]
-    alone = TestClient(gweb.app, base_url=f"https://{HOST}")                    # в браузере был он один
+    alone = ShelfClient(gweb.app, base_url=f"https://{HOST}")                    # в браузере был он один
     uid2, gid2 = google_only(conn, clock, "g2")
     sign_in(alone, cfg, conn, clock, uid2)
-    r = alone.post(f"/google/{gid2}/delete", follow_redirects=False)
+    r = alone.approve(f"/google/{gid2}/delete", follow_redirects=False)
     assert (r.status_code, r.headers["location"]) == (303, "/login") and not alone.cookies.get(AUTH)
+
+
+def test_google_delete_reconfirms_if_it_becomes_the_last_account(gweb, conn, cfg, clock):
+    uid, first = google_only(conn, clock)
+    second = people.create_google(conn, uid, "other", "other@example", "Other", clock.iso())
+    shelf = db.ensure_shelf(conn, uid, clock.iso())
+    sign_in(gweb.client, cfg, conn, clock, uid)
+    one, two = f"/google/{first}/delete", f"/google/{second}/delete"
+    first_page = gweb.client.get(one).text
+    second_page = gweb.client.get(two).text
+    assert gweb.client.approve(one, page=first_page, follow_redirects=False).status_code == 303
+    changed = gweb.client.approve(two, page=second_page, follow_redirects=False)
+    assert changed.status_code == 409 and "последний аккаунт" in changed.text
+    assert people.get_google(conn, second) is not None
+    assert db.get_shelf(conn, shelf.id) is not None
+    assert gweb.client.approve(two, page=changed.text, follow_redirects=False).status_code == 303
+    assert db.get_shelf(conn, shelf.id) is None
 
 
 def test_foreign_google_cannot_be_deleted(gweb, conn, cfg, clock):
@@ -137,9 +154,9 @@ def test_previous_owner_cannot_modify_google_after_link(gweb, cfg, conn, clock, 
     if operation == "delete":
         remove = jobs.remove_google
 
-        def linked_before_delete(cfg, c, gid, user_id):
+        def linked_before_delete(cfg, c, gid, user_id, **kwargs):
             jobs.link_users(cfg, c, acct.user_id, uid)
-            return remove(cfg, c, gid, user_id)
+            return remove(cfg, c, gid, user_id, **kwargs)
 
         monkeypatch.setattr(jobs, "remove_google", linked_before_delete)
     else:

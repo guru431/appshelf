@@ -13,26 +13,33 @@ ENV_FILE=/etc/appshelf/appshelf.env
 PARTS=(pyproject.toml appshelf deploy ipatool)
 
 # spec 2026-10-08 §6: без Apple ID владельца новый код не стартует (MigrationError) — не ставим его вовсе
-if ! grep -qE "^APPSHELF_OWNER=.+" "$ENV_FILE"; then
+env_value() {
+  local line value=''
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*$1=(.*)$ ]]; then
+      value="${BASH_REMATCH[1]}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      case "$value" in
+        \"*\") value="${value:1:${#value}-2}";;
+        \'*\') value="${value:1:${#value}-2}";;
+      esac
+    fi
+  done < "$2"
+  printf '%s' "$value"
+}
+if [[ ! "$(env_value APPSHELF_OWNER "$ENV_FILE")" =~ [^[:space:]] ]]; then
   echo "ОШИБКА: в $ENV_FILE нет APPSHELF_OWNER=<Apple ID владельца>" >&2
   exit 1
 fi
 # пустая точка монтирования — тоже каталог: при несмонтированной шаре IPA и снимки базы легли бы на локальный диск.
 # Сверка и с fstab: пока шара не смонтирована, mountpoint неверную настройку не видит.
 check_archive_mounts() {
-  local env_file="$1" fstab="$2" line var dir
-  local -A archive_paths=()
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    case "$line" in
-      APPSHELF_PUB=*|APPSHELF_BACKUP_DIR=*) archive_paths["${line%%=*}"]="${line#*=}";;
-    esac
-  done < "$env_file"
+  local env_file="$1" fstab="$2" var dir
   for var in APPSHELF_PUB APPSHELF_BACKUP_DIR; do
-    dir="${archive_paths[$var]:-}"
-    dir="${dir//\"/}"
-    dir="${dir//\'/}"
-    if [ -n "$dir" ] && { mountpoint -q "$dir" || [[ $'\n'$fstab$'\n' == *$'\n'"${dir%/}"$'\n'* ]]; }; then
+    dir="$(env_value "$var" "$env_file")"
+    if [[ "$dir" =~ [^[:space:]] ]] && { mountpoint -q "$dir" || [[ $'\n'$fstab$'\n' == *$'\n'"${dir%/}"$'\n'* ]]; }; then
       echo "ОШИБКА: $var=$dir — сама точка монтирования; нужен подкаталог внутри шары (README, «Что и где»)" >&2
       return 1
     fi
@@ -70,6 +77,7 @@ reinstall_package() {  # из копии: в исходном каталоге p
   return "$rc"
 }
 on_exit() {
+  local rc=$?
   if [ "${release_pending:-0}" = 1 ]; then
     restore_release || echo "ОШИБКА: откат завершился не полностью — прежние файлы в $OLD" >&2
   fi
@@ -77,15 +85,39 @@ on_exit() {
     reinstall_package || echo "ВНИМАНИЕ: пакет appshelf в .venv (CLI) не совпадает с кодом $R — поставить его заново" >&2
   fi
   if [ "$nightly_timer" = 1 ]; then
-    systemctl start appshelf-nightly.timer || echo "ВНИМАНИЕ: не запустился appshelf-nightly.timer" >&2
+    if ! systemctl start appshelf-nightly.timer; then
+      echo "ОШИБКА: не запустился appshelf-nightly.timer" >&2
+      if [ "$rc" = 0 ]; then exit 2; fi
+    fi
   fi
 }
 trap on_exit EXIT
 # Type=oneshot: всё время работы служба в «activating», а is-active видит только active
-case "$(systemctl show -P ActiveState appshelf-nightly.service)" in
+nightly_rc=0
+nightly_state="$(systemctl show -p LoadState -p ActiveState appshelf-nightly.service)" || nightly_rc=$?
+nightly_load=''
+nightly_active=''
+while IFS='=' read -r property value; do
+  case "$property" in
+    LoadState) nightly_load="$value";;
+    ActiveState) nightly_active="$value";;
+  esac
+done <<< "$nightly_state"
+if [ "$nightly_load" = not-found ] && [ "$nightly_active" = inactive ]; then
+  : # Первая установка. Состояние запрошено, юнита ещё нет.
+elif [ "$nightly_rc" != 0 ] || [ "$nightly_load" != loaded ]; then
+  echo "ОШИБКА: systemd не сообщил состояние appshelf-nightly.service" >&2
+  exit 1
+fi
+case "$nightly_active" in
   active|activating|deactivating|reloading)
     echo "ОШИБКА: идёт ночная проверка — выложить после неё или прервать (прерванное доделает следующая ночь):" >&2
     echo "  sudo systemctl stop appshelf-nightly.service" >&2
+    exit 1
+    ;;
+  inactive|failed) ;;
+  *)
+    echo "ОШИБКА: неизвестное состояние appshelf-nightly.service" >&2
     exit 1
     ;;
 esac
@@ -171,7 +203,7 @@ configure_backup() {
   if systemctl is-enabled --quiet appshelf-backup.timer; then backup_enabled=1; fi
   if systemctl is-active --quiet appshelf-backup.timer; then backup_action=start; fi
   backup_timer_pending=1
-  if grep -qE "^APPSHELF_BACKUP_DIR=.+" "$ENV_FILE"; then
+  if [[ "$(env_value APPSHELF_BACKUP_DIR "$ENV_FILE")" =~ [^[:space:]] ]]; then
     systemctl enable --quiet --now appshelf-backup.timer
   elif [ "$backup_enabled" = 1 ] || [ "$backup_action" = start ]; then
     systemctl disable --quiet --now appshelf-backup.timer
@@ -226,6 +258,13 @@ if restart_and_check; then
     release_pending=0
     package_pending=0
     rm -rf "$OLD" "$NEW"
+    if [ "$nightly_timer" = 1 ]; then
+      nightly_timer=0
+      if ! systemctl start appshelf-nightly.timer; then
+        echo "ОШИБКА: веб-служба работает, appshelf-nightly.timer не запустился" >&2
+        exit 2
+      fi
+    fi
     echo "OK: appshelf-web отвечает на /run/appshelf/web.sock"
     exit 0
   fi
@@ -244,8 +283,11 @@ if ! systemctl stop appshelf-web; then
 fi
 # Автооткат — только если база годится прежнему коду, по правилу store.connect: схема не новее его SCHEMA_VERSION
 # или её переход записал в state schema_readable_by не новее (иначе прежний код не стартует: MigrationError).
-DATA="$(sed -n 's/^APPSHELF_DATA=//p' "$ENV_FILE" | tail -n 1 | tr -d "\"'")"
+DATA="$(env_value APPSHELF_DATA "$ENV_FILE")"
 old_schema="$(sed -n 's/^SCHEMA_VERSION = \([0-9][0-9]*\)$/\1/p' "$OLD/appshelf/store.py" 2>/dev/null || true)"
+for p in "${PARTS[@]}"; do
+  if [ ! -e "$OLD/$p" ]; then old_schema=''; break; fi
+done
 if [ -n "$old_schema" ] && sudo -u appshelf "$R/.venv/bin/python" -I - "${DATA:-/var/lib/appshelf}/appshelf.db" "$old_schema" <<'PY'
 import sqlite3, sys
 db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
@@ -266,7 +308,10 @@ then
   fi
   exit 1
 fi
-echo "Автооткат невозможен (нет прежнего кода или база новее его). Прежний код — $OLD:" >&2
-echo "  $R/.venv/bin/pip install --no-deps --force-reinstall $OLD" >&2
-echo "  for p in ${PARTS[*]}; do rm -rf $R/\$p; mv $OLD/\$p $R/; done; systemctl restart appshelf-web" >&2
+if [ -z "$old_schema" ]; then
+  echo "Автооткат невозможен: предыдущего выпуска нет. Исправьте причину выше и повторите установку." >&2
+else
+  echo "Автооткат невозможен: предыдущий выпуск не прошёл проверку совместимости с базой." >&2
+  echo "Сохраните $OLD и базу. Установите выпуск, совместимый с текущей схемой, или восстановите проверенный комплект." >&2
+fi
 exit 1

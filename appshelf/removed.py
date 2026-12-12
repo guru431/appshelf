@@ -102,8 +102,7 @@ def check(env, c, acct, catalog: list[dict] | None = None, full: bool = False,
                 raise
             continue
         except LicenseNotFound:
-            store.mark_no_license(c, acct.id, app["id"], env.now())
-            missing += 1
+            missing += store.mark_no_license(c, acct.id, app["id"], env.now())
             report()
             continue
         except IpatoolError:  # сбой одного id не останавливает проверку остальных
@@ -131,6 +130,15 @@ def _session_alive(tool) -> bool | None:
     except IpatoolError:  # сбой связи не доказывает истечение входа
         return None
     return True
+
+
+def checked_latest(tool, app_id: int) -> str:
+    try:
+        return tool.latest_version_id(app_id)
+    except SessionExpired:
+        if _session_alive(tool) is False:
+            raise
+        raise IpatoolError("app_check_rejected", "Apple отклонил проверку этого приложения") from None
 
 
 def _fill_version(env, c, acct, app_id: int, latest: str = "") -> None:

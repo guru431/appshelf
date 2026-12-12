@@ -186,10 +186,12 @@ the next night finishes what was interrupted). During the install `appshelf-nigh
 catches up afterwards), so the check cannot start halfway through the code swap. The new code replaces the old one as a whole and only after `pip`
 succeeds. If unit installation fails, the installer restores the previous files. The service has 10 s from the start
 of the restart to return 200 from `/healthz`. On failure, `install.sh` restores the previous code and units if that version
-can read the database. Otherwise, it prints the manual recovery steps. The `appshelf` package in `.venv`
+can read the database. On a first installation, resolve the reported error and retry the deployment. If the previous
+release cannot read the schema, preserve its files and the database, then deploy a compatible release or restore a
+verified recovery set. If restarting the nightly timer fails, the running web release stays in place and the
+installer exits with code 2. The `appshelf` package in `.venv`
 (the `.venv/bin/appshelf` CLI runs it; the services run the code in the directory) is installed before the swap; after
-any failed deploy `install.sh` reinstalls it from the code left in the directory, and the manual steps start with it —
-otherwise the CLI would run the rejected version and could move the database to its schema. Every deploy upgrades
+a rollback, `install.sh` reinstalls it from the restored code. Every deploy upgrades
 the dependencies from `pyproject.toml` to their latest versions (`pip --upgrade --upgrade-strategy eager`) — the
 same ones CI tests: a security fix in Pillow, python-multipart and the like reaches the server with a normal deploy
 (after such news, deploying the same `HEAD` is enough). Rolling back the code does not roll back the dependencies.
@@ -367,8 +369,9 @@ General → iPhone Storage → the app → Offload App, then "Install" in the ca
 keeps its data, so you get the shelf's version with your data in place. The Home Screen icon will not bring back an
 offloaded app that was removed from the App Store — only "Install" from the shelf will.
 
-A pinned version ("⋯" → "Pin", one per app) is not deleted by updates: once it leaves the current and previous
+A pinned version ("⋯" → "Versions and pins" → "Pin" the version, one per app) survives updates: once it leaves the current and previous
 slots it stays in the catalog as "kept" with a regular install link and takes space in the archive until unpinned.
+If removing or replacing the pin deletes the kept IPA, the panel asks for confirmation with the version and file size.
 Only the file is kept: rolling back does not guarantee that the app accepts data left by a newer version —
 installing it over that data (after offloading the newer one) is at your own risk.
 
@@ -724,6 +727,9 @@ by the time it starts.
 
 A file restore set is a database snapshot and an IPA/APK archive copy. Checking that pair confirms file consistency.
 Sign-ins and automatic updates need a separate check.
+
+`appshelf restore-compare --before <snapshot> --after <snapshot>` compares snapshots read-only and reports shelf and
+version changes, file sizes, personal APK uploads and changes to pins.
 
 `appshelf restore-set --out /backup/appshelf/2026-11-18` prepares both components. Use a new directory in private
 storage outside the served archive. The command moves `appshelf.db` and `pub/` into that directory after checking

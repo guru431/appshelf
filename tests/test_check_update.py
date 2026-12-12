@@ -1,7 +1,7 @@
 """«Проверить обновление» одного приложения из каталога и итог проверки у карточки (apps.check_result)."""
 from appshelf import nightly, store
 from appshelf.ipatool import IpatoolError
-from helpers import TOKEN, make_account, seed_app, set_session
+from helpers import TOKEN, fill_seed_ipa, make_account, seed_app, set_session
 from ipa_factory import make_ipa
 
 MANIFEST = f"https://apps.example/d/{TOKEN}/123-1.0/manifest.plist"
@@ -10,6 +10,7 @@ MANIFEST = f"https://apps.example/d/{TOKEN}/123-1.0/manifest.plist"
 def ready(conn, cfg, clock, acct=None, app_id=123):
     """Приложение с рабочей current 1.0 (ext 900), задание публикации завершено, вход есть."""
     seed_app(conn, cfg, clock, app_id=app_id, versions=("1.0",), make_dirs=True, acct=acct)
+    fill_seed_ipa(conn, cfg, acct.id if acct else 1, app_id)
     for j in conn.execute("SELECT id FROM jobs WHERE status='queued'").fetchall():
         store.finish_job(conn, j["id"], "done", clock.iso())
     set_session(conn, (acct.id if acct else 1), "ok")

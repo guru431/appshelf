@@ -18,7 +18,7 @@
 {% set v = a.current %}
 {% set notice = a.last_error if a.last_error in notices else '' %}
 {% set err = '' if notice else a.last_error %}
-<div class="card app"{% if v %} data-package="{{ a.package }}" data-code="{{ v['version_code'] }}" data-version="{{ v['version_name'] }}"{% endif %}>
+<div class="card app"{% if v %} data-package="{{ a.package }}" data-code="{{ v['version_code'] }}" data-version="{{ v['version_name'] }}" data-sha="{{ v['sha256'] }}"{% endif %}>
   {# Versioned URLs refresh repaired placeholders despite the archive's one-year image cache. #}
   {% if v %}<img src="{{ url(v['dir'], 'icon.png') }}?v=2" alt="">{% else %}<div class="noicon">{{ a.name[:1] | upper }}</div>{% endif %}
   <div class="body">
@@ -33,7 +33,7 @@
     {% if notice %}<div class="meta">{{ notice }}</div>{% endif %}
     {% if v %}
     <div class="meta" data-apk-meta>{{ version_meta(a, v) }}</div>
-    <div class="meta" data-downloaded hidden></div>
+    <div class="meta" data-downloaded hidden><span></span> <button class="secondary sm" type="button" data-download-reset>Сбросить отметку</button></div>
     {% endif %}
     {# Текст источника — недоверенный: только экранированный текст, переводы строк — <br>; длина ограничена в db #}
     {% if v and a.whats_new %}<details class="whats-new"><summary>Что нового в {{ v['version_name'] }}</summary>
@@ -49,13 +49,30 @@
           data-icon="{{ url(x['dir'], 'icon.png') }}?v=2" data-meta="{{ version_meta(a, x) }}"
           data-warning="{{ version_warning(a, x) }}" data-link="{{ link }}"
           data-min="{{ x['min_sdk'] }}" data-target="{{ x['target_sdk'] }}" data-abis="{{ x['abis'] }}" data-rotation="{{ x['rotation_min_sdk'] }}"
-          data-code="{{ x['version_code'] }}" data-version="{{ x['version_name'] }}"
+          data-code="{{ x['version_code'] }}" data-version="{{ x['version_name'] }}" data-sha="{{ x['sha256'] }}"
           data-qr="{{ app_url(a.package) }}/qr.png{{ '?version=' ~ x['id'] if x['id'] != v['id'] else '' }}">
           {{ x['version_name'] }} · {{ sources.get(x['source'], x['source']) }}{{ ' · последняя' if x['id'] == v['id'] }}{{ ' · другая подпись' if x['signer'] != a.signer }}
         </option>
       {% endfor %}
       </select>
     </label>
+    <details data-apk-comparison>
+      <summary>Сравнить две сборки</summary>
+      <div class="bar">
+      {% for index in (1, 2) %}<label>Сборка {{ index }}<select>
+        {% for x in a.versions %}<option{% if loop.index == index %} selected{% endif %}
+          data-code="{{ x.version_code }}" data-date="{{ x.downloaded_at[:16] | replace('T', ' ') }} UTC"
+          data-size="{{ x.size | mb }} МБ" data-source="{{ sources.get(x.source, x.source) }}"
+          data-signer="{{ x.signer }}" data-android="{{ android_version(x.min_sdk) }}"
+          data-min="{{ x.min_sdk }}" data-target="{{ x.target_sdk }}" data-rotation="{{ x.rotation_min_sdk }}"
+          data-abis="{{ x.abis }}">{{ x.version_name }} ({{ x.version_code }})</option>{% endfor %}
+      </select></label>{% endfor %}
+      </div>
+      <table class="apk-comparison"><thead><tr><th scope="col">Свойство</th><th scope="col">Сборка 1</th><th scope="col">Сборка 2</th></tr></thead>
+      <tbody>{% for field in ('Код версии', 'Дата загрузки', 'Размер', 'Источник', 'Ключ подписи', 'Минимальная Android', 'Архитектура', 'Совместимость') %}
+        <tr><th scope="row">{{ field }}</th><td></td><td></td></tr>{% endfor %}
+      </tbody></table>
+    </details>
     {% endif %}
     <details data-compatibility data-min="{{ v['min_sdk'] }}" data-target="{{ v['target_sdk'] }}" data-abis="{{ v['abis'] }}" data-rotation="{{ v['rotation_min_sdk'] }}" hidden>
       <summary>Неизвестно</summary><p class="meta" data-compatibility-reasons></p>
@@ -119,7 +136,9 @@
       <form method="get" action="{{ link }}"><button class="secondary" data-copy="{{ link }}">Скопировать ссылку</button></form>
       {%- endif %}
       {%- if v and a.status in ('ok', 'error') and a.source not in ('upload', 'fourpda') %}
-      <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/check') }}"><button class="secondary">Проверить обновление</button></form>
+      {% set fixed = a.source in ('fdroid', 'fdroid_archive', 'izzy') and '@' in a.source_ref %}
+      <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/check') }}"><button class="secondary">{{ 'Проверить выбранную сборку' if fixed else 'Проверить обновление' }}</button></form>
+      {% if fixed %}<p class="meta">Выбрана конкретная сборка. Для автообновлений смените источник на F-Droid с рекомендуемой версией пакета.</p>{% endif %}
       {%- elif v and a.source == 'fourpda' and a.source_page and prefix == '/android' %}{# вложение закреплено: новое выбирают в теме #}
       <a class="btn secondary" href="{{ post_url('/android/4pda/topic') }}&amp;{{ {'url': a.source_page} | urlencode }}">Выбрать новую версию в теме</a>
       {%- endif %}
@@ -132,7 +151,9 @@
     <h2 id="versions-title-{{ a.package }}">Версии · {{ a.name }}</h2>
     {% for x in a.versions %}
     <div class="bar version-row"><span class="body">{{ x['version_name'] }}{% if x['role'] == 'current' %} · текущая{% endif %}{% if x['pinned'] %} · закреплена{% endif %}</span>
-      <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/versions/' ~ x['id'] ~ '/' ~ ('unpin' if x['pinned'] else 'pin')) }}"><button class="secondary">{{ 'Снять закрепление' if x['pinned'] else 'Закрепить' }} {{ x['version_name'] }}</button></form>
+      <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/versions/' ~ x['id'] ~ '/' ~ ('unpin' if x['pinned'] else 'pin')) }}">
+        <input type="hidden" name="snapshot" value="{{ pin_snapshot(x, a.versions | selectattr('pinned') | list) }}">
+        <button class="secondary">{{ 'Снять закрепление' if x['pinned'] else 'Закрепить' }} {{ x['version_name'] }}</button></form>
       {% if x['role'] != 'current' %}<a class="btn danger" href="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/versions/' ~ x['id'] ~ '/remove') }}">Удалить {{ x['version_name'] }}</a>{% endif %}
     </div>
     {% endfor %}<p class="hint">После успешного обновления остаются текущая, предыдущая и одна закреплённая версия.
@@ -152,7 +173,7 @@
       <p class="install"><button>Сменить источник</button></p>
     </form>
     <h3>Добавить версию своим файлом</h3>
-    <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/upload') }}" enctype="multipart/form-data" data-apk-upload data-upload-target="{{ prefix }}" data-upload-api="{{ post_url(prefix ~ '/uploads') }}" data-upload-package="{{ a.package }}">
+    <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/upload') }}" enctype="multipart/form-data" data-apk-upload data-upload-target="{{ post_url(prefix) }}" data-upload-api="{{ post_url(prefix ~ '/uploads') }}" data-upload-package="{{ a.package }}">
       {# Keep the picker unrestricted for Android file providers; validate on the server. #}
       <label>Файл APK<input name="file" type="file" required></label><button>Загрузить</button>
       {% include "apk_upload_progress.html" %}
@@ -195,6 +216,7 @@
 (function () {
   var KEY = 'appshelf-apk-downloads';
   function load() { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } }
+  function remember(seen) { try { localStorage.setItem(KEY, JSON.stringify(seen)); } catch (e) {} }
   function newer(a, b) { try { return BigInt(a) > BigInt(b); } catch (e) { return false; } }   // versionCode до 2^63
   // «Есть обновление для меня»: переключатель над списком — только если в этом браузере скачивали версию старше полки
   var filter = document.createElement('label'), toggle = document.createElement('input'), label = document.createElement('span');
@@ -205,12 +227,15 @@
     var seen = load(), updates = new Set();
     document.querySelectorAll('.app[data-package]').forEach(function (card) {
       var mark = card.querySelector('[data-downloaded]'), got = seen[card.dataset.package];
-      if (!mark || !got) return;
+      if (!mark) return;
+      mark.hidden = !got;
+      if (!got) return;
+      var select = card.querySelector('[data-apk-select]');
+      var chosen = select ? select.selectedOptions[0].dataset : card.dataset;
+      var marked = got.sha ? got.sha === chosen.sha : got.code === chosen.code;
       if (newer(card.dataset.code, got.code)) updates.add(card);
-      mark.textContent = got.code === card.dataset.code ? 'Скачана в этом браузере'
-        : newer(card.dataset.code, got.code) ? 'Вы скачивали ' + got.name + ' — на полке ' + card.dataset.version
-        : 'Вы скачивали ' + got.name;
-      mark.hidden = false;
+      mark.querySelector('span').textContent = 'Скачивание версии ' + got.name + ' запущено' +
+        (marked ? '' : ' · выбрана другая сборка (' + chosen.version + ')');
     });
     if (!updates.size) toggle.checked = false;
     filter.hidden = !updates.size;
@@ -218,14 +243,23 @@
     document.querySelectorAll('.app').forEach(function (card) { card.hidden = toggle.checked && !updates.has(card); });
   }
   addEventListener('click', function (e) {
+    var reset = e.target.closest && e.target.closest('[data-download-reset]');
+    if (reset) {
+      var records = load();
+      delete records[reset.closest('.app').dataset.package];
+      remember(records);
+      show();
+      return;
+    }
     var link = e.target.closest && e.target.closest('[data-apk-download]');
     if (!link) return;
     var card = link.closest('.app'), select = card.querySelector('[data-apk-select]');
     var chosen = select ? select.selectedOptions[0].dataset : card.dataset, seen = load();
-    seen[card.dataset.package] = {code: chosen.code, name: chosen.version};
-    try { localStorage.setItem(KEY, JSON.stringify(seen)); } catch (err) {}
+    seen[card.dataset.package] = {code: chosen.code, name: chosen.version, sha: chosen.sha};
+    remember(seen);
     show();
   });
+  addEventListener('change', function (e) { if (e.target.matches('[data-apk-select]')) show(); });
   show();
 })();
 </script>

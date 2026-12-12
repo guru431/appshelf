@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 # Откат — выложить прежний коммит: базу новее себя код берёт, только если её переход записал в state
 # schema_readable_by самую старую годную ей версию кода, иначе MigrationError. Правило для переходов с версии 4:
 # лишь добавляющий столбцы с умолчаниями или таблицы, которых прежний код не читает, пишет туда прежний
@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS apps (
     PRIMARY KEY (account_id, app_id)
 );
 CREATE TABLE IF NOT EXISTS versions (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL,
     app_id INTEGER NOT NULL,
     version TEXT NOT NULL,
@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS android_apps (shelf_id INTEGER NOT NULL, package TEXT
     last_error TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL DEFAULT '', check_result TEXT NOT NULL DEFAULT '',
     source_etag TEXT NOT NULL DEFAULT '', published_at TEXT NOT NULL, google_account_id INTEGER,
     paid INTEGER NOT NULL DEFAULT 0, source_page TEXT NOT NULL DEFAULT '', PRIMARY KEY (shelf_id, package));
-CREATE TABLE IF NOT EXISTS android_versions (id INTEGER PRIMARY KEY, shelf_id INTEGER NOT NULL, package TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS android_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, shelf_id INTEGER NOT NULL, package TEXT NOT NULL,
     version_name TEXT NOT NULL, version_code INTEGER NOT NULL, min_sdk INTEGER NOT NULL, target_sdk INTEGER NOT NULL,
     abis TEXT NOT NULL DEFAULT '', signer TEXT NOT NULL, source TEXT NOT NULL, size INTEGER NOT NULL,
     sha256 TEXT NOT NULL, dir TEXT NOT NULL, downloaded_at TEXT NOT NULL, role TEXT NOT NULL,
@@ -150,6 +150,10 @@ CREATE TABLE IF NOT EXISTS android_uploads (id TEXT PRIMARY KEY, user_id INTEGER
 CREATE TABLE IF NOT EXISTS android_upload_clients (
     user_id INTEGER NOT NULL, client_id TEXT NOT NULL, upload_id TEXT NOT NULL, PRIMARY KEY (user_id, client_id));
 CREATE INDEX IF NOT EXISTS android_upload_clients_upload ON android_upload_clients (upload_id);
+CREATE TABLE IF NOT EXISTS android_upload_cancellations (
+    user_id INTEGER NOT NULL, client_id TEXT NOT NULL, upload_id TEXT NOT NULL, shelf_id INTEGER,
+    cancelled_at TEXT NOT NULL, PRIMARY KEY (user_id, client_id));
+CREATE INDEX IF NOT EXISTS android_upload_cancelled_upload ON android_upload_cancellations (upload_id);
 CREATE TABLE IF NOT EXISTS pin_attempts (key TEXT PRIMARY KEY, count INTEGER NOT NULL, first_at TEXT NOT NULL,
     blocked_until TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS google_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -280,7 +284,7 @@ def _upgrade(c, owner_email: str) -> None:
         if version >= SCHEMA_VERSION:
             return
         tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version in (4, 5, 6, 7, 8, 9, 10, 11):  # Additive tables and defaulted columns keep older code compatible.
+        if 4 <= version < SCHEMA_VERSION:
             _create(c)
             for table, column in V8_COLUMNS:
                 if column.split()[0] not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
@@ -306,6 +310,19 @@ def _upgrade(c, owner_email: str) -> None:
         for table, column in V9_COLUMNS + V10_COLUMNS:
             if column.split()[0] not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        for table in ("versions", "android_versions"):
+            ddl = c.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+            if "AUTOINCREMENT" not in ddl.upper():
+                c.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy_ids")
+                statement = next(stmt for stmt in SCHEMA.split(";") if f"EXISTS {table} " in stmt)
+                c.execute(statement)
+                columns = ", ".join(r["name"] for r in c.execute(f"PRAGMA table_info({table}_legacy_ids)"))
+                c.execute(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM {table}_legacy_ids")
+                c.execute(f"DROP TABLE {table}_legacy_ids")
+                # У версий, удалённых старым кодом, не сохранилась верхняя граница выданных номеров.
+                c.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
+                c.execute(f"INSERT INTO sqlite_sequence SELECT ?, max(1099511627776, coalesce(max(id), 0)) FROM {table}",
+                          (table,))
         c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -352,10 +369,11 @@ def tx(c):
     c.execute("BEGIN IMMEDIATE")
     try:
         yield
+        c.execute("COMMIT")
     except BaseException:
-        c.execute("ROLLBACK")
+        if c.in_transaction:
+            c.execute("ROLLBACK")
         raise
-    c.execute("COMMIT")
 
 
 # --- общее состояние (ночная проверка, письмо о месте) -----------------------
@@ -467,15 +485,18 @@ def no_license_ids(c, aid: int) -> set[int]:
     return {r["app_id"] for r in c.execute("SELECT app_id FROM removed_checks WHERE account_id=?", (aid,))}
 
 
-def mark_no_license(c, aid: int, app_id: int, now: str) -> None:
+def mark_no_license(c, aid: int, app_id: int, now: str) -> bool:
     """Одной инструкцией с проверкой Apple ID: удалённому строку не вставляем — AccountGone."""
     cur = c.execute("INSERT INTO removed_checks (account_id, app_id, checked_at) SELECT ?, ?, ? "
                     "WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?) "
+                    "AND NOT EXISTS (SELECT 1 FROM purchases WHERE account_id=? AND app_id=? AND source='daap') "
                     "ON CONFLICT(account_id, app_id) DO UPDATE SET checked_at=excluded.checked_at",
-                    (aid, app_id, now, aid))
+                    (aid, app_id, now, aid, aid, app_id))
     if cur.rowcount == 0:
-        raise AccountGone(aid)
+        _require_account(c, aid)
+        return False
     clear_removed_retry(c, aid, app_id)
+    return True
 
 
 def removed_retry_allowed(c, aid: int, app_id: int, session_at: str, now: str) -> bool:
@@ -487,7 +508,8 @@ def removed_retry_allowed(c, aid: int, app_id: int, session_at: str, now: str) -
 
 def removed_retry_status(c, aid: int) -> dict[int, str]:
     """Причины временно непроверенных лицензий для справочника; это не отметка «нет в аккаунте»."""
-    return {r["app_id"]: ("Apple не подтвердил лицензию — повторим после нового входа" if r["attempts"] < 2 else
+    return {r["app_id"]: ("Apple не подтвердил лицензию — повторим после нового входа или " + r["retry_at"][:10]
+                          if r["attempts"] < 2 else
                           "Проверка временно отложена после двух отказов Apple — повторим " + r["retry_at"][:10])
             for r in c.execute("SELECT app_id, attempts, retry_at FROM removed_retries WHERE account_id=?", (aid,))}
 
@@ -496,6 +518,9 @@ def mark_removed_retry(c, aid: int, app_id: int, session_at: str, now: str) -> N
     retry_at = (datetime.fromisoformat(now) + timedelta(days=7)).isoformat(timespec="seconds")
     with tx(c):
         _require_account(c, aid)
+        if c.execute("SELECT 1 FROM purchases WHERE account_id=? AND app_id=? AND source='daap'",
+                     (aid, app_id)).fetchone():
+            return
         c.execute("INSERT INTO removed_retries (account_id, app_id, attempts, session_at, retry_at) "
                   "VALUES (?, ?, 1, ?, ?) ON CONFLICT(account_id, app_id) DO UPDATE SET "
                   "attempts=CASE WHEN retry_at<=? THEN 1 ELSE attempts+1 END, "
@@ -509,7 +534,7 @@ def clear_removed_retry(c, aid: int, app_id: int) -> None:
 
 def set_purchase_version(c, aid: int, app_id: int, version: str, now: str) -> None:
     """Версия строки не из DAAP — последняя доступная, с временем проверки."""
-    c.execute("UPDATE purchases SET version=?, version_at=? WHERE account_id=? AND app_id=?",
+    c.execute("UPDATE purchases SET version=?, version_at=? WHERE account_id=? AND app_id=? AND source!='daap'",
               (version, now, aid, app_id))
 
 
@@ -609,15 +634,25 @@ def _check_update(c, aid: int, app_id: int, now: str) -> bool:
     return True
 
 
-def unpublish(c, aid: int, root: Path, app_id: int) -> None:
+def app_removal(c, aid: int, app_id: int):
+    app = c.execute("SELECT * FROM apps WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone()
+    rows = c.execute("SELECT * FROM versions WHERE account_id=? AND app_id=? ORDER BY id", (aid, app_id)).fetchall()
+    return app, rows
+
+
+def unpublish(c, aid: int, root: Path, app_id: int, snapshot: str | None = None) -> bool:
     """Каталоги версий и строка apps; история покупок остаётся (spec 2026-10-05 §7.3)."""
     with tx(c):
-        dirs = [r["dir"] for r in c.execute("SELECT dir FROM versions WHERE account_id=? AND app_id=?", (aid, app_id))]
+        app, versions = app_removal(c, aid, app_id)
+        if app is None or snapshot is not None and snapshot != removal_snapshot(aid, app_id, app, versions):
+            return False
+        dirs = [r["dir"] for r in versions]
         c.execute("DELETE FROM versions WHERE account_id=? AND app_id=?", (aid, app_id))
         c.execute("DELETE FROM apps WHERE account_id=? AND app_id=?", (aid, app_id))
         c.execute("UPDATE jobs SET status='cancelled', error='снято с публикации' "
                   "WHERE account_id=? AND app_id=? AND status='queued'", (aid, app_id))
     remove_dirs(root, dirs)
+    return True
 
 
 def list_apps(c, aid: int) -> list[AppView]:
@@ -691,8 +726,21 @@ def add_version(c, aid: int, root: Path, app_id: int, v: NewVersion, now: str) -
 
 
 def _version_row(c, aid: int, app_id: int, version_id: int):
-    return c.execute("SELECT id, role, dir, pinned FROM versions WHERE id=? AND account_id=? AND app_id=?",
+    return c.execute("SELECT * FROM versions WHERE id=? AND account_id=? AND app_id=?",
                      (version_id, aid, app_id)).fetchone()
+
+
+def repair_version(c, aid: int, root: Path, app_id: int, previous, v: NewVersion) -> None:
+    with tx(c):
+        result = c.execute("""UPDATE versions SET version=?, build=?, min_ios=?, device_family=?,
+                              size=?, dir=?, built=?, sha256=? WHERE id=? AND account_id=? AND app_id=?
+                              AND role='current' AND dir=?""",
+                           (v.version, v.build, v.min_ios, v.device_family, v.size, v.dir, v.built,
+                            v.sha256, previous["id"], aid, app_id, previous["dir"]))
+        if not result.rowcount:
+            raise AppGone(app_id)
+        set_app_status(c, aid, app_id, "ok")
+    remove_dirs(root, [previous["dir"]])
 
 
 def _unpin(c, rows) -> list[str]:
@@ -707,25 +755,34 @@ def _unpin(c, rows) -> list[str]:
     return dirs
 
 
-def pin_version(c, aid: int, root: Path, app_id: int, version_id: int) -> bool:
+def pin_version(c, aid: int, root: Path, app_id: int, version_id: int, snapshot: str | None = None,
+                *, confirm_drop: bool = False) -> bool:
     """Закрепить версию: переживёт ротацию в роли kept. Не больше одной на приложение — прежнее закрепление снимается
     (прежняя kept — с диска). False — нет такой версии у приложения этой полки."""
     with tx(c):
         row = _version_row(c, aid, app_id, version_id)
         if row is None:
             return False
-        old = [] if row["pinned"] else _unpin(c, c.execute(
-            "SELECT id, role, dir FROM versions WHERE account_id=? AND app_id=? AND pinned", (aid, app_id)).fetchall())
+        pinned = pinned_versions(c, aid, app_id)
+        if snapshot is not None and (snapshot != pin_snapshot(row, pinned)
+                                     or not confirm_drop and pin_drops(row, pinned, unpin=False)):
+            return False
+        old = [] if row["pinned"] else _unpin(c, pinned)
         c.execute("UPDATE versions SET pinned=1 WHERE id=?", (version_id,))
     remove_dirs(root, old)
     return True
 
 
-def unpin_version(c, aid: int, root: Path, app_id: int, version_id: int) -> bool:
+def unpin_version(c, aid: int, root: Path, app_id: int, version_id: int, snapshot: str | None = None,
+                  *, confirm_drop: bool = False) -> bool:
     """Снять закрепление: kept — строка и каталог, current/previous — только флаг. False — нет такой версии."""
     with tx(c):
         row = _version_row(c, aid, app_id, version_id)
         if row is None:
+            return False
+        pinned = pinned_versions(c, aid, app_id)
+        if snapshot is not None and (snapshot != pin_snapshot(row, pinned)
+                                     or not confirm_drop and pin_drops(row, pinned, unpin=True)):
             return False
         old = _unpin(c, [row]) if row["pinned"] else []
     remove_dirs(root, old)
@@ -734,8 +791,27 @@ def unpin_version(c, aid: int, root: Path, app_id: int, version_id: int) -> bool
 
 def version_snapshot(row) -> str:
     """Подтверждение относится к этому файлу: SQLite может повторно выдать удалённый id."""
-    value = [row[k] for k in ("dir", "sha256", "downloaded_at", "pinned")]
+    return snapshot([row[k] for k in ("id", "dir", "sha256", "downloaded_at", "role", "pinned")])
+
+
+def snapshot(value) -> str:
     return hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
+
+
+def removal_snapshot(owner, app_id, app, versions) -> str:
+    return snapshot([owner, app_id, app["published_at"], [version_snapshot(v) for v in versions]])
+
+
+def pin_snapshot(row, pinned) -> str:
+    return snapshot([version_snapshot(row), sorted(version_snapshot(v) for v in pinned)])
+
+
+def pinned_versions(c, aid: int, app_id: int):
+    return c.execute("SELECT * FROM versions WHERE account_id=? AND app_id=? AND pinned", (aid, app_id)).fetchall()
+
+
+def pin_drops(row, pinned, *, unpin: bool):
+    return [v for v in pinned if v["role"] == "kept" and ((v["id"] == row["id"]) if unpin else not row["pinned"])]
 
 
 def old_version(c, aid: int, app_id: int, version_id: int):
@@ -785,6 +861,20 @@ def shelf_size(c, aid: int) -> int:
     return c.execute("SELECT COALESCE(SUM(size), 0) AS s FROM versions WHERE account_id=?", (aid,)).fetchone()["s"]
 
 
+def version_space(rows) -> dict:
+    report = dict.fromkeys(("current", "previous", "kept", "pending", "pinned", "upload", "rotation"), 0)
+    for row in rows:
+        role, size = row["role"], row["size"]
+        report[role] += size
+        if row["pinned"]:
+            report["pinned"] += size
+        if "source" in row.keys() and row["source"] == "upload":
+            report["upload"] += size
+        if role in ("previous", "kept") and not row["pinned"]:
+            report["rotation"] += size
+    return report
+
+
 def delete_shelf(c, aid: int) -> None:
     """Строки полки Apple ID. Без транзакции: вызывающий удаляет их вместе со строкой accounts."""
     for t in SHELF_TABLES:
@@ -796,6 +886,7 @@ def delete_shelf(c, aid: int) -> None:
 def enqueue_once(c, aid: int, kind: str, app_id, now: str) -> bool:
     """Задание, если такого же нет в очереди или в работе: двойной клик — одно задание."""
     with tx(c):
+        _require_account(c, aid)
         if _active(c, aid, kind, app_id):
             return False
         _enqueue(c, aid, kind, app_id, now)
@@ -887,11 +978,21 @@ def requeue_running(c) -> None:
     """Перезапуск appshelf-web: прерванные задания обработчика — снова в очередь, их приложения — queued.
     Задания ночной проверки (update) не трогаем: она может идти прямо сейчас."""
     with tx(c):
+        c.execute("""UPDATE jobs SET status='cancelled', error='Apple ID удалён'
+                     WHERE status IN ('queued','running') AND NOT EXISTS
+                     (SELECT 1 FROM accounts a WHERE a.id=jobs.account_id)""")
         c.execute("""UPDATE apps SET status='queued' WHERE (account_id, app_id) IN
                      (SELECT account_id, app_id FROM jobs WHERE status='running' AND kind='publish'
                       AND app_id IS NOT NULL)""")
         c.execute("UPDATE jobs SET status='queued' WHERE status='running' AND kind IN ('publish', 'refresh_history', "
                   "'check_removed')")
+        c.execute("""UPDATE apps SET
+                     status=CASE WHEN EXISTS (SELECT 1 FROM versions v WHERE v.account_id=apps.account_id
+                         AND v.app_id=apps.app_id AND v.role='current') THEN 'ok' ELSE 'error' END,
+                     last_error='предыдущая загрузка не завершилась'
+                     WHERE status IN ('queued','downloading') AND NOT EXISTS (
+                         SELECT 1 FROM jobs j WHERE j.account_id=apps.account_id AND j.app_id=apps.app_id
+                         AND j.kind IN ('publish','update') AND j.status IN ('queued','running'))""")
 
 
 def fail_stale_updates(c, now: str) -> None:

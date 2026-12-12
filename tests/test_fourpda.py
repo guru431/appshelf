@@ -488,13 +488,9 @@ def test_browser_does_not_inherit_service_secrets(cfg, monkeypatch):
 
 @pytest.fixture
 def local_chromium():
-    import shutil
-    from pathlib import Path
+    from integration_preflight import chromium_executable
     playwright = pytest.importorskip("playwright.sync_api")
-    executable = os.environ.get("APPSHELF_FOURPDA_BROWSER") or shutil.which("chromium") or shutil.which("google-chrome")
-    if not executable:
-        candidate = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Google/Chrome/Application/chrome.exe"
-        executable = str(candidate) if candidate.is_file() else None
+    executable = chromium_executable()
     if not executable:
         pytest.skip("Не установлен Chromium для проверки интерфейса")
     return playwright, executable

@@ -263,6 +263,21 @@ def test_daily_backup_keeps_last_snapshots(monkeypatch, tmp_path, clock, capsys)
         assert stat.S_IMODE((dest / "appshelf-2026-10-21.db").stat().st_mode) == 0o600
 
 
+def test_daily_backup_preserves_verified_snapshot_on_corruption_and_reversed_clock(
+        conn, cfg, tmp_path, monkeypatch):
+    dest = tmp_path / "nightly-snapshots"
+    dest.mkdir()
+    before = integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", "2026-10-21", 1)
+    digest = hashlib.sha256(before.read_bytes()).digest()
+    with pytest.raises(integrity.BackupError, match="поздней датой"):
+        integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", "2026-10-20", 1)
+    monkeypatch.setattr(shutil, "copyfile", lambda source, target: target.write_bytes(b"broken"))
+    with pytest.raises(integrity.BackupError, match="не совпала"):
+        integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", "2026-10-22", 1)
+    assert list(dest.iterdir()) == [before]
+    assert hashlib.sha256(before.read_bytes()).digest() == digest
+
+
 def test_daily_backup_needs_backup_dir_setting(monkeypatch, tmp_path, clock, capsys):
     monkeypatch.delenv("APPSHELF_BACKUP_DIR", raising=False)
     cfg = cli_env(monkeypatch, tmp_path)

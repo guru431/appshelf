@@ -128,6 +128,8 @@ class WebCtx:
         here = "/"
         if request.method == "GET":
             here = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        if request.method != "GET":
+            here = ctx.get("page_url", here)
         if ctx["acct"] is not None:
             ctx.setdefault("relogin", relogin_query(ctx["acct"], here))
         theme = request.cookies.get("theme", "")
@@ -152,7 +154,7 @@ class WebCtx:
 def mutation_kind(path: str) -> str:
     """Routes whose target otherwise comes from a shared selection cookie."""
     path = urlsplit(path).path
-    if path == "/api/status" or path.startswith(("/apps/", "/history/", "/blocked/")):
+    if path in ("/", "/api/status", "/history", "/blocked") or path.startswith(("/apps/", "/history/", "/blocked/")):
         return "account"
     if (path in ("/api/android/status", "/android", "/android/public", "/android/public/add",
                  "/android/public/add/from-shelf") or path.startswith("/android/public/uploads")

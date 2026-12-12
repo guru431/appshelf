@@ -1,7 +1,7 @@
 <details class="shelf-search card"{% if q or filter_mode != 'all' or source_filter %} open{% endif %}>
 <summary><span>Поиск и фильтры</span><span class="meta" role="status" aria-label="Найдено приложений: {{ apps | length }} из {{ total }}">{{ apps | length }} из {{ total }}</span></summary>
-<form method="get" class="shelf-filter" aria-label="Поиск по полке">
-  {% if nav == 'catalog' %}<input type="hidden" name="os" value="apple">{% endif %}
+<form method="get" action="{{ filter_action | default('/p') }}" class="shelf-filter" aria-label="Поиск по полке">
+  {% for name, value in (filter_target | default({})).items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
   <div class="field"><input type="search" name="q" value="{{ q }}" placeholder="Название или идентификатор" aria-label="Найти на полке">
   <button class="secondary">Найти</button></div>
   <div class="shelf-filter-options">
@@ -14,4 +14,4 @@
   </div>
 </form>
 </details>
-{% if not apps and total %}<p class="empty">Нет совпадений. Измените запрос или <a href="{{ '?os=apple' if nav == 'catalog' else '?' }}">сбросьте фильтры</a>.</p>{% endif %}
+{% if not apps and total %}<p class="empty">Нет совпадений. Измените запрос или <a href="{{ filter_action | default('/p') }}?{{ (filter_target | default({})) | urlencode }}">сбросьте фильтры</a>.</p>{% endif %}

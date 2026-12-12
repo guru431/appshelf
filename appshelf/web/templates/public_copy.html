@@ -9,7 +9,8 @@
 <input type="hidden" name="package" value="{{ package }}">
 <input type="hidden" name="snapshot" value="{{ plan.snapshot }}">
 {% for row in plan.rows %}<div class="card">
-{% if row.add and not plan.original.paid %}<label><input type="checkbox" name="digest" value="{{ row.v.sha256 }}" data-size="{{ row.v.size }}" checked>
+{% if row.add and not plan.original.paid %}<label><input type="checkbox" name="digest" value="{{ row.v.sha256 }}"
+  {% if row.v.sha256 in selected %}checked{% endif %}>
 {% endif %}<b>{{ row.v.version_name }} ({{ row.v.version_code }})</b> · {{ row.v.size | mb }} МБ
 {{ ' · закреплена на личной полке' if row.v.pinned }}{% if row.add and not plan.original.paid %}</label>{% endif %}
 <p class="meta">SHA-256: <code>{{ row.v.sha256 }}</code><br>Подпись: <code>{{ row.v.signer }}</code></p>
@@ -24,19 +25,61 @@
 Закрепления личной полки не переносятся. При другой подписи APK может ждать решения владельца и до него гостям недоступен.</p>
 <p>Pending-версии и купленные Play-приложения исключены. Новые личные загрузки автоматически гостям не передаются.</p>
 {% if plan.original.paid %}<p class="err">Купленное — только на своей полке.</p>
-{% elif plan.count %}<p>Выбрано на <output aria-live="polite">{{ '%.1f' | format(plan.total / 1048576) }}</output> МБ</p>
+{% elif plan.count %}
+<p>За один раз можно добавить одну сборку с другой подписью.</p>
+<p>Выбрано на <output id="copy-size">{{ '%.1f' | format((incoming | selectattr('sha256', 'in', selected) | sum(attribute='size')) / 1048576) }}</output> МБ</p>
+<div aria-live="polite" id="copy-result"></div>
 <button>Добавить выбранные версии</button>
 {% else %}<p>Версии совпадают или требуют решения по подписи; новых доступных для копирования APK нет.</p>{% endif %}
 </form>
 {% if plan.count and not plan.original.paid %}
 <script>
 const copyForm = document.getElementById('copy-versions');
-copyForm.addEventListener('change', () => {
-  const chosen = [...copyForm.querySelectorAll('input[name="digest"]:checked')];
-  const bytes = chosen.reduce((total, input) => total + Number(input.dataset.size), 0);
-  copyForm.querySelector('output').textContent = (bytes / 1048576).toFixed(1);
-  copyForm.querySelector('button').disabled = chosen.length === 0;
-});
+const incoming = {{ incoming | tojson }};
+const saved = {{ saved | tojson }};
+const initialSigner = {{ (plan.target.signer if plan.target else '') | tojson }};
+function previewCopy() {
+  const hashes = new Set([...copyForm.querySelectorAll('input[name="digest"]:checked')].map(input => input.value));
+  const chosen = incoming.filter(v => hashes.has(v.sha256));
+  const signer = initialSigner || chosen[0]?.signer;
+  const next = saved.map(v => ({...v}));
+  const removed = [];
+  let different = 0;
+  for (const version of chosen) {
+    let current = next.find(v => v.role === 'current');
+    let role = 'kept';
+    if (version.signer !== signer) {
+      different++;
+      role = 'pending';
+    } else if (!current || BigInt(version.version_code_text) > BigInt(current.version_code_text)) {
+      for (let i = next.length - 1; i >= 0; i--) {
+        const old = next[i];
+        if ((old.role === 'previous' || old.role === 'kept') && !old.pinned) removed.push(...next.splice(i, 1));
+        else if (old.role === 'previous') old.role = 'kept';
+      }
+      if (current) current.role = 'previous';
+      role = 'current';
+    }
+    next.push({...version, role, pinned: 0});
+  }
+  const result = document.getElementById('copy-result');
+  result.replaceChildren();
+  const bytes = versions => versions.reduce((total, v) => total + v.size, 0);
+  document.getElementById('copy-size').textContent = (bytes(chosen) / 1048576).toFixed(1);
+  function line(text) { const p = document.createElement('p'); p.textContent = text; result.append(p); }
+  function names(versions) { return versions.map(v => v.version_name).join(', ') || '—'; }
+  if (different > 1) line('Снимите отметки с лишних сборок с другой подписью.');
+  else {
+    line('Текущая: ' + names(next.filter(v => v.role === 'current')) + ' · предыдущая: ' +
+      names(next.filter(v => v.role === 'previous')));
+    line('Закреплены: ' + names(next.filter(v => v.pinned)) + ' · ждут решения: ' +
+      names(next.filter(v => v.role === 'pending')) + ' · удалятся: ' + names(removed));
+    line('Изменение размера полки ' + ((bytes(next) - bytes(saved)) / 1048576).toFixed(1) + ' МБ');
+  }
+  copyForm.querySelector('button').disabled = !chosen.length || different > 1;
+}
+copyForm.addEventListener('change', previewCopy);
+previewCopy();
 </script>
 {% endif %}
 <p class="install"><a href="/android/public">Открыть публичную полку</a><a href="/android/public/add">Отмена</a></p>

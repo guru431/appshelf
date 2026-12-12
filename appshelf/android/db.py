@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..ipa import sha256
-from ..store import AppGone, rmtree_logged, tx, version_snapshot
+from ..store import AppGone, pin_snapshot, removal_snapshot, rmtree_logged, tx, version_snapshot
 
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -163,6 +163,7 @@ def delete_shelf(c, shelf_id: int) -> None:
     c.execute("DELETE FROM state WHERE key LIKE ?", (pending_mail_key(shelf_id, "%"),))
     c.execute("DELETE FROM state WHERE key LIKE ?", (updated_key(shelf_id, "%"),))
     c.execute("DELETE FROM state WHERE key LIKE ?", (f"android_whatsnew:{shelf_id}:%",))
+    c.execute("DELETE FROM state WHERE key LIKE ?", (f"android_pending_source:{shelf_id}:%",))
 
 
 # --- приложения --------------------------------------------------------------
@@ -228,7 +229,7 @@ def list_apps(c, shelf_id: int) -> list[AppView]:
                            a["last_error"], a["checked_at"], a["check_result"], current,
                            vs.get("previous"), vs.get("kept"), vs.get("pending"), bool(a["paid"]),
                            tuple(v for v in versions if v["role"] != "pending"), a["source_page"],
-                           notes.get(a["package"], {}).get(str(current["version_code"]), "") if current else ""))
+                           _version_note(notes.get(a["package"], {}), current) if current else ""))
     return sorted(out, key=lambda v: (v.name.casefold(), v.package))
 
 
@@ -260,6 +261,8 @@ def copy_preview(c, source, target, package):
     saved = [dict(v) for v in c.execute(
         "SELECT * FROM android_versions WHERE shelf_id=? AND package=? ORDER BY id",
         (target.id, package))] if target else []
+    for version in incoming + saved:
+        version["version_code_text"] = str(version["version_code"])
     hashes = {v["sha256"] for v in saved}
     pending = any(v["role"] == "pending" for v in saved)
     signer = current["signer"] if current else ""
@@ -280,6 +283,28 @@ def copy_preview(c, source, target, package):
             "count": sum(r["add"] for r in rows), "snapshot": digest, "saved": saved}
 
 
+def copy_selection(plan, digests) -> list:
+    return [row["v"] for row in plan["rows"] if row["add"] and row["v"]["sha256"] in digests]
+
+
+def copy_signer(plan, selected) -> str:
+    return (plan["target"]["signer"] if plan["target"] else "") or selected[0]["signer"]
+
+
+def copy_default(plan) -> set[str]:
+    selected = copy_selection(plan, {row["v"]["sha256"] for row in plan["rows"]})
+    if not selected:
+        return set()
+    signer = copy_signer(plan, selected)
+    other = next((v["sha256"] for v in selected if v["signer"] != signer), None)
+    return {v["sha256"] for v in selected if v["signer"] == signer or v["sha256"] == other}
+
+
+def copy_client_versions(versions) -> list:
+    fields = ("sha256", "version_name", "version_code_text", "size", "signer", "role", "pinned")
+    return [{key: version[key] for key in fields} for version in versions]
+
+
 def apps_to_check(c) -> list[sqlite3.Row]:
     """Ночная проверка: все полки; свой файл (upload) не проверяется, Google Play — только аккаунтом с действующим
     подключением."""
@@ -288,19 +313,28 @@ def apps_to_check(c) -> list[sqlite3.Row]:
                      f"OR source = 'play' AND google_account_id IN ({PLAY_OK})) ORDER BY shelf_id, package").fetchall()
 
 
-def remove_app(c, root: Path, shelf_id: int, package: str) -> None:
+def app_removal(c, shelf_id: int, package: str):
+    return get_app(c, shelf_id, package), c.execute(
+        "SELECT * FROM android_versions WHERE shelf_id=? AND package=? ORDER BY version_code DESC, id DESC",
+        (shelf_id, package)).fetchall()
+
+
+def remove_app(c, root: Path, shelf_id: int, package: str, snapshot: str | None = None) -> bool:
     """Снять с полки: строки версий и карточки, ждущие задания — cancelled, каталоги — после COMMIT."""
     with tx(c):
-        dirs = [r["dir"] for r in c.execute("SELECT dir FROM android_versions WHERE shelf_id=? AND package=?",
-                                            (shelf_id, package))]
+        app, versions = app_removal(c, shelf_id, package)
+        if app is None or snapshot is not None and snapshot != removal_snapshot(shelf_id, package, app, versions):
+            return False
+        dirs = [r["dir"] for r in versions]
         c.execute("DELETE FROM android_versions WHERE shelf_id=? AND package=?", (shelf_id, package))
         c.execute("DELETE FROM android_apps WHERE shelf_id=? AND package=?", (shelf_id, package))
-        c.execute("DELETE FROM state WHERE key IN (?, ?, ?, ?)", (_rejected_key(shelf_id, package),
+        c.execute("DELETE FROM state WHERE key IN (?, ?, ?, ?, ?)", (_rejected_key(shelf_id, package),
                   pending_mail_key(shelf_id, package), updated_key(shelf_id, package),
-                  _whats_new_key(shelf_id, package)))
+                  _whats_new_key(shelf_id, package), _pending_source_key(shelf_id, package)))
         c.execute("UPDATE android_jobs SET status='cancelled', error='снято с полки' "
                   "WHERE shelf_id=? AND package=? AND status='queued'", (shelf_id, package))
     remove_dirs(root, dirs)
+    return True
 
 
 # --- версии ------------------------------------------------------------------
@@ -350,7 +384,7 @@ def updated_packages(c, shelf_id: int) -> set[str]:
         (updated_key(shelf_id, ""), shelf_id))}
 
 
-def add_version(c, root: Path, shelf_id: int, package: str, v: NewApk, now: str, *, keep_current: bool = False) -> str:
+def add_version(c, root: Path, shelf_id: int, package: str, v: NewApk, now: str) -> str:
     """Новее current — текущая; старая сборка — kept. Другой ключ — pending до решения человека.
     Первая версия задаёт подпись приложения. Карточки нет — AppGone."""
     with tx(c):
@@ -364,8 +398,8 @@ def add_version(c, root: Path, shelf_id: int, package: str, v: NewApk, now: str,
                                                "AND role='pending'", (shelf_id, package))]
             c.execute("DELETE FROM android_versions WHERE shelf_id=? AND package=? AND role='pending'",
                       (shelf_id, package))
-        elif (current := current_version(c, shelf_id, package)) is not None and (
-                keep_current or v.version_code <= current["version_code"]):
+            c.execute("DELETE FROM state WHERE key=?", (_pending_source_key(shelf_id, package),))
+        elif (current := current_version(c, shelf_id, package)) is not None and v.version_code <= current["version_code"]:
             role = "kept"
         else:
             role = "current"
@@ -405,11 +439,18 @@ def accept_pending(c, root: Path, shelf_id: int, package: str, expected: tuple[i
             if role == "current":
                 old = _rotate(c, shelf_id, package, p["version_code"])
                 c.execute("UPDATE android_apps SET signer=? WHERE shelf_id=? AND package=?", (p["signer"], shelf_id, package))
+                ref = c.execute("SELECT value FROM state WHERE key=?", (_pending_source_key(shelf_id, package),)).fetchone()
+                if ref:
+                    digest, attachment, page = json.loads(ref["value"])
+                    app = get_app(c, shelf_id, package)
+                    if digest == p["sha256"] and app["source"] == p["source"] == "fourpda":
+                        set_source(c, shelf_id, package, "fourpda", attachment, page)
             name = p["dir"]
             if PENDING_DIR_RE.search(name):
                 name = version_dir(c, shelf_id, root, package, p["version_code"])
             c.execute("UPDATE android_versions SET role=?, dir=? WHERE id=?", (role, name, p["id"]))
             c.execute("DELETE FROM state WHERE key=?", (pending_mail_key(shelf_id, package),))
+            c.execute("DELETE FROM state WHERE key=?", (_pending_source_key(shelf_id, package),))
             if name != p["dir"]:
                 (root / p["dir"]).replace(root / name)
                 renamed = (root / name, root / p["dir"])
@@ -458,8 +499,31 @@ def _whats_new_key(shelf_id: int, package: str) -> str:
     return f"android_whatsnew:{shelf_id}:{package}"
 
 
-def set_whats_new(c, shelf_id: int, package: str, version_code: int, text: str) -> None:
-    """«Что нового» версии из источника — в state ({versionCode: текст}, три последние версии). Текст недоверенный:
+def _pending_source_key(shelf_id: int, package: str) -> str:
+    return f"android_pending_source:{shelf_id}:{package}"
+
+
+def set_pending_source(c, shelf_id: int, package: str, version, ref: str, page: str) -> None:
+    c.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, ?)",
+              (_pending_source_key(shelf_id, package), json.dumps([version["sha256"], ref, page])))
+
+
+def _version_note(notes, version) -> str:
+    return notes.get(version["sha256"], notes.get(str(version["version_code"]), ""))
+
+
+def _notes(c, shelf_id: int, package: str) -> dict:
+    row = c.execute("SELECT value FROM state WHERE key=?", (_whats_new_key(shelf_id, package),)).fetchone()
+    return json.loads(row["value"]) if row else {}
+
+
+def _save_notes(c, shelf_id: int, package: str, notes) -> None:
+    c.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, ?)",
+              (_whats_new_key(shelf_id, package), json.dumps(notes, ensure_ascii=False)))
+
+
+def set_whats_new(c, shelf_id: int, package: str, version_code: int, text: str, *, digest: str = "") -> None:
+    """«Что нового» из источника для конкретного APK. Текст недоверенный:
     управляющие символы убраны, длина ограничена, показ — только как текст (без HTML и Markdown)."""
     text = WHATS_NEW_JUNK.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(line.rstrip() for line in text.split("\n"))).strip()
@@ -467,18 +531,23 @@ def set_whats_new(c, shelf_id: int, package: str, version_code: int, text: str) 
         text = text[:WHATS_NEW_MAX].rstrip() + "…"
     if not text:
         return
-    key = _whats_new_key(shelf_id, package)
-    row = c.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
-    notes = json.loads(row["value"]) if row is not None else {}
-    notes[str(version_code)] = text
-    notes = dict(sorted(notes.items(), key=lambda kv: int(kv[0]))[-3:])
-    c.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, ?)", (key, json.dumps(notes, ensure_ascii=False)))
+    notes = _notes(c, shelf_id, package)
+    if digest:
+        live = {r[0] for r in c.execute("SELECT sha256 FROM android_versions WHERE shelf_id=? AND package=?",
+                                        (shelf_id, package))}
+        notes = {k: v for k, v in notes.items() if not (len(k) == 64 or not k.isdecimal()) or k in live}
+        notes.pop(str(version_code), None)
+    notes[digest or str(version_code)] = text
+    numeric = sorted((k for k in notes if k.isdecimal() and len(k) != 64), key=int)
+    for key in numeric[:-3]:
+        del notes[key]
+    _save_notes(c, shelf_id, package, notes)
 
 
-def copy_whats_new(c, from_shelf: int, to_shelf: int, package: str) -> None:
-    """Копия на публичную полку — вместе с текстами «Что нового» её версий."""
-    c.execute("INSERT OR REPLACE INTO state(key, value) SELECT ?, value FROM state WHERE key=?",
-              (_whats_new_key(to_shelf, package), _whats_new_key(from_shelf, package)))
+def copy_whats_new(c, from_shelf: int, to_shelf: int, package: str, version) -> None:
+    text = _version_note(_notes(c, from_shelf, package), version)
+    if text:
+        set_whats_new(c, to_shelf, package, version["version_code"], text, digest=version["sha256"])
 
 
 def _rejected(c, shelf_id: int, package: str) -> dict:
@@ -516,21 +585,26 @@ def reject_pending(c, root: Path, shelf_id: int, package: str, version_id: int, 
                    json.dumps({"sha256": sorted(hashes), "codes": [list(x) for x in sorted(codes)]})))
         c.execute("DELETE FROM android_versions WHERE id=?", (version_id,))
         c.execute("DELETE FROM state WHERE key=?", (pending_mail_key(shelf_id, package),))
+        c.execute("DELETE FROM state WHERE key=?", (_pending_source_key(shelf_id, package),))
+        notes = _notes(c, shelf_id, package)
+        notes.pop(row["sha256"], None)
+        notes.pop(str(row["version_code"]), None)
+        _save_notes(c, shelf_id, package, notes)
     remove_dirs(root, [row["dir"]])
     return True
 
 
 def _version_row(c, shelf_id: int, package: str, version_id: int):
     """Версия приложения этой полки; pending не закрепляется — её заменит следующая."""
-    return c.execute("SELECT id, role, dir, pinned FROM android_versions WHERE id=? AND shelf_id=? AND package=? "
+    return c.execute("SELECT * FROM android_versions WHERE id=? AND shelf_id=? AND package=? "
                      "AND role != 'pending'", (version_id, shelf_id, package)).fetchone()
 
 
-def pin_version(c, root: Path, shelf_id: int, package: str, version_id: int) -> bool:
+def pin_version(c, root: Path, shelf_id: int, package: str, version_id: int, snapshot: str | None = None) -> bool:
     """Одна защищённая от автоудаления версия на приложение; скачивание новых версий продолжается."""
     with tx(c):
         row = _version_row(c, shelf_id, package, version_id)
-        if row is None:
+        if row is None or snapshot is not None and snapshot != pin_snapshot(row, pinned_versions(c, shelf_id, package)):
             return False
         c.execute("UPDATE android_versions SET pinned=0 WHERE shelf_id=? AND package=? AND pinned",
                   (shelf_id, package))
@@ -538,14 +612,19 @@ def pin_version(c, root: Path, shelf_id: int, package: str, version_id: int) -> 
     return True
 
 
-def unpin_version(c, root: Path, shelf_id: int, package: str, version_id: int) -> bool:
+def unpin_version(c, root: Path, shelf_id: int, package: str, version_id: int, snapshot: str | None = None) -> bool:
     """Снять защиту: старую kept удалит следующее успешное обновление."""
     with tx(c):
         row = _version_row(c, shelf_id, package, version_id)
-        if row is None:
+        if row is None or snapshot is not None and snapshot != pin_snapshot(row, pinned_versions(c, shelf_id, package)):
             return False
         c.execute("UPDATE android_versions SET pinned=0 WHERE id=?", (version_id,))
     return True
+
+
+def pinned_versions(c, shelf_id: int, package: str):
+    return c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? AND pinned ORDER BY id",
+                     (shelf_id, package)).fetchall()
 
 
 def old_version(c, shelf_id: int, package: str, version_id: int):
@@ -607,6 +686,14 @@ def finish_job(c, job_id: int, status: str, now: str, error: str = "") -> None:
 def requeue_running(c) -> None:
     """Перезапуск appshelf-web: прерванные задания — снова в очередь."""
     c.execute("UPDATE android_jobs SET status='queued' WHERE status='running'")
+
+
+def job_payload(job) -> dict:
+    try:
+        payload = json.loads(job["payload"] or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def open_jobs(c, shelf_id: int) -> list[sqlite3.Row]:

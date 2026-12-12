@@ -3,15 +3,16 @@
 <form method="post" action="{{ post_url('/history/refresh') }}" class="bar">
   <button>Обновить историю</button>
   <span class="meta">{% if refreshing and acct.session != 'ok' %}ждёт входа в Apple ID
-    {%- elif refreshing == 'refresh_history' %}обновляется…
-    {%- elif refreshing == 'check_removed' %}история обновлена, проверяю справочник удалённых… <span id="progress">{{ progress }}</span>
+    {%- elif refreshing == 'refresh_history' %}<span data-history-stage>обновляется…</span>
     {%- elif refreshed %}обновлено <span class="date">{{ refreshed[:16] | replace('T', ' ') }} UTC</span>{% else %}ещё не загружалась{% endif %}</span>
 </form>
-{% if refresh_error and not refreshing %}<p class="err">Последний раз не удалось обновить (<span class="date">{{ refresh_error_at[:16] | replace('T', ' ') }} UTC</span>): {{ refresh_error }}</p>{% endif %}
+<p class="meta" data-history-progress{% if refreshing != 'check_removed' %} hidden{% endif %}>Проверяю справочник удалённых… <span id="progress">{{ progress }}</span></p>
+{% if refresh_error %}<p class="err">Последний раз не удалось обновить (<span class="date">{{ refresh_error_at[:16] | replace('T', ' ') }} UTC</span>): {{ refresh_error }}</p>{% endif %}
 <p class="hint">Удалённых из App Store приложений Apple в истории не показывает — те, что есть у вашего Apple ID,
 добавляются сюда из справочника (метка «удалено из App Store»). Весь справочник и добавление по ссылке —
-на странице <a href="/blocked">«Удалённые»</a>.</p>
+на странице <a href="{{ post_url('/blocked') }}">«Удалённые»</a>.</p>
 <form method="get" action="/history" class="search">
+  <input type="hidden" name="account" value="{{ acct.id }}">
   <input type="search" name="q" value="{{ q }}" placeholder="Поиск по названию, bundle id, vk/max/sber…">
   <input type="hidden" name="sort" value="{{ sort }}"><input type="hidden" name="dir" value="{{ dir }}">
 </form>

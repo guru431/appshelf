@@ -73,7 +73,7 @@ def test_merge_progress_counts_across_passes():
     assert jobs.merge_progress(first, second) == \
         {"done": 12, "total": 480, "added": 1, "missing": 11, "errors": 0, "failed": []}
     many = {"done": 60, "total": 60, "added": 0, "missing": 0, "errors": 60, "failed": list(range(60))}
-    assert len(jobs.merge_progress(None, many)["failed"]) == jobs.FAILED_MAX
+    assert len(jobs.merge_progress(None, many)["failed"]) == 60
 
 
 def test_result_stays_after_check_and_separates_errors(web, conn, monkeypatch):
@@ -114,7 +114,7 @@ def test_pages_show_progress_of_running_check(web, conn, clock):
     store.set_progress(conn, job, {"done": 5, "total": 480, "added": 1, "missing": 3, "errors": 1, "failed": [9]})
     line = "проверено 5 из 480: найдено 1, нет лицензии 3, ошибок 1"
     assert f'id="progress">{line}</span>' in web.client.get("/blocked").text
-    assert f"проверяю справочник удалённых… <span id=\"progress\">{line}</span>" in web.client.get("/history").text
+    assert f"Проверяю справочник удалённых… <span id=\"progress\">{line}</span>" in web.client.get("/history").text
     assert web.client.get("/api/status").json()["progress"] == \
         {"done": 5, "total": 480, "added": 1, "missing": 3, "errors": 1, "text": line}
     assert "s.progress.text" in web.client.get("/blocked").text             # опрос обновляет строку без перезагрузки

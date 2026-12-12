@@ -74,6 +74,7 @@ class Sources:
         self.appgallery_host = appgallery_host or appgallery.HOST
         self.fourpda = fourpda
         self._last: float | None = None
+        self._pace_lock = threading.Lock()
         self.fdroid_catalog = fdroid_index.Catalog(http, clock=clock, cache_dir=cache_dir)
         self.fdroid_archive = fdroid_index.Catalog(http, archive=True, clock=clock, cache_dir=cache_dir)
         self.izzy_catalog = fdroid_index.Catalog(http, repository="izzy", clock=clock, cache_dir=cache_dir)
@@ -92,7 +93,8 @@ class Sources:
                 result = update.result
         return result
 
-    def search_events(self, query: str, *, accounts=(), split_packages=(), user_id=None):
+    def search_events(self, query: str, *, accounts=(), split_packages=(), user_id=None,
+                      only="", packages=(), all_architectures=False):
         from .search import events
         # Обычное скачивание может ждать дольше; поиск должен вернуть хотя бы частичные
         # результаты до тайм-аута веб-сервера. Настройки общего HTTP-клиента не меняются.
@@ -103,15 +105,12 @@ class Sources:
         deadline = self.clock() + 90.0
 
         def wait():
-            if self.clock() >= deadline:
-                raise FetchError("поиск занял слишком долго — повторите с именем пакета")
-            self._wait()
-
-            if self.clock() >= deadline:
-                raise FetchError("поиск занял слишком долго — повторите с именем пакета")
+            self._wait(deadline=deadline)
+            return deadline - self.clock()
 
         bounded._wait = wait
-        return events(bounded, query, accounts=accounts, split_packages=split_packages, user_id=user_id)
+        return events(bounded, query, accounts=accounts, split_packages=split_packages, user_id=user_id,
+                      only=only, packages=packages, all_architectures=all_architectures)
 
     def github_app(self, ref: str) -> github.GithubApp:
         return self.release_app("github", ref)
@@ -193,9 +192,14 @@ class Sources:
         if source == "apkpure":
             return self.apkpure_app(ref).url
         if source in fdroid_index.REPOSITORIES:
+            if source == "fdroid" and "@" not in ref:
+                try:
+                    _, _, build = self._recommended_fdroid(ref)
+                    return self.fdroid_catalog.repo + urllib.parse.quote(build.filename)
+                except fdroid.MissingPackage:
+                    _, build = self.fdroid_archive.info(ref, self._wait)
+                    return self.fdroid_archive.repo + urllib.parse.quote(build.filename)
             catalog = self._fdroid_index(source)
-            if source == "fdroid" and ref.split("@", 1)[0] not in catalog.apps(self._wait):
-                catalog = self.fdroid_archive
             _, build = catalog.info(ref, self._wait)
             return catalog.repo + urllib.parse.quote(build.filename)
         raise SourceError("У этого источника нет прямой ссылки на APK")
@@ -319,7 +323,7 @@ class Sources:
             raise SourceError("в F-Droid нет сборки для ARM")
         return Got(app.name, build.signer, None, f"{source}:{build.code}", whats_new=app.notes(build))
 
-    def _fetch_fdroid(self, package: str, dest: Path) -> Got:
+    def _recommended_fdroid(self, package: str):
         """Сборка рекомендуемой версии по ABI из проверенного каталога: универсальная или arm64-v8a, иначе armeabi;
         нет ни одной — отказ. Качается только выбранная: у VLC иначе сначала шли x86_64 и x86 — около 80 МБ."""
         self._wait()
@@ -331,6 +335,10 @@ class Sources:
         build = min(trusted, key=lambda b: b.arm_rank)  # при равенстве — раньше в порядке кандидатов
         if build.arm_rank == 3:
             raise SourceError("в F-Droid нет сборки для ARM")
+        return pkg, app, build
+
+    def _fetch_fdroid(self, package: str, dest: Path) -> Got:
+        pkg, app, build = self._recommended_fdroid(package)
         self.fdroid_catalog.download(build, dest, self._wait)  # SHA-256 из каталога; не совпал — файла нет
         return Got("", build.signer, None, _fdroid_mark(pkg), whats_new=app.notes(build))
 
@@ -399,12 +407,15 @@ class Sources:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def _wait(self) -> None:
+    def _wait(self, *, deadline: float | None = None) -> None:
         """Пауза между запросами к источникам: с прошлого запроса прошло меньше pause — доспать."""
-        now = self.clock()
-        if self._last is not None:
-            left = self.pause - (now - self._last)
-            if left > 0:
+        with self._pace_lock:
+            now = self.clock()
+            left = max(0.0, self.pause - (now - self._last)) if self._last is not None else 0.0
+            if deadline is not None and now + left >= deadline:
+                raise fdroid_index.SearchTimeout("поиск занял слишком долго — повторите с именем пакета")
+            if left:
                 self.sleep(left)
-                now += left
-        self._last = now
+            if deadline is not None and self.clock() >= deadline:
+                raise fdroid_index.SearchTimeout("поиск занял слишком долго — повторите с именем пакета")
+            self._last = now + left

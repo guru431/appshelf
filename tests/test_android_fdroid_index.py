@@ -89,6 +89,18 @@ def test_catalog_rejects_bad_index_and_does_not_use_partial_cache(monkeypatch):
         index.parse(catalog())
 
 
+def test_pinned_ref_selects_build_with_same_code_by_digest(monkeypatch):
+    arm = index.Build("6", 6, "arm.apk", "a" * 64, "", ("arm64-v8a",))
+    x86 = index.Build("6", 6, "x86.apk", "b" * 64, "", ("x86_64",))
+    app = index.App(PKG, "Telegram", "", 6, (x86, arm))
+    catalog = index.Catalog(FakeHttp(), archive=True)
+    monkeypatch.setattr(catalog, "apps", lambda wait: {PKG: app})
+    assert catalog.info(PKG)[1] == arm
+    assert catalog.info(f"{PKG}@6@{x86.sha256}")[1] == x86
+    with pytest.raises(net.SourceError, match="нет выбранной сборки"):
+        catalog.info(f"{PKG}@7@{x86.sha256}")
+
+
 def test_bad_pinned_refs():
     for ref in (PKG + "@-1", PKG + "@../../x", PKG + "@" + "1" * 100, "../x@1"):
         with pytest.raises(net.SourceError):

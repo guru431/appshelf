@@ -855,7 +855,7 @@ def test_repeated_rotation_moves_versions_left_in_old_dir(ctx, cfg, conn, clock,
     assert sorted(p.name for p in new.iterdir()) == [f"{PKG}-1", f"{PKG}-2"] and not old.exists()
 
 
-def test_repeated_rotation_replaces_same_named_copy_in_new_dir(ctx, cfg, conn, clock, tmp_path):
+def test_repeated_rotation_keeps_verified_copy(ctx, cfg, conn, clock, tmp_path):
     """Каталог с тем же именем есть в обоих: копия в отозванном каталоге записана после переименования — она новее;
     под отозванным токеном Apache не должен раздавать ничего."""
     shelf, _ = add_rustore(ctx, conn, clock, make_apk(tmp_path / "v1.apk"))
@@ -865,7 +865,8 @@ def test_repeated_rotation_replaces_same_named_copy_in_new_dir(ctx, cfg, conn, c
     (old / f"{PKG}-1").mkdir(parents=True)
     (old / f"{PKG}-1" / "late.txt").write_bytes(b"late")
     fetch.rotate_shelf(cfg, conn, shelf.id)
-    assert (new / f"{PKG}-1" / "late.txt").read_bytes() == b"late" and not old.exists()
+    v = db.current_version(conn, shelf.id, PKG)
+    assert fetch._matches_version(new / v["dir"], v) and not old.exists()
 
 
 def test_interrupted_rotation_waits_for_unmounted_archive(ctx, cfg, conn, clock, tmp_path):

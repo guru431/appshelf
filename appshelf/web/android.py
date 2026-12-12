@@ -85,7 +85,10 @@ def play_package(text: str) -> str:
     то — ""."""
     text = text.strip()
     if "://" in text:
-        u = urllib.parse.urlsplit(text)
+        try:
+            u = urllib.parse.urlsplit(text)
+        except ValueError:
+            return ""
         if u.scheme != "https" or u.hostname != "play.google.com" or u.path.rstrip("/") != "/store/apps/details":
             return ""
         text = urllib.parse.parse_qs(u.query).get("id", [""])[0]
@@ -98,7 +101,7 @@ def nightly_part(result: str) -> str:
 
 def _job_view(j, filename: str = "", *, edit: bool = True) -> dict:
     """filename — имя файла докачки (android_uploads), если в задании его нет: подпись вместо «Свой файл»."""
-    p = json.loads(j["payload"] or "{}")
+    p = db.job_payload(j)
     private_link = not edit and p.get("source") == "link"
     ref = p.get("ref", "") if j["kind"] == "add" and not private_link else ""
     title = (p.get("name") or ref or p.get("filename") or filename or ("APK по ссылке" if private_link else "Свой файл"))
@@ -128,7 +131,7 @@ def register_routes(app, w) -> None:
     public_page = _register_scope(app, w, PUBLIC)
     cfg, owner = w.cfg, [Depends(owner_only)]
 
-    def preview_page(request, package, error='', status=200):
+    def preview_page(request, package, error='', status=200, selected=None):
         with w.conn() as c:
             c.execute("BEGIN")  # One read snapshot for the comparison, without creating or modifying shelves.
             source = _owner_shelf(c, request)
@@ -137,7 +140,9 @@ def register_routes(app, w) -> None:
                 return PlainTextResponse('not found', status_code=404)
             plan = db.copy_preview(c, source, db.public_shelf(c), package)
         return w.page(request, 'public_copy.html', 'a_public_add', status, package=package, plan=plan,
-                      error=error, sources=SOURCES)
+                      error=error, sources=SOURCES, selected=db.copy_default(plan) if selected is None else selected,
+                      incoming=db.copy_client_versions(row["v"] for row in plan["rows"] if row["add"]),
+                      saved=db.copy_client_versions(plan["saved"]))
 
     @app.get('/android/public/add/from-shelf', dependencies=owner)
     def preview_from_shelf(request: Request, package: str = ''):
@@ -157,20 +162,25 @@ def register_routes(app, w) -> None:
                 return public_page(request, 409, "Сначала дождитесь скачивания приложения на свою полку")
             target = db.public_shelf(c)
             plan = db.copy_preview(c, source, target, package)
-            available = {r["v"]["sha256"] for r in plan["rows"] if r["add"]}
-            if not snapshot or plan["snapshot"] != snapshot or set(digest) - available:
+            selected = db.copy_selection(plan, set(digest))
+            if not snapshot or plan["snapshot"] != snapshot or {v["sha256"] for v in selected} != set(digest):
                 error = "Версии изменились. Проверьте сравнение и подтвердите заново"
-            elif not digest:
+            elif not selected:
                 error = "Выберите версии для копирования"
+            elif sum(v["signer"] != db.copy_signer(plan, selected) for v in selected) > 1:
+                error = "Можно скопировать только один APK с другой подписью за раз. Измените выбор"
             else:
                 target = db.ensure_public_shelf(c, w.now())
-                if not db.active_for(c, target.id, package):
-                    db.enqueue(c, target.id, "copy", w.now(), package=package,
-                               payload={"from_shelf": source.id, "snapshot": snapshot, "digests": sorted(set(digest)),
-                                        "name": original["name"]})
-                error = ""
+                payload = {"from_shelf": source.id, "snapshot": snapshot, "digests": sorted(set(digest)),
+                           "name": original["name"]}
+                active = c.execute("SELECT kind, payload FROM android_jobs WHERE shelf_id=? AND package=? "
+                                   "AND status IN ('queued','running')", (target.id, package)).fetchall()
+                if not active:
+                    db.enqueue(c, target.id, "copy", w.now(), package=package, payload=payload)
+                duplicate = len(active) == 1 and active[0]["kind"] == "copy" and db.job_payload(active[0]) == payload
+                error = "Дождитесь завершения задания по этому приложению, затем повторите копирование" if active and not duplicate else ""
         if error:
-            return preview_page(request, package, error, 409)
+            return preview_page(request, package, error, 409, selected=set(digest))
         return back(PUBLIC.prefix)
 
     @app.post("/android/public/pin", response_class=HTMLResponse, dependencies=owner)
@@ -347,12 +357,14 @@ def _register_scope(app, w, scope: Scope):
             shelf = shelf_of(c, request)
             apps = db.list_apps(c, shelf.id) if shelf is not None else []
             updated = db.updated_packages(c, shelf.id) if shelf is not None else set()
+            space = store.version_space(c.execute("SELECT role, size, pinned, source FROM android_versions WHERE shelf_id=?",
+                                                  (shelf.id,))) if shelf and edit and apps else None
             cards = {a.package for a in apps}
             # задания без карточки: ссылка и свой файл, пока пакет не известен, и их ошибки — до «Скрыть»
             files = dict(c.execute("SELECT job_id, filename FROM android_uploads WHERE shelf_id=? AND job_id IS NOT NULL",
                                    (shelf.id,)).fetchall()) if shelf else {}
             pending = [_job_view(j, files.get(j["id"], ""), edit=edit) for j in db.open_jobs(c, shelf.id)
-                       if j["package"] not in cards or json.loads(j["payload"] or "{}").get("split_only")] if shelf else []
+                       if j["package"] not in cards or db.job_payload(j).get("split_only")] if shelf else []
             busy = shelf is not None and db.has_active(c, shelf.id)
             waiting = {a.package: store.android_waiting_reason(c, shelf.id, a.package)
                        for a in apps if a.status == "queued"} if shelf else {}
@@ -388,7 +400,10 @@ def _register_scope(app, w, scope: Scope):
                       android_version=apk.android_version, apk_name=fetch.apk_name,
                       url=lambda d, f: fetch.file_url(cfg, shelf, d, f),
                       app_url=lambda package: fetch.app_url(cfg, shelf, package), prefix=p, public=scope.public,
-                      edit=edit, guest=guest, can_publish=can_publish, public_packages=public_packages)
+                      edit=edit, guest=guest, can_publish=can_publish, public_packages=public_packages,
+                      pin_snapshot=store.pin_snapshot, filter_action=p, filter_target={"person": request.state.who.id},
+                      space=space,
+                      page_url=p + "?" + urllib.parse.urlencode({**dict(request.query_params), "person": request.state.who.id}))
         set_section(w, resp, "android")
         return resp
 
@@ -409,11 +424,14 @@ def _register_scope(app, w, scope: Scope):
                       own_apps=own_apps)
 
     @app.get(f"{p}/search", dependencies=deps)
-    def search_stream(request: Request, q: str = ""):
+    def search_stream(request: Request, q: str = "", only: str = "", all_architectures: bool = False):
         """SSE: состояние источника отправляется до его запроса, результаты — по мере получения."""
         q = q.strip()[:200]
         if not q:
             return PlainTextResponse("Введите название приложения", status_code=400)
+        if only and only not in {*SOURCES, "fourpda"}:
+            return PlainTextResponse("Неизвестный источник поиска", status_code=400)
+        packages = tuple(p for p in request.query_params.getlist("package")[:5] if apk.PACKAGE_RE.fullmatch(p))
         with w.conn() as c:
             shelf = shelf_of(c, request)
             apps = db.list_apps(c, shelf.id) if shelf else []
@@ -424,7 +442,7 @@ def _register_scope(app, w, scope: Scope):
             split_packages = {a.package for a in apps if "набором файлов" in a.last_error}
             if shelf:
                 for job in db.open_jobs(c, shelf.id):
-                    ref = json.loads(job["payload"] or "{}").get("ref", "")
+                    ref = db.job_payload(job).get("ref", "")
                     if "набором файлов" in job["error"] and apk.PACKAGE_RE.fullmatch(ref):
                         split_packages.add(ref)
 
@@ -434,8 +452,9 @@ def _register_scope(app, w, scope: Scope):
         def stream():
             previous = None
             try:
+                choices = {"only": only, "packages": packages, "all_architectures": all_architectures} if only or all_architectures else {}
                 for update in w.env.sources.search_events(q, accounts=accounts, split_packages=split_packages,
-                                                         user_id=None if scope.public else request.state.who.id):
+                                                         user_id=None if scope.public else request.state.who.id, **choices):
                     if update.kind == "status":
                         yield message("status", {"source": update.source, "state": update.state,
                                                  "detail": update.detail})
@@ -534,8 +553,8 @@ def _register_scope(app, w, scope: Scope):
                                 headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
 
     @app.get(f"{p}/add", response_class=HTMLResponse, dependencies=deps)
-    def android_add(request: Request, q: str = ""):
-        return add_page(request, q)
+    def android_add(request: Request, q: str = "", url: str = ""):
+        return add_page(request, q, link_url=url[:MAX_URL])
 
     def add_package(request: Request, source: str, package: str, name: str, payload: dict,
                     account: int | None = None, ref: str | None = None, paid: bool = False):
@@ -568,7 +587,7 @@ def _register_scope(app, w, scope: Scope):
                                              allow_paid=not scope.public and acct.user_id == request.state.who.id)
         except play.PlayAuthError as e:
             with w.conn() as c:
-                people.set_play(c, acct.id, "expired", w.now())
+                fetch.play_expired(w.env, c, acct.id)
             return add_page(request, status_code=400, error=str(e), link_url=link_url)
         except net.SourceError as e:
             return add_page(request, status_code=400, error=str(e), link_url=link_url)
@@ -734,14 +753,13 @@ def _register_scope(app, w, scope: Scope):
             return catalog_page(request, 409, "Полка занята скачиванием — повторите через минуту")
         return shelf_back(request) if done else missing()
 
-    def remove_page(request: Request, package: str):
+    def remove_page(request: Request, package: str, changed: bool = False):
         """Подтверждение «Снять с полки»: удаляются все версии, и закреплённые, и свои файлы, которых больше нигде
         нет, — их список с размерами; с публичной приложение пропадёт и у гостей."""
         with w.conn() as c:
             shelf, app_row = own(c, request, package)
-            rows = c.execute("SELECT version_name, size, role, pinned, source FROM android_versions WHERE shelf_id=? "
-                             "AND package=? ORDER BY version_code DESC, id DESC",
-                             (shelf.id, package)).fetchall() if app_row is not None else []
+            if app_row is not None:
+                app_row, rows = db.app_removal(c, shelf.id, package)
         cancel = p if scope.public else p + f"?person={request.state.who.id}"
         if app_row is None:
             return w.page(request, "confirm.html", scope.nav, 404, refused=True, cancel=cancel,
@@ -752,27 +770,27 @@ def _register_scope(app, w, scope: Scope):
                      + (["свой файл: единственная копия на этой полке"] if r["source"] == "upload" else [])}
                     for r in rows]
         name = app_row["name"]
-        return w.page(request, "confirm.html", scope.nav,
+        return w.page(request, "confirm.html", scope.nav, 409 if changed else 200,
+                      error="Публикация изменилась. Проверьте версии и подтвердите снятие заново." if changed else "",
                       question=f"Снять с полки «{name}»? Файлы APK и ссылки установки всех версий удалятся, включая "
                                "закреплённые." if versions else f"Снять с полки «{name}»?",
                       versions=versions, action=f"{p}/apps/{package}/remove", button="Снять с полки", cancel=cancel,
                       warning="Приложение пропадёт с публичной полки и у гостей: их ссылки установки перестанут "
                               "работать." if scope.public else "",
-                      hidden={"confirm": "1"})
+                      hidden={"confirm": "1",
+                              "snapshot": store.removal_snapshot(shelf.id, package, app_row, rows)})
 
     @app.get(p + "/apps/{package}/remove", response_class=HTMLResponse, dependencies=deps)
     def confirm_remove(request: Request, package: str):
         return remove_page(request, package)
 
     @app.post(p + "/apps/{package}/remove", response_class=HTMLResponse, dependencies=deps)
-    def remove(request: Request, package: str, confirm: str = Form("")):
+    def remove(request: Request, package: str, confirm: str = Form(""), snapshot: str = Form("")):
         if confirm != "1":  # форма открытой до подтверждения страницы — сначала вопрос
             return remove_page(request, package)
 
-        def drop(c, root, sid):
-            db.remove_app(c, root, sid, package)
-            return True
-        return change(request, package, drop)
+        return change(request, package, lambda c, root, sid: db.remove_app(c, root, sid, package, snapshot),
+                      lambda: remove_page(request, package, changed=True))
 
     @app.post(p + "/apps/{package}/accept-signer", response_class=HTMLResponse, dependencies=deps)
     def accept_signer(request: Request, package: str, version_id: int = Form(0), digest: str = Form(""),
@@ -795,12 +813,14 @@ def _register_scope(app, w, scope: Scope):
                       lambda: signer_changed(request))
 
     @app.post(p + "/apps/{package}/versions/{version_id}/pin", response_class=HTMLResponse, dependencies=deps)
-    def pin_version(request: Request, package: str, version_id: int):
-        return change(request, package, lambda c, root, sid: db.pin_version(c, root, sid, package, version_id))
+    def pin_version(request: Request, package: str, version_id: int, snapshot: str = Form("")):
+        return change(request, package, lambda c, root, sid: db.pin_version(c, root, sid, package, version_id, snapshot),
+                      lambda: catalog_page(request, 409, "Версия или закрепление изменились. Проверьте карточку заново"))
 
     @app.post(p + "/apps/{package}/versions/{version_id}/unpin", response_class=HTMLResponse, dependencies=deps)
-    def unpin_version(request: Request, package: str, version_id: int):
-        return change(request, package, lambda c, root, sid: db.unpin_version(c, root, sid, package, version_id))
+    def unpin_version(request: Request, package: str, version_id: int, snapshot: str = Form("")):
+        return change(request, package, lambda c, root, sid: db.unpin_version(c, root, sid, package, version_id, snapshot),
+                      lambda: catalog_page(request, 409, "Версия или закрепление изменились. Проверьте карточку заново"))
 
     def remove_version_page(request: Request, package: str, version_id: int, status_code: int = 200, error: str = ""):
         """Подтверждение удаления; после устаревшего подтверждения — та же страница с новым снимком (409) или,

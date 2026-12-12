@@ -26,7 +26,7 @@ def test_set_whats_new_cleans_limits_and_keeps_three_versions(conn, clock, acct)
         db.set_whats_new(conn, shelf.id, PKG, code, "x" * (db.WHATS_NEW_MAX + 10))
     db.set_whats_new(conn, shelf.id, PKG, 5, " \x07 ")                  # пустой после очистки — не пишется
     assert sorted(notes()) == ["2", "3", "4"] and notes()["4"] == "x" * db.WHATS_NEW_MAX + "…"
-    db.copy_whats_new(conn, shelf.id, shelf.id + 100, PKG)
+    db.copy_whats_new(conn, shelf.id, shelf.id + 100, PKG, {"version_code": 4, "sha256": "a" * 64})
     db.delete_shelf(conn, shelf.id)
     assert [r["key"] for r in conn.execute("SELECT key FROM state WHERE key LIKE 'android_whatsnew:%'")] == [
         f"android_whatsnew:{shelf.id + 100}:{PKG}"]

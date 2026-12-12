@@ -118,14 +118,9 @@
         method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: record.clientId,
           size: record.size, filename: record.filename, name: record.name, fingerprint: record.fingerprint, package: record.package})
       };
-      try { state = await request(record, record.session ? '/' + record.session : '', record.session ? {} : create); }
-      catch (error) {
-        // Сервер убрал загрузку (истёк срок, отменена со страницы «Добавить»): файл под рукой — начать заново.
-        if (!record.session || !file || ![404, 410].includes(error.status)) throw error;
-        state = await request(record, '', create);
-      }
+      state = await request(record, record.session ? '/' + record.session : '', record.session ? {} : create);
       // Номер загрузки — до проверки паузы: без него отмена не найдёт загрузку на сервере.
-      record = await update(key, {session: state.id, message: 'Проверяем сохранённые части…'});
+      record = await update(key, {session: state.id, expiresAt: state.expires_at, message: 'Проверяем сохранённые части…'});
       if (!record || record.state === 'paused') return;
       if (state.fingerprint !== record.fingerprint || state.size !== record.size) throw new Error('Выбран другой файл');
       if (!state.job_id) {
@@ -155,11 +150,12 @@
               current = await read(key);
               if (!current || current.state === 'paused') return;
               try {
-                await request(record, '/' + state.id + '/parts/' + number, {method: 'POST',
+                var accepted = await request(record, '/' + state.id + '/parts/' + number, {method: 'POST',
                   headers: {'Content-Type': 'application/octet-stream', 'X-Chunk-SHA256': hash}, body: raw});
                 done[number] = hash;
                 var loaded = confirmed(), elapsed = (performance.now() - started) / 1000;
-                await update(key, {loaded: loaded, speed: elapsed > 0 ? (loaded - initial) / elapsed : 0, message: ''});
+                await update(key, {loaded: loaded, expiresAt: accepted.expires_at,
+                  speed: elapsed > 0 ? (loaded - initial) / elapsed : 0, message: ''});
                 break;
               } catch (error) {
                 current = await read(key);
@@ -186,6 +182,11 @@
       var latest = await read(key);
       var message = error.name === 'TypeError' || error.name === 'AbortError' ?
         'Связь прервалась. Полученные части сохранены; продолжим после восстановления сети' : error.message;
+      if (latest && ((latest.session && error.status === 404) || error.status === 410)) {
+        await update(key, {session: null, clientId: random(), loaded: 0, expiresAt: null, state: 'paused', message: message +
+          '. Нажмите «Продолжить», чтобы начать новую передачу'});
+        return;
+      }
       if (latest && !['paused', 'done'].includes(latest.state)) await update(key, {state: error.status && error.status < 500 ? 'error' : 'waiting',
         message: message || 'Связь прервалась. Полученные части остаются на сервере'});
     } finally {
@@ -362,6 +363,10 @@
         tray.append(item.title, item.box, item.link); trayItems.set(record.key, item);
       }
       item.title.textContent = record.filename;
+      item.box.querySelector('[data-upload-background]').textContent = uploadDestination(record.target === '/android/public',
+        record.package) + (record.expiresAt ? ' · части до ' + transferTime(record.expiresAt) : '') +
+        (record.blob ? ' · APK сохранён в браузере' : localFiles.has(record.key) ?
+          ' · APK открыт в этой вкладке' : ' · потребуется снова выбрать файл');
       var focused = item.box.contains(document.activeElement);
       display(item.box, record); controls(item.box, record.key, record);
       if (record.state === 'done') {
@@ -380,6 +385,10 @@
     var person = '?person=' + currentUser;
     return packageName ? target + person + '#source-' + encodeURIComponent(packageName)
       : target + '/add' + person + '#add-file';
+  }
+  function transferTime(value) { return value.slice(0, 16).replace('T', ' ') + ' UTC'; }
+  function uploadDestination(isPublic, packageName) {
+    return (isPublic ? 'Публичная полка' : 'Личная полка') + ' · ' + (packageName || 'новое приложение');
   }
   async function renderPending() {
     // «Добавить»: загрузки на сервере, которых нет в лотке этого браузера (другое устройство, очищенные данные).
@@ -406,7 +415,8 @@
     pendingRows.forEach(function (row, id) { if (!ids.has(id)) { row.remove(); pendingRows.delete(id); } });
     items.forEach(function (item) {
       var progress = size(item.received) + ' из ' + size(item.size) + (item.mine ? '' : ' · ' + item.person) +
-        ' · ' + item.updated_at.slice(0, 16).replace('T', ' ') + ' UTC';
+        ' · ' + uploadDestination(item.public, item.package) + ' · ' + transferTime(item.updated_at) +
+        (item.expires_at ? ' · части до ' + transferTime(item.expires_at) : '');
       var existing = pendingRows.get(item.id);
       if (existing) {
         var line = existing.querySelector('[data-pending-progress]');
@@ -475,7 +485,7 @@
         try { record = await read(key); }
         catch (error) { storageFailed = true; throw error; }
         if (!record || record.state === 'done') record = {key: key, clientId: random(), owner: currentUser,
-          endpoint: api.pathname + api.search, package: packageName, target: form.dataset.uploadTarget,
+          endpoint: api.pathname + api.search, package: packageName, target: new URL(form.dataset.uploadTarget, location.origin).pathname,
           size: file.size, fingerprint: hash, filename: file.name, name: form.elements.name ? form.elements.name.value : '', loaded: 0};
         record.blob = file; record.state = 'uploading'; record.message = ''; record.updated = Date.now();
         try { await edit(key, function () { return record; }); }

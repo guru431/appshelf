@@ -49,6 +49,9 @@ google-play-protocol; форматы источников — `tests/data/*/READ
   `.venv/Scripts/python -m pytest -q tests/test_fourpda.py -m integration`.
 - Реальные криптографические проверки APK и каталогов F-Droid (Windows, JDK и apksigner, без внешней сети):
   `.venv/Scripts/python -m pytest -q tests/test_apk_verification.py tests/test_fdroid_verification.py -m integration`.
+- Локальная проверка среды перед интеграционными наборами:
+  `.venv/Scripts/python tests/integration_preflight.py [--apksigner <путь к apksigner.jar>]`.
+  Для pytest задайте `APPSHELF_APKSIGNER` тем же путём. Для отдельной JDK добавьте её `bin` в PATH только текущего процесса.
 - Геометрия, диалоги, клавиатура и контраст (Windows, локальный Chromium, без внешней сети):
   `.venv/Scripts/python -m pytest -q tests/test_web_browser.py -m integration`.
 - Докачка, пауза и фоновая отправка APK (Windows, Chromium и локальный HTTP-сервер, без внешней сети):

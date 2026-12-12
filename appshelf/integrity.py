@@ -9,6 +9,7 @@ IDEAS-archive.md). По каждой строке versions — каталог, �
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import plistlib
 import re
@@ -26,11 +27,16 @@ from . import apk, ipa, jobs, people, store, webauth
 from .android import db as android_db, fetch as android_fetch
 from .config import TOKEN_RE, Config
 
+log = logging.getLogger(__name__)
+
 DAILY_RE = re.compile(r"^appshelf-\d{4}-\d{2}-\d{2}\.db$")
 STAMP = "backup.stamp"  # status/: время последнего удачного ночного снимка — для мониторинга, как nightly.stamp
 REBUILD_DAYS = 90       # ipatool пересобирается раз в квартал (и после DSA openssl)
 
 KINDS = {  # вид проблемы → подпись в кратком итоге; порядок — порядок итога
+    "no_app": "версия без карточки приложения",
+    "current_count": "неверное число текущих версий приложения",
+    "no_job_account": "активное задание без Apple ID",
     "no_shelf": "нет каталога полки, а версии в базе есть",
     "no_dir": "нет каталога версии",
     "bad_dir": "недопустимое имя каталога версии в базе",
@@ -149,6 +155,7 @@ def check(cfg: Config, c, deep: bool = False, homes: bool = False) -> Report:
     ещё HOME ipatool без строки Apple ID: только для живой базы (снимок не знает Apple ID, добавленных после него)."""
     jobs._archive(cfg)
     rep = Report(deep=deep)
+    _check_catalog(c, rep)
     if homes:
         _homes(cfg, c, rep)
     rows = defaultdict(list)
@@ -188,6 +195,37 @@ def check(cfg: Config, c, deep: bool = False, homes: bool = False) -> Report:
         if p.name not in owned:
             rep.add("unknown", None, p.name[:4] + "…")
     return rep
+
+
+def _check_catalog(c, rep: Report) -> None:
+    for apps, versions, shelf, app, owners in (
+        ("apps", "versions", "account_id", "app_id", "accounts"),
+        ("android_apps", "android_versions", "shelf_id", "package", "android_shelves"),
+    ):
+        apple = shelf == "account_id"
+        for row in c.execute(f"""
+            SELECT v.{shelf}, v.{app}, v.dir FROM {versions} v
+            JOIN {owners} s ON s.id=v.{shelf}
+            LEFT JOIN {apps} a ON a.{shelf}=v.{shelf} AND a.{app}=v.{app}
+            WHERE a.{app} IS NULL
+        """):
+            rep.add("no_app", row[0] if apple else None, row[2],
+                    f"версия без карточки приложения {row[1]}", shelf=None if apple else row[0])
+        for row in c.execute(f"""
+            SELECT a.{shelf}, a.{app}, count(v.id) FROM {apps} a
+            LEFT JOIN {versions} v ON a.{shelf}=v.{shelf} AND a.{app}=v.{app} AND v.role='current'
+            GROUP BY a.{shelf}, a.{app}
+            HAVING count(v.id)>1 OR (a.status='ok' AND count(v.id)=0 AND NOT EXISTS (
+                SELECT 1 FROM {versions} p WHERE p.{shelf}=a.{shelf} AND p.{app}=a.{app} AND p.role='pending'
+            ))
+        """):
+            rep.add("current_count", row[0] if apple else None,
+                    detail=f"текущих версий у {row[1]}: {row[2]}", shelf=None if apple else row[0])
+    for row in c.execute("""
+        SELECT j.account_id, count(*) FROM jobs j LEFT JOIN accounts a ON a.id=j.account_id
+        WHERE a.id IS NULL AND j.status IN ('queued','running') GROUP BY j.account_id
+    """):
+        rep.add("no_job_account", row[0], detail=f"заданий без Apple ID: {row[1]}")
 
 
 def restore_report(cfg: Config, db: Path, secrets_dir: Path, cookie_key: Path, *, deep=False) -> dict:
@@ -385,10 +423,16 @@ def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int) -> Path:
     if not dest.is_dir():
         raise BackupError(f"нет каталога {dest} — смонтирована ли шара? Каталог создаётся один раз, при установке")
     final = dest / f"appshelf-{day}.db"
+    existing = sorted(p for p in dest.iterdir() if DAILY_RE.fullmatch(p.name))
+    if existing and existing[-1].name > final.name:
+        raise BackupError("в каталоге уже есть снимок с более поздней датой — проверьте часы")
     tmp = dest / f".{final.name}.tmp"
     shutil.rmtree(work, ignore_errors=True)
     try:
-        shutil.copyfile(backup(db, work), tmp)
+        snapshot = backup(db, work)
+        shutil.copyfile(snapshot, tmp)
+        if tmp.stat().st_size != snapshot.stat().st_size or ipa.sha256(tmp) != ipa.sha256(snapshot):
+            raise BackupError("копия снимка базы не совпала с проверенным файлом")
         with suppress(OSError):  # на шаре с noperm права задаёт монтирование
             tmp.chmod(0o600)
         os.replace(tmp, final)
@@ -397,7 +441,7 @@ def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int) -> Path:
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    for old in sorted(p for p in dest.iterdir() if DAILY_RE.fullmatch(p.name))[:-keep]:
+    for old in sorted({*existing, final})[:-keep]:
         old.unlink()
     return final
 
@@ -424,6 +468,38 @@ def _restore_inventory(cfg: Config, c) -> dict[Path, str]:
         files.update({folder / android_fetch.apk_name(v["package"], v["version_name"]): v["sha256"],
                       folder / "icon.png": ""})
     return files
+
+
+def compare_snapshots(before: Path, after: Path) -> dict:
+    """Сравнение версий по идентификатору полки, приложению и содержимому. Пути и токены не входят в отчёт."""
+    def read(path):
+        result = {}
+        with closing(open_ro(path, any_schema=True)) as c:
+            c.execute("BEGIN")
+            for platform, table, shelf, app, label in (
+                ("IPA", "versions", "account_id", "app_id", "version"),
+                ("APK", "android_versions", "shelf_id", "package", "version_name"),
+            ):
+                if platform == "APK" and not c.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='android_versions'").fetchone():
+                    continue
+                for v in c.execute(f"SELECT * FROM {table}"):
+                    digest = v["sha256"]
+                    identity = digest or (v["external_version_id"], v[label], v["size"])
+                    key = (platform, v[shelf], str(v[app]), str(identity))
+                    result[key] = {"platform": platform, "shelf": v[shelf], "application": str(v[app]),
+                                   "version": v[label], "sha256": digest, "size": v["size"], "role": v["role"],
+                                   "pinned": bool(v["pinned"]), "own_file": platform == "APK" and v["source"] == "upload"}
+        return result
+
+    older, newer = read(before), read(after)
+    removed = [older[key] for key in sorted(older.keys() - newer.keys())]
+    added = [newer[key] for key in sorted(newer.keys() - older.keys())]
+    changes = [{"before": older[key], "after": newer[key]} for key in sorted(older.keys() & newer.keys())
+               if older[key] != newer[key]]
+    return {"removed": removed, "added": added, "changed": changes,
+            "removed_bytes": sum(item["size"] for item in removed),
+            "added_bytes": sum(item["size"] for item in added)}
 
 
 def _clean_restore_archive(root: Path, files: dict[Path, str]) -> None:
@@ -553,7 +629,11 @@ def prepare_restore(cfg: Config, out: Path, *, estimate_only: bool = False, repo
         finally:
             part.unlink(missing_ok=True)
         os.rename(stage, out)
-        (out / marker.name).unlink()
+        try:
+            (out / marker.name).unlink()
+        except OSError:
+            log.warning("Набор опубликован, служебный маркер остался. Проверка: appshelf check --db "
+                        "<набор>/appshelf.db --archive <набор>/pub --deep")
     return out
 
 
@@ -593,6 +673,38 @@ def builds(cfg: Config, today: date) -> list[str]:
             line += f"; старше {REBUILD_DAYS} дней"
         lines.append(line)
     return lines + ["пересборка — после DSA openssl или раз в квартал: bash deploy/build-ipatool.sh (со своей машины)"]
+
+
+def build_inventory(cfg: Config, now: datetime) -> dict:
+    bin_dir = cfg.ipatool_bin.parent
+    release_dir = bin_dir / "releases"
+    current = (bin_dir / "current").resolve()
+    dirs = [p for p in release_dir.glob("release.*") if p.is_dir() and not p.is_symlink()
+            and all((p / name).is_file() for name in ("ipatool", "ipatool-auth"))]
+    dates = {p.name: p.stat().st_mtime for p in dirs}
+    dirs.sort(key=lambda p: (dates[p.name], p.name), reverse=True)
+    previous = next((p.name for p in dirs if p != current and
+                     (current.name not in dates or dates[p.name] <= dates[current.name])), None)
+    proc = Path("/proc")
+    running, complete = set(), proc.is_dir()
+    for pid in proc.glob("[0-9]*"):
+        try:
+            path = Path(str((pid / "exe").readlink()).removesuffix(" (deleted)"))
+        except PermissionError:
+            complete = False
+            continue
+        except OSError:
+            continue
+        if path.parent in dirs:
+            running.add(path.parent.name)
+    releases = []
+    for folder in dirs:
+        size = sum(p.stat().st_size for p in folder.rglob("*") if not p.is_symlink() and p.is_file())
+        created = datetime.fromtimestamp(dates[folder.name], timezone.utc)
+        releases.append({"release": folder.name, "size": size, "age_days": max(0, (now - created).days),
+                         "current": folder == current, "previous_candidate": folder.name == previous,
+                         "in_use": True if folder.name in running else False if complete else None})
+    return {"size": sum(r["size"] for r in releases), "releases": releases}
 
 
 def outside_archive(cfg: Config, path: Path) -> None:

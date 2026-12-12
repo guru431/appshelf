@@ -1,11 +1,29 @@
 (function () {
   'use strict';
   var key = 'appshelf-device-profile', profile = null, invite = 'appshelf-device-invite-closed';
+  var profiles = [], activeName = '';
   var allowed = ['', 'arm64-v8a', 'arm64-v8a,armeabi-v7a,armeabi', 'armeabi-v7a,armeabi', 'x86_64', 'x86_64,x86', 'x86'];
   function valid(p) {
     return p && (p.sdk === 0 || Number.isInteger(p.sdk) && p.sdk >= 23 && p.sdk <= 36) && allowed.includes(p.abi);
   }
-  try { var saved = JSON.parse(localStorage.getItem(key)); if (valid(saved)) profile = saved; } catch (_) {}
+  function load(raw) {
+    var saved = JSON.parse(raw);
+    profiles = valid(saved) ? [{name: 'Моё устройство', sdk: saved.sdk, abi: saved.abi}] :
+      saved && Array.isArray(saved.profiles) ? saved.profiles.filter(function (p) {
+        return valid(p) && typeof p.name === 'string' && p.name.length > 0 && p.name.length <= 60;
+      }) : [];
+    activeName = valid(saved) ? 'Моё устройство' : saved && saved.active || '';
+    profile = profiles.find(function (p) { return p.name === activeName && (p.sdk || p.abi); }) || null;
+  }
+  try { load(localStorage.getItem(key)); } catch (_) {}
+  function persist(next, name) {
+    var value = JSON.stringify({profiles: next, active: name});
+    if (next.length) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+    load(next.length ? value : null);
+    fillForms();
+    update();
+  }
   function assess(v, p) {
     var reasons = [], unknown = [], sdk = Number(v.min), target = Number(v.target), rotation = Number(v.rotation);
     if (!p.sdk) unknown.push('Версия Android не указана');
@@ -25,18 +43,27 @@
     return {label: reasons.length ? 'Есть ограничения' : unknown.length ? 'Неизвестно' : 'Совместима по известным требованиям',
             reasons: reasons.concat(unknown), limited: reasons.length > 0};
   }
-  function update() {
+  function fillForms() {
     document.querySelectorAll('[data-device-form]').forEach(function (form) {
       form.elements.sdk.value = profile && profile.sdk || '';
       form.elements.abi.value = profile && profile.abi || '';
+      var select = form.elements.profile;
+      select.replaceChildren(new Option('Новое устройство', ''));
+      profiles.forEach(function (p) { select.add(new Option(p.name, p.name)); });
+      select.value = activeName;
+      form.elements.profile_name.value = activeName;
     });
+  }
+  function update() {
     // строка «Устройство: …» Android-страниц; без профиля — приглашение, которое вошедший может скрыть
     document.querySelectorAll('[data-device-line]').forEach(function (line) {
       var form = line.querySelector('[data-device-form]'), text = line.querySelector('[data-device-summary]');
       var dismiss = line.querySelector('[data-device-dismiss]'), closed = false;
-      function label(select, none) { return select.value ? select.selectedOptions[0].textContent : none; }
-      text.textContent = profile ? 'Устройство: Android ' + label(form.elements.sdk, 'не указан') + ' · ' +
-        label(form.elements.abi, 'архитектура не указана') : 'Для какого устройства?';
+      function label(select, value, none) {
+        return value ? Array.from(select.options).find(function (option) { return option.value === String(value); }).textContent : none;
+      }
+      text.textContent = profile ? 'Устройство: ' + activeName + ' · Android ' + label(form.elements.sdk, profile.sdk, 'не указан') + ' · ' +
+        label(form.elements.abi, profile.abi, 'архитектура не указана') : 'Для какого устройства?';
       text.nextElementSibling.textContent = profile ? 'изменить' : 'указать';
       try { closed = !!localStorage.getItem(invite); } catch (_) {}
       if (dismiss) dismiss.hidden = !!profile;
@@ -56,23 +83,36 @@
     document.querySelectorAll('[data-fdroid-builds]').forEach(function (select) {
       var hint = select.parentElement.querySelector('[data-build-hint]');
       if (!hint) return;
-      if (!profile) { hint.textContent = ''; return; }
-      var fits = Array.from(select.options).filter(function (o) {
+      var fits = profile && Array.from(select.options).filter(function (o) {
         return !o.disabled && o.dataset.abis !== undefined && !assess(o.dataset, profile).limited;
-      });
-      var choice = fits[0];
-      if (!select.dataset.userSelected && choice) select.selectedIndex = choice.index;
-      hint.textContent = choice ? 'Для профиля подходит: ' + choice.textContent.trim() + '. Выбор можно изменить.' :
+      }) || [];
+      var choice = fits[0], defaults = Array.from(select.options).find(function (o) { return !o.disabled; });
+      if (!select.dataset.userSelected && (choice || defaults)) select.selectedIndex = (choice || defaults).index;
+      hint.textContent = !profile ? '' : choice ? 'Для профиля подходит: ' + choice.textContent.trim() + '. Выбор можно изменить.' :
         'Подходящая сборка по известным требованиям не найдена. Проверьте архитектуру и Android.';
       if (select.dataset.userSelected) hint.textContent += ' Сохранён ваш выбор.';
       var selected = select.selectedOptions[0];
       if (selected && selected.dataset.abis !== undefined) {
-        var result = assess(selected.dataset, profile);
-        if (result.limited || result.label === 'Неизвестно') hint.textContent += ' Выбранная сборка: ' + result.label + '. ' + result.reasons.join('. ');
+        var result = profile && assess(selected.dataset, profile);
+        if (result && (result.limited || result.label === 'Неизвестно')) hint.textContent += ' Выбранная сборка: ' + result.label + '. ' + result.reasons.join('. ');
         hint.textContent += select.hasAttribute('data-history') ?
           ' Эта сборка добавится в историю. Источник обновлений сохранится.' :
           ' Конкретная сборка не обновляется автоматически. Для автообновлений выберите «Рекомендуемая».';
       }
+    });
+    document.querySelectorAll('[data-apk-comparison]').forEach(function (box) {
+      var selected = Array.from(box.querySelectorAll('select')).map(function (s) { return s.selectedOptions[0]; });
+      var fields = ['code', 'date', 'size', 'source', 'signer', 'android', 'abis'];
+      box.querySelectorAll('tbody tr').forEach(function (row, index) {
+        var values = selected.map(function (option) {
+          if (index < fields.length) return option.dataset[fields[index]] || '—';
+          if (!profile) return 'Выберите профиль устройства';
+          var result = assess(option.dataset, profile);
+          return result.label + (result.reasons.length ? ' · ' + result.reasons.join('. ') : '');
+        });
+        Array.from(row.querySelectorAll('td')).forEach(function (cell, i) { cell.textContent = values[i]; });
+        row.classList.toggle('different', values[0] !== values[1]);
+      });
     });
   }
   document.querySelectorAll('[data-device-form]').forEach(function (form) {
@@ -80,12 +120,23 @@
       event.preventDefault();
       var next = {sdk: Number(form.elements.sdk.value), abi: form.elements.abi.value};
       if (!valid(next)) return;
-      try { localStorage.setItem(key, JSON.stringify(next)); localStorage.removeItem(invite); profile = next; update();
+      next.name = form.elements.profile_name.value.trim() || activeName || 'Моё устройство';
+      try {
+        if (!next.sdk && !next.abi) {
+          persist(profiles.filter(function (p) { return p.name !== next.name; }), '');
+          form.querySelector('[data-device-saved]').textContent = 'Профиль сброшен';
+          return;
+        }
+        localStorage.removeItem(invite);
+        persist(profiles.filter(function (p) { return p.name !== next.name; }).concat(next), next.name);
         form.querySelector('[data-device-saved]').textContent = 'Профиль сохранён в этом браузере';
       } catch (_) { form.querySelector('[data-device-saved]').textContent = 'Браузер не разрешил сохранить профиль'; }
     });
+    form.elements.profile.addEventListener('change', function () {
+      persist(profiles, form.elements.profile.value);
+    });
     form.querySelector('[data-device-reset]').addEventListener('click', function () {
-      try { localStorage.removeItem(key); profile = null; update();
+      try { persist(profiles.filter(function (p) { return p.name !== activeName; }), '');
         form.querySelector('[data-device-saved]').textContent = 'Профиль сброшен';
       } catch (_) { form.querySelector('[data-device-saved]').textContent = 'Браузер не разрешил сбросить профиль'; }
     });
@@ -98,11 +149,12 @@
   });
   addEventListener('change', function (event) {
     if (event.target.matches('[data-fdroid-builds]')) event.target.dataset.userSelected = '1';
-    if (event.target.matches('[data-apk-select], [data-fdroid-builds]')) update();
+    if (event.target.matches('[data-apk-select], [data-fdroid-builds], [data-apk-comparison] select')) update();
   });
   addEventListener('storage', function (event) {
     if (event.key !== key) return;
-    try { var p = JSON.parse(event.newValue); profile = valid(p) ? p : null; } catch (_) { profile = null; }
+    try { load(event.newValue); } catch (_) { profiles = []; activeName = ''; profile = null; }
+    fillForms();
     update();
   });
   var results = document.getElementById('search-results');
@@ -120,5 +172,6 @@
     function theme() { effective.textContent = 'Сейчас в системе: ' + (media.matches ? 'тёмная' : 'светлая'); }
     media.addEventListener('change', theme); theme();
   }
+  fillForms();
   update();
 })();

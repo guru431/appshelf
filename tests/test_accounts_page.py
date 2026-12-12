@@ -4,7 +4,7 @@ from starlette.testclient import TestClient
 
 from appshelf import jobs, people, store
 from appshelf.ipatool import AuthCodeRequired
-from helpers import HOST, FakeTool, make_account, seed_app, sign_in
+from helpers import HOST, FakeTool, ShelfClient, make_account, seed_app, sign_in
 
 
 def test_my_apple_ids_show_state_size_and_relogin(web, conn, cfg, clock):
@@ -56,7 +56,7 @@ def test_delete_active_shelf_falls_back_to_remaining(web, conn, cfg, clock):  # 
     (cfg.accounts_dir / str(second.id) / ".ipatool").mkdir(parents=True)
     web.client.get(f"/acct/{second.id}")
     assert "Удалить полку second@example" in web.client.get(f"/apple/{second.id}/delete").text
-    r = web.client.post(f"/apple/{second.id}/delete", follow_redirects=False)
+    r = web.client.approve(f"/apple/{second.id}/delete", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/apple"
     assert people.get_account(conn, second.id) is None and store.list_apps(conn, second.id) == []
     assert not cfg.shelf_root(second).exists() and not (cfg.accounts_dir / str(second.id)).exists()
@@ -75,22 +75,22 @@ def test_two_deletes_at_once_keep_owner_last_apple_id(web, conn, cfg, clock, mon
     second = make_account(conn, clock, email="second@example", legacy=False, user_id=1)
     real = jobs.remove_account
 
-    def raced(cfg_, c, a):  # соседний запрос успел удалить другую полку (запрос идёт в потоке приложения)
+    def raced(cfg_, c, a, snapshot):  # соседний запрос успел удалить другую полку
         with closing(store.connect(cfg.db)) as other:
             real(cfg_, other, people.get_account(other, 1))
-        return real(cfg_, c, a)
+        return real(cfg_, c, a, snapshot)
 
     monkeypatch.setattr(jobs, "remove_account", raced)
-    r = web.client.post(f"/apple/{second.id}/delete")
+    r = web.client.approve(f"/apple/{second.id}/delete")
     assert r.status_code == 400 and "Последний Apple ID владельца удалить нельзя" in r.text
     assert people.get_account(conn, second.id) and people.get_user(conn, 1)
 
 
 def test_member_deleting_last_apple_id_leaves(web, conn, cfg, clock):
     petr = make_account(conn, clock, email="petr@example", role="member", legacy=False)
-    member = TestClient(web.app, base_url=f"https://{HOST}")
+    member = ShelfClient(web.app, base_url=f"https://{HOST}")
     sign_in(member, cfg, conn, clock, petr.user_id)
-    r = member.post(f"/apple/{petr.id}/delete", follow_redirects=False)
+    r = member.approve(f"/apple/{petr.id}/delete", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/login"
     assert people.get_user(conn, petr.user_id) is None
     assert member.get("/", follow_redirects=False).status_code == 303
@@ -99,7 +99,7 @@ def test_member_deleting_last_apple_id_leaves(web, conn, cfg, clock):
 def test_delete_needs_archive(web, conn, cfg, clock):
     second = make_account(conn, clock, email="second@example", legacy=False, user_id=1)
     cfg.archive.rmdir()
-    r = web.client.post(f"/apple/{second.id}/delete")
+    r = web.client.approve(f"/apple/{second.id}/delete")
     assert r.status_code == 503 and "Архив недоступен" in r.text and people.get_account(conn, second.id)
 
 
@@ -107,7 +107,7 @@ def test_delete_refused_while_downloading(web, conn, cfg, clock):
     second = make_account(conn, clock, email="second@example", legacy=False, user_id=1, session="ok")
     seed_app(conn, cfg, clock, app_id=5, acct=second)
     store.take_job(conn)                                   # публикация второго Apple ID качается
-    r = web.client.post(f"/apple/{second.id}/delete")
+    r = web.client.approve(f"/apple/{second.id}/delete")
     assert r.status_code == 409 and "Идёт скачивание" in r.text and people.get_account(conn, second.id)
 
 
@@ -136,7 +136,7 @@ def test_owner_last_apple_id_is_judged_by_the_shelf_person(web, conn, cfg, clock
     sign_in(web.client, cfg, conn, clock, shared.user_id)
     assert "Последний Apple ID владельца удалить нельзя" in web.client.get("/apple/1/delete").text
     assert web.client.post("/apple/1/delete").status_code == 400 and people.get_account(conn, 1)
-    r = web.client.post(f"/apple/{shared.id}/delete", follow_redirects=False)
+    r = web.client.approve(f"/apple/{shared.id}/delete", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/apple"  # в браузере остался владелец
     assert people.get_user(conn, shared.user_id) is None
     page = web.client.get("/apple").text

@@ -41,7 +41,9 @@ def test_expiry_episode_and_login(conn, clock):
     people.mark_login(conn, aid, {"name": "Иван П.", "storefront": "US"}, clock.iso())
     a = people.get_account(conn, aid)
     assert (a.session, a.name, a.storefront, a.last_login_at) == ("ok", "Иван П.", "US", clock.iso())
-    assert people.claim_expired_mail(conn, aid, clock.iso()) is True  # новый эпизод — метка сброшена входом
+    assert people.claim_expired_mail(conn, aid, clock.iso()) is False
+    people.set_expired(conn, aid, clock.iso())
+    assert people.claim_expired_mail(conn, aid, clock.iso()) is True
 
 
 def test_epoch_and_delete(conn, clock):

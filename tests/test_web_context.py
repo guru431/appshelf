@@ -8,7 +8,7 @@ import pytest
 
 from appshelf import store
 from appshelf.android import db, fetch
-from helpers import make_account, seed_app, set_session, sign_in
+from helpers import confirmation_form, make_account, seed_app, set_session, sign_in
 
 PKG = "ru.example.shared"
 
@@ -40,13 +40,28 @@ def test_old_apple_tab_unpublishes_its_own_shelf(web, conn, cfg, clock, acct):
     sign_in(web.client, cfg, conn, clock, other.user_id)
     for target in (acct, other):
         seed_app(conn, cfg, clock, acct=target)
-    action = form_action(web.client.get(link_to(web.client.get("/?os=apple").text, "/apps/123/unpublish")).text,
-                         "/apps/123/unpublish")
+    page = web.client.get(link_to(web.client.get("/?os=apple").text, "/apps/123/unpublish")).text
+    action, data = confirmation_form(page, "/apps/123/unpublish")
     web.client.get(f"/acct/{other.id}", follow_redirects=False)
-    response = web.client.request("POST", action, data={"confirm": "1"}, follow_redirects=False)
+    response = web.client.request("POST", action, data=data, follow_redirects=False)
     assert response.status_code == 303
     assert not store.has_app(conn, acct.id, 123)
     assert store.has_app(conn, other.id, 123)
+
+
+def test_stale_unpublish_confirm_preserves_new_pinned_file(web, conn, cfg, clock, acct):
+    seed_app(conn, cfg, clock, acct=acct, versions=("1.0",), make_dirs=True)
+    path = "/apps/123/unpublish"
+    confirmation = web.client.get(path).text
+    clock.advance(1)
+    store.add_version(conn, acct.id, cfg.shelf_root(acct), 123, store.NewVersion(
+        version="2.0", build="2", external_version_id="901", min_ios="13", device_family="iphone",
+        size=17, dir="123-2.0"), clock.iso())
+    version = store.current_version(conn, acct.id, 123)
+    assert store.pin_version(conn, acct.id, cfg.shelf_root(acct), 123, version["id"])
+    result = web.client.approve(path, page=confirmation, follow_redirects=False)
+    assert result.status_code == 409 and "2.0" in result.text
+    assert store.current_version(conn, acct.id, 123)["pinned"]
 
 
 @pytest.mark.parametrize("operation", ["remove", "source", "accept-signer", "reject-signer"])
@@ -61,9 +76,10 @@ def test_old_android_tab_keeps_target_for_all_mutations(web, conn, cfg, clock, a
     action = form_action(page, f"/apps/{PKG}/{operation}")
     pending = db.list_apps(conn, mine.id)[0].pending
     web.client.get(f"/who/{other.user_id}", follow_redirects=False)
-    response = web.client.request("POST", action, follow_redirects=False,
-                                  data={"source": "fdroid", "version_id": pending["id"],
-                                        "digest": pending["sha256"], "confirm": "1"})
+    data = {"source": "fdroid", "version_id": pending["id"], "digest": pending["sha256"], "confirm": "1"}
+    if operation == "remove":
+        _, data = confirmation_form(page, action)
+    response = web.client.request("POST", action, follow_redirects=False, data=data)
     assert response.status_code == 303
     original = db.get_app(conn, mine.id, PKG)
     untouched = db.list_apps(conn, theirs.id)[0]

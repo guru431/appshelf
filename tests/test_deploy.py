@@ -34,11 +34,16 @@ def test_failed_health_rolls_back_even_when_diagnostics_fail(tmp_path):
     previous = tmp_path / "previous"
     (previous / "appshelf").mkdir(parents=True)
     (previous / "appshelf" / "store.py").write_text("SCHEMA_VERSION = 11\n", encoding="utf-8")
+    (previous / "pyproject.toml").touch()
+    (previous / "deploy").mkdir()
+    (previous / "ipatool").mkdir()
     env_file = tmp_path / "appshelf.env"
     env_file.touch()
     env = {**os.environ, "OLD": previous.as_posix(), "ENV_FILE": env_file.as_posix(), "R": tmp_path.as_posix()}
     stub = """
 rolled_back=0
+PARTS=(pyproject.toml appshelf deploy ipatool)
+env_value() { :; }
 timeout() { shift 2; "$@"; }
 systemctl() {
   case "$1" in
@@ -85,7 +90,7 @@ def test_new_code_goes_live_only_after_checks_and_pip():
     # упавший pip — новый код со старыми зависимостями; www-data, читающий секреты, ловился уже после перезапуска
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     swap = text.index('mv "$NEW/$p" "$R/$p"')
-    assert text.index('grep -qE "^APPSHELF_OWNER=.+"') < swap and text.index("mountpoint -q") < swap
+    assert text.index('env_value APPSHELF_OWNER "$ENV_FILE"') < swap and text.index("mountpoint -q") < swap
     assert text.index('sudo -u www-data test -r "$ENV_FILE"') < swap
     assert text.index("pip\" install") < swap and "--no-deps --force-reinstall" in text
 
@@ -112,7 +117,8 @@ def test_install_refuses_mount_point_as_archive_or_backup_dir(tmp_path):
         ([], "", ""),
     ]
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
-    check = re.search(r"(?ms)^check_archive_mounts\(\) \{.*?^\}", text).group()
+    check = "\n".join(re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", text).group()
+                      for name in ("env_value", "check_archive_mounts"))
     wrapper = check + r'''
 mountpoint() { [ "$1" = -q ] && [ -n "$mounted" ] && [ "${2%/}" = "$mounted" ]; }
 fstab=$'/\n/boot\n/mnt/share\n/mnt/backup'
@@ -174,11 +180,11 @@ restore_previous
 def test_install_refuses_while_nightly_check_runs():
     # ночная проверка (до 4 ч) со старым кодом в памяти догружала модули и пакеты уже после pip и подмены
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
-    check = text.index("systemctl show -P ActiveState appshelf-nightly.service")
+    check = text.index("systemctl show -p LoadState -p ActiveState appshelf-nightly.service")
     assert check < text.index('pip" install --quiet --root-user-action=ignore --upgrade --upgrade-strategy eager '
                               '"${NEW}[fourpda]"')
     assert check < text.index('mv "$NEW/$p" "$R/$p"')
-    assert "exit 1" in text[check:text.index("esac", check)]
+    assert "exit 1" in text[check:text.index('chown -R root:"$GROUP" "$NEW"', check)]
 
 
 def run_nightly_guard(tmp_path, state, timer):
@@ -190,9 +196,13 @@ systemctl() {
   printf '%s\\n' "$*" >> "$MOCK_LOG"
   case "$1" in
     is-active)  # как настоящий: «да» только для active и reloading
-      if [ "${!#}" = appshelf-nightly.timer ]; then [ "$MOCK_TIMER" = active ]
+      if [ "${!#}" = appshelf-nightly.timer ]; then [ "$MOCK_TIMER" != inactive ]
       else [ "$MOCK_STATE" = active ] || [ "$MOCK_STATE" = reloading ]; fi ;;
-    show) printf '%s\\n' "$MOCK_STATE" ;;
+    show)
+      if [ "$MOCK_STATE" = unavailable ]; then return 1; fi
+      if [ "$MOCK_STATE" = missing ]; then printf 'LoadState=not-found\\nActiveState=inactive\\n'; return 4; fi
+      printf 'LoadState=loaded\\nActiveState=%s\\n' "$MOCK_STATE";;
+    start) [ "$MOCK_TIMER" != cannot-restart ];;
   esac
 }
 ''' + guard + "echo REACHED\n"
@@ -210,7 +220,7 @@ def test_install_sees_oneshot_nightly_check_and_restarts_its_timer(tmp_path, sta
     assert result.returncode == 1 and "идёт ночная проверка" in result.stderr
     assert "REACHED" not in result.stdout
     assert calls == ["is-active --quiet appshelf-nightly.timer", "stop appshelf-nightly.timer",
-                     "show -P ActiveState appshelf-nightly.service", "start appshelf-nightly.timer"]
+                     "show -p LoadState -p ActiveState appshelf-nightly.service", "start appshelf-nightly.timer"]
 
 
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
@@ -221,10 +231,25 @@ def test_install_holds_nightly_timer_until_exit(tmp_path, timer):
     assert result.returncode == 0, result.stderr
     assert "REACHED" in result.stdout
     if timer == "active":
-        assert calls[1:] == ["stop appshelf-nightly.timer", "show -P ActiveState appshelf-nightly.service",
+        assert calls[1:] == ["stop appshelf-nightly.timer", "show -p LoadState -p ActiveState appshelf-nightly.service",
                              "start appshelf-nightly.timer"]
     else:  # выключенный владельцем таймер выкладка не включает
-        assert calls[1:] == ["show -P ActiveState appshelf-nightly.service"]
+        assert calls[1:] == ["show -p LoadState -p ActiveState appshelf-nightly.service"]
+
+
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+@pytest.mark.parametrize(("state", "code"), [("unavailable", 1), ("missing", 0)])
+def test_install_distinguishes_absent_unit_from_unavailable_systemd(tmp_path, state, code):
+    result, _ = run_nightly_guard(tmp_path, state, "inactive")
+    assert result.returncode == code
+    assert ("REACHED" in result.stdout) == (code == 0)
+
+
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+def test_install_exit_fails_if_nightly_timer_cannot_be_restored(tmp_path):
+    result, calls = run_nightly_guard(tmp_path, "inactive", "cannot-restart")
+    assert result.returncode == 2 and "не запустился appshelf-nightly.timer" in result.stderr
+    assert calls[-1] == "start appshelf-nightly.timer"
 
 
 @pytest.mark.integration
@@ -267,9 +292,9 @@ def test_package_flag_covers_every_failed_exit():
     assert text.index("trap on_exit EXIT") < armed < text.index('"${NEW}[fourpda]"')
     success = text.index("if restart_and_check; then\n")
     assert text.index("    package_pending=0\n", success) < text.index("    exit 0\n", success)
-    # ручной откат: прежний пакет — из $OLD, пока прежний код ещё там (build/ остаётся в $OLD, не в $R)
-    hint = text.index("Автооткат невозможен")
-    assert text.index("--force-reinstall $OLD", hint) < text.index("mv $OLD/\\$p $R/", hint)
+    hint = text[text.index("Автооткат невозможен"):]
+    assert "предыдущего выпуска нет" in hint and "совместимый с текущей схемой" in hint
+    assert "rm -rf" not in hint
 
 
 def install_rollback_check():
@@ -331,7 +356,7 @@ def test_backup_timer_installed_and_enabled_only_with_backup_dir():
     service = (DEPLOY / "appshelf-backup.service").read_text(encoding="utf-8")
     timer = (DEPLOY / "appshelf-backup.timer").read_text(encoding="utf-8")
     assert "appshelf-backup.service appshelf-backup.timer" in install
-    assert install.index('grep -qE "^APPSHELF_BACKUP_DIR=.+"') < install.index("enable --quiet --now appshelf-backup")
+    assert install.index('env_value APPSHELF_BACKUP_DIR "$ENV_FILE"') < install.index("enable --quiet --now appshelf-backup")
     assert "User=appshelf" in service and "-m appshelf backup --daily" in service
     assert "OnCalendar=*-*-* 05:30:00" in timer and "Persistent=true" in timer
 

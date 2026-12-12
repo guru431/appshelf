@@ -8,6 +8,12 @@ from appshelf.android import db
 from helpers import make_account, owner
 
 
+@pytest.fixture(autouse=True)
+def archive_room(monkeypatch):
+    estimate = jobs.link_space
+    monkeypatch.setattr(jobs, "link_space", lambda *args, **kwargs: estimate(*args, disk_free=lambda _: 20 * jobs.GB))
+
+
 def google_only(conn, clock, sub, name="Гость", role=people.MEMBER):
     uid = people.create_user(conn, name, role, None, clock.iso())
     people.create_google(conn, uid, sub, f"{sub}@gmail.example", name, clock.iso())

@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from . import integrity, ipatool, jobs, nightly, people, store
@@ -47,6 +47,10 @@ def main(argv=None) -> int:
     restore_set = sub.add_parser("restore-set", help="подготовить проверенные снимок базы и копию архива")
     restore_set.add_argument("--out", required=True, type=Path, help="новый каталог в закрытом хранилище")
     restore_set.add_argument("--estimate", action="store_true", help="оценить место без записи в каталог назначения")
+    comparison = sub.add_parser("restore-compare", help="сравнить два снимка базы без записи")
+    comparison.add_argument("--before", type=Path, required=True, help="исходный снимок")
+    comparison.add_argument("--after", type=Path, required=True, help="снимок, который предполагается восстановить")
+    sub.add_parser("ipatool-releases", help="показать размеры, возраст и использование выпусков ipatool")
     bak = sub.add_parser("backup", help="согласованный снимок базы: --out — набор восстановления (архив — копией, "
                                         "затем check), --daily — ночной снимок в APPSHELF_BACKUP_DIR")
     how = bak.add_mutually_exclusive_group(required=True)
@@ -68,6 +72,20 @@ def main(argv=None) -> int:
         return check(cfg, args)
     if args.cmd == "backup":
         return daily(cfg, args.keep) if args.daily else backup(cfg, args.out)
+    if args.cmd == "restore-compare":
+        try:
+            report = integrity.compare_snapshots(args.before, args.after)
+        except (integrity.DbError, OSError, sqlite3.Error) as e:
+            return read_failure(e, "сравнение снимков")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "ipatool-releases":
+        try:
+            report = integrity.build_inventory(cfg, datetime.fromisoformat(jobs.now_iso()))
+        except OSError as e:
+            return read_failure(e, "отчёт о выпусках ipatool")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "restore-set":
         try:
             out = integrity.prepare_restore(cfg, args.out, estimate_only=args.estimate,
@@ -174,6 +192,8 @@ def backup(cfg, out: Path) -> int:
     try:
         integrity.outside_archive(cfg, out)
         dst = integrity.backup(cfg.db, out)
+    except (OSError, sqlite3.Error) as e:
+        return read_failure(e, "снимок базы")
     except (integrity.DbError, integrity.BackupError) as e:
         print(e, file=sys.stderr)
         return 2
@@ -199,6 +219,8 @@ def daily(cfg, keep: int) -> int:
         with jobs.hold(cfg.locks_dir / "backup.lock"):
             now = jobs.now_iso()
             dst = integrity.daily_backup(cfg.db, cfg.backup_dir, cfg.tmp_dir / "backup", now[:10], keep)
+            if not dst.is_file():
+                raise integrity.BackupError("опубликованный снимок не найден")
             cfg.status_dir.mkdir(parents=True, exist_ok=True)
             stamp = cfg.status_dir / integrity.STAMP
             pending = stamp.with_suffix(".tmp")
@@ -207,7 +229,7 @@ def daily(cfg, keep: int) -> int:
                 os.replace(pending, stamp)
             finally:
                 pending.unlink(missing_ok=True)
-    except (integrity.DbError, integrity.BackupError, OSError) as e:
+    except (integrity.DbError, integrity.BackupError, OSError, sqlite3.Error) as e:
         print(e, file=sys.stderr)
         return 2
     print(f"снимок базы: {dst}")

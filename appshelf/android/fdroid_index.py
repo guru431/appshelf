@@ -46,11 +46,23 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 wall_time = time.time
 
 
+class SearchTimeout(FetchError):
+    """Истёк бюджет одного поиска, кэш каталога остаётся пригодным."""
+
+
 def split_ref(ref: str) -> tuple[str, int | None]:
+    package, code, _ = build_ref(ref)
+    return package, code
+
+
+def build_ref(ref: str) -> tuple[str, int | None, str]:
     package, sep, code = ref.partition("@")
+    code, marker, digest = code.partition("@")
     if not PACKAGE_RE.fullmatch(package) or sep and (len(code) > 20 or not code.isascii() or not code.isdigit()):
         raise SourceError("не похоже на пакет и версию F-Droid")
-    return package, int(code) if sep else None
+    if marker and not SHA256_RE.fullmatch(digest):
+        raise SourceError("неверный SHA-256 сборки F-Droid")
+    return package, int(code) if sep else None, digest
 
 
 @dataclass(frozen=True)
@@ -91,15 +103,17 @@ class App:
                 found[build.name] = build
         return tuple(sorted(found.values(), key=lambda b: -b.code))
 
-    def select(self, code: int | None = None) -> Build:
+    def select(self, code: int | None = None, digest: str = "") -> Build:
         if code is not None:
-            found = next((b for b in self.builds if b.code == code), None)
+            builds = sorted(self.builds, key=lambda b: b.arm_rank)
+            found = next((b for b in builds if b.code == code and (not digest or b.sha256 == digest)), None)
         else:
             suggested = next((b.name for b in self.builds if b.code == self.suggested), "")
             found = next((b for b in self.choices() if b.name == suggested), None)
             found = found or next(iter(self.choices()), None)
         if found is None:
-            raise SourceError("в F-Droid нет этой версии для ARM")
+            raise SourceError("в актуальном каталоге F-Droid нет выбранной сборки" if digest
+                              else "в F-Droid нет этой версии для ARM")
         return found
 
 
@@ -129,13 +143,15 @@ class Catalog:
                 if self._error is not None and self.clock() < self._retry_at:
                     error = self._error
                 else:
-                    wait()  # отказ бюджета вызывающего (поиск) — не сбой каталога: его не запоминаем
+                    remaining = wait()
                     try:
-                        self._refresh()
+                        self._refresh(wait, remaining)
                         if self.clock() >= self._until:
                             raise SourceError("срок действия каталога F-Droid истёк во время обновления")
                         self._error = None
                         return self._apps
+                    except SearchTimeout:
+                        raise
                     except (FetchError, SourceError) as e:
                         error, self._error, self._retry_at = e, e, self.clock() + RETRY
                 if not isinstance(error, FetchError) or not allow_stale or self._apps is None:
@@ -143,10 +159,12 @@ class Catalog:
                 self.stale = True
             return self._apps
 
-    def _refresh(self) -> None:
+    def _refresh(self, wait, remaining) -> None:
         http = copy(self.http)
         if isinstance(http, Http):
             http.timeout = min(http.timeout, 10.0)
+        if remaining is not None and isinstance(http, Http):
+            http.timeout = min(http.timeout, remaining)
         status, _, raw = http.request("GET", self.repo + "entry.jar", max_bytes=MAX_JAR)
         if status != 200:
             raise FetchError(f"каталог F-Droid ответил {status}")
@@ -164,6 +182,12 @@ class Catalog:
             if meta.get("name") != "/index-v2.json" or not SHA256_RE.fullmatch(str(meta.get("sha256", ""))) \
                     or not isinstance(meta.get("size"), int) or not 0 < meta["size"] <= MAX_INDEX:
                 raise SourceError("неизвестный формат entry F-Droid")
+            try:
+                remaining = wait()
+            except FetchError as error:
+                raise SearchTimeout(str(error)) from error
+            if remaining is not None and isinstance(http, Http):
+                http.timeout = min(http.timeout, remaining)
             status, headers, body = http.request("GET", self.repo + "index-v2.json",
                 headers={"Accept-Encoding": "gzip"}, max_bytes=MAX_INDEX)
             if status != 200:
@@ -231,16 +255,17 @@ class Catalog:
                 Path(name).unlink(missing_ok=True)
 
     def info(self, ref: str, wait=lambda: None) -> tuple[App, Build]:
-        package, code = split_ref(ref)
+        package, code, digest = build_ref(ref)
         app = self.apps(wait).get(package)
         if app is None:
             raise SourceError("нет в архиве F-Droid" if "/archive/" in self.repo else "нет в F-Droid")
-        return app, app.select(code)
+        return app, app.select(code, digest)
 
-    def search(self, query: str, wait=lambda: None, limit: int = 15) -> list[App]:
+    def search(self, query: str, wait=lambda: None, limit: int = 15, *, all_architectures=False) -> list[App]:
         words = query.casefold().split()
         matches = [a for a in self.apps(wait, allow_stale=True).values()
-                   if a.choices() and all(w in f"{a.name} {a.package}".casefold() for w in words)]
+                   if (a.choices() or all_architectures and a.builds)
+                   and all(w in f"{a.name} {a.package}".casefold() for w in words)]
         return sorted(matches, key=lambda a: (a.package.casefold() != query.casefold(),
                                              a.name.casefold() != query.casefold(), a.name.casefold()))[:limit]
 

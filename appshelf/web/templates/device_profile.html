@@ -6,6 +6,8 @@
 <p class="hint">Необязательный профиль хранится только в этом браузере. Проверяем известные требования APK;
 успешную установку и совместимость с уже установленным приложением подтвердит Android.</p>
 <form data-device-form>
+<label>Сохранённые устройства <select name="profile" data-device-profiles></select></label>
+<label>Имя профиля <input type="text" name="profile_name" maxlength="60" placeholder="Например, планшет"></label>
 <label>Android <select name="sdk" aria-label="Android устройства">
 <option value="">Не указан</option>
 {% for sdk, label in [(23,'6'),(24,'7'),(25,'7.1'),(26,'8'),(27,'8.1'),(28,'9'),(29,'10'),(30,'11'),(31,'12'),(32,'12L'),(33,'13'),(34,'14'),(35,'15'),(36,'16')] %}

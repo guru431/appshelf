@@ -41,12 +41,15 @@ def test_play_state_proxy_and_mail_episode(conn, clock):
     assert (g.play, g.play_since, g.play_country, g.proxy) == ("none", "", "", "")
     people.set_proxy(conn, gid, "de")
     people.set_play(conn, gid, "ok", "t1", country="DE")
-    assert people.claim_play_mail(conn, gid, "t2") and not people.claim_play_mail(conn, gid, "t3")   # одно на эпизод
+    assert not people.claim_play_mail(conn, gid, "t2")
     people.set_play(conn, gid, "expired", "t2")
+    assert people.claim_play_mail(conn, gid, "t2") and not people.claim_play_mail(conn, gid, "t3")
     people.set_play(conn, gid, "expired", "t3")                      # время начала эпизода не сдвигается
     g = people.get_google(conn, gid)
     assert (g.play, g.play_since, g.play_country, g.proxy) == ("expired", "t2", "DE", "de")
     people.set_play(conn, gid, "ok", "t4", country="")                # подключили заново — эпизод окончен
+    assert not people.claim_play_mail(conn, gid, "t5")
+    people.set_play(conn, gid, "expired", "t5")
     assert people.claim_play_mail(conn, gid, "t5")
     people.release_play_mail(conn, gid)                               # письмо не ушло — следующая попытка напишет
     assert people.claim_play_mail(conn, gid, "t6")

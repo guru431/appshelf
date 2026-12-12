@@ -299,6 +299,10 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
                right: max(calc(12px + env(safe-area-inset-right)), calc(50% - 352px)); }
 .theme-entry summary { display: flex; width: 44px; padding: 0; border-radius: 50%; }
 .theme-entry summary svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.guest-main { padding-top: calc(60px + env(safe-area-inset-top)); }
+.apk-comparison { width: 100%; font-size: .85rem; table-layout: fixed; }
+.apk-comparison th, .apk-comparison td { overflow-wrap: anywhere; text-align: left; vertical-align: top; padding: 4px; }
+.apk-comparison .different th { font-weight: bold; }
 [data-device-form] select { display: block; width: 100%; min-height: 44px; padding: 8px;
   font: inherit; color: var(--fg); background: var(--raised); border: 1px solid var(--line); border-radius: 10px; }
 [data-device-form] label { display: block; margin: 12px 0; }
@@ -425,12 +429,12 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 <a href="/theme?set={{ value }}&amp;back={{ here | urlencode }}"{% if theme == value or (not theme and value == 'auto') %} class="on" aria-current="true"{% endif %}>{{ label }}</a>
 {% endfor %}</nav></div></details></div>
 {% endif %}
-<main>
+<main{% if nav == 'guest' and allowed %} class="guest-main"{% endif %}>
 {%- if acct and acct.session == 'expired' and nav in ('catalog', 'history', 'blocked') %}
 <div class="banner">Вход в Apple ID {{ acct.email }} истёк — <a href="/login?{{ relogin }}">войти заново</a>, задания ждут.</div>
 {%- endif %}
 {% block main %}{% endblock %}</main>
-<script src="/pwa/device-profile.js?v=3"></script>
+<script src="/pwa/device-profile.js?v=4"></script>
 <script>
 function fitSheets() {
   document.querySelectorAll('details.pop[open] > .sheet').forEach(function(sheet) {
@@ -439,6 +443,14 @@ function fitSheets() {
 }
 addEventListener('toggle', fitSheets, true);
 addEventListener('resize', fitSheets);
+var stickyHeader = document.querySelector('header');
+if (stickyHeader) {
+  function headerOffset() {
+    document.documentElement.style.scrollPaddingTop = (stickyHeader.offsetHeight + 8) + 'px';
+  }
+  headerOffset();
+  new ResizeObserver(headerOffset).observe(stickyHeader);
+}
 </script>
 <script>
 addEventListener('change', function (e) {
@@ -451,7 +463,14 @@ addEventListener('change', function (e) {
   warning.textContent = option.dataset.warning;
   warning.hidden = !option.dataset.warning;
   var copy = card.querySelector('[data-copy]');
-  if (copy) { copy.dataset.copy = option.dataset.link; copy.closest('form').action = option.dataset.link; }
+  if (copy && copy.dataset.copy !== option.dataset.link) {
+    copy.dataset.copy = option.dataset.link;
+    copy.closest('form').action = option.dataset.link;
+    copy.textContent = 'Скопировать ссылку';
+    copied.textContent = '';
+    var code = manualCopy.get(copy);
+    if (code) { code.remove(); manualCopy.delete(copy); }
+  }
   var qr = card.querySelector('.app-qr');
   if (qr) { qr.querySelector('a').href = option.dataset.link; qr.querySelector('img').src = option.dataset.qr; }
 });
@@ -501,6 +520,7 @@ addEventListener('click', function (e) {   // «Скопировать ссыл�
   e.preventDefault();
   var link = b.getAttribute('data-copy');
   function show() {   // показанный адрес выделен: остаётся «Скопировать» системного меню
+    if (b.dataset.copy !== link) return;
     var code = manualCopy.get(b);
     if (!code) {
       code = document.createElement('code');
@@ -515,38 +535,51 @@ addEventListener('click', function (e) {   // «Скопировать ссыл�
   }
   if (!navigator.clipboard) { show(); return; }
   navigator.clipboard.writeText(link).then(function () {
+    if (b.dataset.copy !== link) return;
     b.textContent = 'Скопировано';
     copied.textContent = '';   // тот же текст подряд диктор не повторил бы
     setTimeout(function () { copied.textContent = 'Скопировано'; }, 100);
   }, show);
 });
 </script>
-<script src="/pwa/apk-transfers.js?v=1" data-upload-user="{{ who.id if who else '' }}"></script>
+<script src="/pwa/apk-transfers.js?v=2" data-upload-user="{{ who.id if who else '' }}"></script>
 {% include "apk_upload_script.html" %}
 {% if busy %}
 <script>
 (function () {
   var seen = {{ statuses | default('null') | safe }};
+  var page = {{ page_url | default(here) | tojson }};
   var timer = setInterval(function () {
     fetch({{ status_url | default("/api/status") | tojson }}).then(function (r) { return r.json(); }).then(function (s) {
       var p = document.getElementById('progress');   // ход проверки справочника — без перезагрузки
-      if (p && s.progress) p.textContent = s.progress.text;
-      if (s.busy && (seen === null || JSON.stringify(s.apps) === JSON.stringify(seen))) return;
+      if (p && p.parentElement.hasAttribute('data-history-progress')) {
+        p.parentElement.hidden = s.refreshing !== 'check_removed';
+        p.textContent = s.progress ? s.progress.text : '';
+        var stage = document.querySelector('[data-history-stage]');
+        if (stage) stage.hidden = s.refreshing !== 'refresh_history';
+      } else if (p && s.progress) p.textContent = s.progress.text;
+      if (s.busy) {
+        if (seen !== null && JSON.stringify(s.apps) !== JSON.stringify(seen) && !editing()) location.replace(page);
+        return;
+      }
       clearInterval(timer);
-      if (!editing()) { location.reload(); return; }
+      if (!editing()) { location.replace(page); return; }
       var done = document.createElement('div');   // человек вставляет ссылку или ищет — не стираем ввод
       done.className = 'banner';
-      done.innerHTML = 'Готово — <a href="">обновить страницу</a>';
+      done.innerHTML = 'Готово — <a>обновить страницу</a>';
+      done.querySelector('a').href = page;
       document.querySelector('main').prepend(done);
     }).catch(function () {});
   }, 3000);
   function editing() {
-    if (document.querySelector('details[open], dialog[open], .qr-toggle[aria-expanded="true"]')) return true;
+    if (document.querySelector('details[open]:not(.shelf-search), dialog[open], .qr-toggle[aria-expanded="true"]')) return true;
     if (Array.prototype.some.call(document.querySelectorAll('[data-apk-select]'), function (s) {
       return Array.prototype.some.call(s.options, function (o) { return o.selected !== o.defaultSelected; });
     })) return true;
     return Array.prototype.some.call(document.querySelectorAll('input'), function (i) {
-      return i === document.activeElement || i.value !== i.defaultValue;
+      if (i.disabled || i.type === 'hidden' || !i.getClientRects().length) return false;
+      return i === document.activeElement || (i.type === 'checkbox' || i.type === 'radio'
+        ? i.checked !== i.defaultChecked : i.value !== i.defaultValue);
     });
   }
 })();

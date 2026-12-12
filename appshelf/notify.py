@@ -59,6 +59,8 @@ def reset(c, key: str) -> None:
 
 DIGEST_OFF = "digest_off:"    # + id участника: письмо отключено
 DIGEST_SENT = "digest_sent:"  # + id участника: когда ушло последнее
+DIGEST_PENDING = "digest_pending:"
+DIGEST_RESULT = "digest_result:"
 
 
 def digest_enabled(c, uid: int) -> bool:
@@ -70,4 +72,6 @@ def set_digest(c, uid: int, on: bool) -> None:
     if on:
         c.execute("DELETE FROM state WHERE key=?", (DIGEST_OFF + str(uid),))
     else:
-        store.set_state(c, DIGEST_OFF + str(uid), "1")
+        with store.tx(c):
+            store.set_state(c, DIGEST_OFF + str(uid), "1")
+            c.execute("DELETE FROM state WHERE key=?", (DIGEST_PENDING + str(uid),))

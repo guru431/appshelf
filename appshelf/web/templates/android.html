@@ -25,6 +25,12 @@
 </div>
 {% endfor %}
 {% include 'shelf_filter.html' %}
+{% if space %}
+<details class="card"><summary>Место на полке</summary><p class="meta">
+  Текущие {{ space.current | mb }} МБ · предыдущие {{ space.previous | mb }} МБ · сохранённые {{ space.kept | mb }} МБ ·
+  ждут решения {{ space.pending | mb }} МБ. Из них закреплено {{ space.pinned | mb }} МБ, своих файлов {{ space.upload | mb }} МБ.
+  Следующая ротация каждого приложения освободит до {{ space.rotation | mb }} МБ.</p></details>
+{% endif %}
 {% if apps or total %}{% include 'device_profile.html' %}{% endif %}
 {% if not apps and not total and not jobs %}<p class="empty">{% if public %}На публичной полке пусто.{% else %}На полке пусто.{% endif %}
   {%- if edit %} <a href="{{ prefix }}/add">Добавьте приложение</a> — из RuStore, по ссылке с сайта или своим файлом.{% endif %}</p>{% endif %}

@@ -101,7 +101,7 @@ def test_cross_origin_post_forbidden(web, conn, cfg, clock):
     r = web.client.post("/apps/123/unpublish", headers={"Origin": "https://evil.example",
                                                         "X-Forwarded-Host": f"evil.example, {HOST}"})
     assert r.status_code == 403 and store.list_apps(conn, 1)
-    r = web.client.post("/apps/123/unpublish", data={"confirm": "1"}, headers={"Origin": f"https://{HOST}"},
+    r = web.client.approve("/apps/123/unpublish", headers={"Origin": f"https://{HOST}"},
                         follow_redirects=False)
     assert r.status_code == 303 and store.list_apps(conn, 1) == []
 
@@ -226,7 +226,7 @@ def test_publish_and_unpublish(web, conn, cfg, clock, acct):
     assert 'href="/?os=apple"' in page.text and store.list_apps(conn, 1)
     r = web.client.post("/apps/7/unpublish")                 # форма старой страницы без подтверждения — тот же вопрос
     assert r.status_code == 200 and "Снять с публикации «VK»?" in r.text and store.list_apps(conn, 1)
-    r = web.client.post("/apps/7/unpublish", data={"confirm": "1"}, follow_redirects=False)
+    r = web.client.approve("/apps/7/unpublish", page=page.text, follow_redirects=False)
     assert r.headers["location"] == "/?os=apple"
     assert store.list_apps(conn, 1) == [] and not (root / "7-1.0").exists()
 
@@ -316,7 +316,7 @@ def test_refresh_also_checks_removed_and_marks_them(web, conn, clock):
 def test_history_says_when_only_catalog_check_runs(web, conn, clock):
     set_session(conn, 1, "ok")
     store.enqueue_once(conn, 1, "check_removed", None, clock.iso())
-    assert "проверяю справочник удалённых" in web.client.get("/history").text
+    assert "Проверяю справочник удалённых" in web.client.get("/history").text
 
 
 def test_history_search_uses_catalog_aliases(web, conn, monkeypatch):  # «vk», «max» латиницей
@@ -415,7 +415,7 @@ def test_link_to_catalog_app_without_license_is_not_owned(web, conn, monkeypatch
     assert store.list_apps(conn, 1)[0].status == "nolicense"                  # повторять бесполезно
     text = web.client.get("/blocked").text
     assert "Есть в аккаунте · 0" in text and "Нет в аккаунте · 1" in text and "state-missing" in text
-    web.client.post("/apps/492224193/unpublish", data={"confirm": "1"})
+    web.client.approve("/apps/492224193/unpublish")
     assert store.list_purchases(conn, 1) == []                                # ложной покупки в «Истории» нет
 
 

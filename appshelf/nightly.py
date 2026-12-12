@@ -16,8 +16,8 @@ from datetime import datetime, timedelta
 from . import integrity, notify, people, removed, store
 from .android import db as android_db, fetch as android_fetch
 from .ipatool import SessionExpired
-from .jobs import (ACCOUNT_GONE, Env, LowSpace, app_failed, describe, fetch_version, hold, low_space, mark_expired,
-                   move_shelves, nightly_lock, refresh_history)
+from .jobs import (ACCOUNT_GONE, Env, LowSpace, app_failed, describe, fetch_version, hold, ipa_complete, low_space,
+                   mail_expired, mark_expired, move_shelves, nightly_lock, refresh_history)
 
 STAMP = "nightly.stamp"
 INTEGRITY = "Целостность: "  # часть итога со сводкой appshelf check — только владельцу (_integrity)
@@ -61,7 +61,16 @@ def _run(env: Env, c) -> str:
     shutil.rmtree(work, ignore_errors=True)
     store.fail_stale_updates(c, env.now())
     move_shelves(env.cfg, c)  # не перенёс старт appshelf-web (архив не был смонтирован) — пробуем каждую ночь
-    accounts = [a for a in people.all_accounts(c) if a.session == "ok"]
+    all_accounts = people.all_accounts(c)
+    for acct in all_accounts:
+        if acct.session == "expired":
+            mail_expired(env, c, acct)
+    for user in people.list_users(c):
+        if user.role == people.OWNER:
+            for google in people.google_of(c, user.id):
+                if google.play == "expired":
+                    android_fetch.mail_play_expired(env, c, google.id)
+    accounts = [a for a in all_accounts if a.session == "ok"]
     if not accounts:
         apple = NO_LOGIN
     else:
@@ -106,31 +115,36 @@ def _run_account(env: Env, c, acct, work, full: bool) -> str:
     names = []
     for app in store.apps_to_check(c, acct.id):
         app_id, job_id = app["app_id"], None
+        cur = store.current_version(c, acct.id, app_id)
         try:
-            latest = tool.latest_version_id(app_id)
-            cur = store.current_version(c, acct.id, app_id)
-            if cur is not None and cur["external_version_id"] == latest:
-                same += 1
-                store.set_app_status(c, acct.id, app_id, "ok")
-                result = "same"
-            else:
-                job_id = store.start_job(c, acct.id, "update", app_id, env.now())
-                if job_id is None:  # строки apps уже нет: сняли с публикации или удалили Apple ID
-                    raise store.AppGone(app_id) if people.get_account(c, acct.id) else store.AccountGone(acct.id)
-                store.set_app_status(c, acct.id, app_id, "downloading")
-                result = fetch_version(env, c, acct, app_id, work)
-                store.finish_job(c, job_id, "done", env.now())
-                if result == "same":  # list-versions дал другой id, а IPA — та же версия
+            latest = removed.checked_latest(tool, app_id)
+            unchanged = cur is not None and cur["external_version_id"] == latest and ipa_complete(env.cfg, acct, cur)
+            with store.tx(c):
+                if not _unchanged(c, acct.id, app, cur):
+                    continue
+                if unchanged:
                     same += 1
-                else:
-                    updated += 1
-                    names.append(app["name"].replace("|", "/"))  # « | » делит итог по Apple ID (result_for)
-            # ошибку записывает app_failed; первое скачивание (current не было) — не итог проверки обновления
-            store.set_checked(c, acct.id, app_id, env.now(), result if cur is not None else "")
+                    store.set_app_status(c, acct.id, app_id, "ok")
+                    store.set_checked(c, acct.id, app_id, env.now(), "same")
+                    continue
+                job_id = store.start_job(c, acct.id, "update", app_id, env.now())
+                store.set_app_status(c, acct.id, app_id, "downloading")
+            result = fetch_version(env, c, acct, app_id, work)
+            with store.tx(c):
+                store.finish_job(c, job_id, "done", env.now())
+                if not store._active(c, acct.id, "publish", app_id):
+                    store.set_checked(c, acct.id, app_id, env.now(), result if cur is not None else "")
+            if result == "same":
+                same += 1
+            else:
+                updated += 1
+                names.append(app["name"].replace("|", "/"))
         except SessionExpired:
-            if job_id is not None:
-                store.finish_job(c, job_id, "error", env.now(), "истёк вход в Apple ID")
-            store.set_app_status(c, acct.id, app_id, app["status"], app["last_error"])
+            with store.tx(c):
+                if job_id is not None:
+                    store.finish_job(c, job_id, "error", env.now(), "истёк вход в Apple ID")
+                    if not store._active(c, acct.id, "publish", app_id):
+                        store.set_app_status(c, acct.id, app_id, app["status"], app["last_error"])
             mark_expired(env, c, acct)
             return f"{EXPIRED} (обновлено {updated})"
         except store.AppGone:
@@ -144,12 +158,26 @@ def _run_account(env: Env, c, acct, work, full: bool) -> str:
             if isinstance(e, LowSpace):
                 low_space(env, c, e)
             errors += 1
-            if job_id is not None:
-                store.finish_job(c, job_id, "error", env.now(), describe(e))
-            app_failed(c, acct.id, app_id, e, env.now())
+            with store.tx(c):
+                if people.get_account(c, acct.id) is None:
+                    return f"{GONE} (обновлено {updated})"
+                if job_id is not None:
+                    store.finish_job(c, job_id, "error", env.now(), describe(e))
+                if (job_id is not None and not store._active(c, acct.id, "publish", app_id)
+                        or job_id is None and _unchanged(c, acct.id, app, cur)):
+                    app_failed(c, acct.id, app_id, e, env.now())
     if names:  # удалённое из App Store сам App Store не обновит — новую версию ставят с полки
         notes.append("новые версии: " + ", ".join(names))
     return "; ".join([f"обновлено {updated}, без изменений {same}, ошибок {errors}", *notes])
+
+
+def _unchanged(c, aid, app, current) -> bool:
+    if people.get_account(c, aid) is None:
+        raise store.AccountGone(aid)
+    app_id = app["app_id"]
+    fresh = c.execute("SELECT * FROM apps WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone()
+    return (fresh == app and store.current_version(c, aid, app_id) == current
+            and not store._active(c, aid, "publish", app_id))
 
 
 def result_for(result: str, email: str) -> str:
@@ -175,14 +203,17 @@ def digests(env: Env, c) -> int:
     now = datetime.fromisoformat(env.now())
     due = (now - timedelta(days=DIGEST_DAYS)).date().isoformat()
     sent = 0
-    c.execute("DELETE FROM state WHERE (key LIKE ? OR key LIKE ?) AND CAST(substr(key, instr(key, ':') + 1) "
-              "AS INTEGER) NOT IN (SELECT id FROM users)", (notify.DIGEST_OFF + "%", notify.DIGEST_SENT + "%"))
+    c.execute("DELETE FROM state WHERE key GLOB 'digest_*:[0-9]*' AND CAST(substr(key, instr(key, ':') + 1) "
+              "AS INTEGER) NOT IN (SELECT id FROM users)")
     for user in people.list_users(c):
         key = notify.DIGEST_SENT + str(user.id)
+        pending = notify.DIGEST_PENDING + str(user.id)
+        result_key = notify.DIGEST_RESULT + str(user.id)
         last = store.get_state(c, key)
         if not notify.digest_enabled(c, user.id) or last[:10] > due:
             continue
-        since = max(last, (now - timedelta(days=DIGEST_BACK_DAYS if last else DIGEST_DAYS)).isoformat(timespec="seconds"))
+        since = store.get_state(c, pending) or max(
+            last, (now - timedelta(days=DIGEST_BACK_DAYS if last else DIGEST_DAYS)).isoformat(timespec="seconds"))
         accounts = people.accounts_of(c, user.id)
         shelves = [(f"Apple ID {a.email}", APPLE_NEW, a.id) for a in accounts]
         mine = android_db.shelf_for_user(c, user.id)
@@ -200,8 +231,9 @@ def digests(env: Env, c) -> int:
             [f"  Apple ID {a.email} — вход истёк\n" for a in accounts if a.session == "expired"] +
             [f"  Google Play {g.email} — подключение истекло\n" for g in people.google_of(c, user.id)
              if g.play == "expired"])
-        to = env.cfg.mail_to if user.role == people.OWNER and env.cfg.mail_to else _address(c, user.id)
+        to = env.cfg.mail_to if user.role == people.OWNER else _address(c, user.id)
         if not (parts or expired) or not to:
+            store.set_state(c, result_key, "нет адреса для рассылки" if not to else "нет новых версий или запросов на вход")
             continue
         blocks = []
         if expired:
@@ -211,12 +243,17 @@ def digests(env: Env, c) -> int:
             blocks.append(f"Новые версии на ваших полках с {since[:10]}:\n\n" + "\n".join(parts))
         body = ("\n".join(blocks) +
                 f"\nОткрыть полки: {env.cfg.public_base}/\nОтключить эти письма: {env.cfg.public_base}/settings\n")
+        store.set_state(c, pending, since)
         try:
             env.send(DIGEST_SUBJECT if parts else DIGEST_LOGIN_SUBJECT, body, to)
         except Exception:  # сбой почты не останавливает остальные письма
+            store.set_state(c, result_key, "ошибка передачи письма почтовой службе")
             traceback.print_exc()
             continue
-        store.set_state(c, key, now.isoformat(timespec="seconds"))
+        with store.tx(c):
+            store.set_state(c, key, now.isoformat(timespec="seconds"))
+            store.set_state(c, result_key, "письмо передано почтовой службе")
+            c.execute("DELETE FROM state WHERE key=?", (pending,))
         sent += 1
     return sent
 

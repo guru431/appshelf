@@ -126,7 +126,7 @@ def test_shelf_change_reloads_account_after_obtaining_lock(conn, cfg, clock, acc
 def test_catalog_shows_kept_and_pin_menu(web, conn, cfg, clock, acct):
     seed_app(conn, cfg, clock, versions=("1.0", "2.0"), make_dirs=True)
     v1, v2 = vid(conn, "1.0"), vid(conn, "2.0")
-    r = web.client.post(f"/apps/123/versions/{v1}/pin", follow_redirects=False)
+    r = web.client.approve(f"/apps/123/versions/{v1}/pin", page=web.client.get("/?os=apple").text, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/?os=apple"
     text = web.client.get("/").text
     assert "закреплена" in text and f"/apps/123/versions/{v1}/unpin" in text and f"/apps/123/versions/{v2}/pin" in text
@@ -135,7 +135,10 @@ def test_catalog_shows_kept_and_pin_menu(web, conn, cfg, clock, acct):
     kept_url = cfg.shelf_url(acct, "123-1.0", "manifest.plist")
     assert f'сохранённая: <a href="itms-services://?action=download-manifest&amp;url={kept_url}">1.0</a> · 291 МБ' in text
     assert "Снять закрепление 1.0" in text and f"/apps/123/versions/{v1}/pin" not in text
-    assert web.client.post(f"/apps/123/versions/{v1}/unpin", follow_redirects=False).status_code == 303
+    action = f"/apps/123/versions/{v1}/unpin"
+    confirm = web.client.approve(action, page=text, follow_redirects=False)
+    assert confirm.status_code == 200 and "файл IPA будет удалён" in confirm.text
+    assert web.client.approve(action, page=confirm.text, follow_redirects=False).status_code == 303
     assert "сохранённая:" not in web.client.get("/").text and not (cfg.shelf_root(acct) / "123-1.0").exists()
 
 

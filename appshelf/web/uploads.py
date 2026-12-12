@@ -34,7 +34,7 @@ def register(app, w, scope, shelf_of, ensure):
                     shelf = shelf or ensure(c, request)
                     result = manager.create(c, request.state.who.id, shelf.id, payload, w.now())
                 elif operation == "cancel" and request.state.who.role == people.OWNER:
-                    manager.cancel(c, manager.by_id(c, upload_id))  # владелец убирает и чужие брошенные
+                    manager.cancel(c, manager.by_id(c, upload_id), w.now())  # владелец убирает и чужие брошенные
                     result = {"cancelled": True}
                 else:
                     shelf = shelf_of(c, request)
@@ -46,11 +46,12 @@ def register(app, w, scope, shelf_of, ensure):
                         raise UploadError(404, "Приложение больше не находится на полке")
                     if operation == "part":
                         result = manager.part(c, row, *args, w.now())
-                        result = {"id": result["id"], "received": args[0], "job_id": result["job_id"]}
+                        result = {"id": result["id"], "received": args[0], "job_id": result["job_id"],
+                                  "expires_at": result["expires_at"]}
                     elif operation == "finish":
                         result = manager.finish(c, row, w.now())
                     elif operation == "cancel":
-                        manager.cancel(c, row)
+                        manager.cancel(c, row, w.now())
                         result = {"cancelled": True}
                     else:
                         result = manager.view(row)
@@ -95,7 +96,7 @@ def register(app, w, scope, shelf_of, ensure):
                 with w.conn() as c:
                     shelf = shelf_of(c, request)
                     result = manager.cancel_client(c, request.state.who.id, shelf.id if shelf else None,
-                                                   payload.get("client_id"))
+                                                   payload.get("client_id"), w.now())
                     return JSONResponse(result, headers={"Cache-Control": "no-store"})
             except UploadError as error:
                 return JSONResponse({"error": error.message}, status_code=error.status)

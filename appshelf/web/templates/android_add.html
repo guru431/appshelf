@@ -29,7 +29,8 @@
 {% endif %}
 <section id="add-search" data-add-part aria-labelledby="add-search-title">
 <h2 id="add-search-title">Найти приложение</h2>
-<form id="source-search" method="get" action="{{ prefix }}/add" class="field"><input type="search" name="q" value="{{ q }}" placeholder="Название, пакет или ссылка" aria-label="Поиск по всем источникам" maxlength="200" required><button>Найти</button><button type="button" id="stop-search" class="secondary" hidden>Остановить</button></form>
+<form id="source-search" method="get" action="{{ post_url(prefix ~ '/add') }}"><div class="field"><input type="search" name="q" value="{{ q }}" placeholder="Название, пакет или ссылка" aria-label="Поиск по всем источникам" maxlength="200" required><button>Найти</button><button type="button" id="stop-search" class="secondary" hidden>Остановить</button></div>
+<label class="check"><input type="checkbox" name="all_architectures" value="1">Показывать сборки F-Droid без версии для ARM</label></form>
 <p class="hint">RuStore, F-Droid и IzzyOnDroid, Google Play, AppGallery, APKPure{% if not public %} и 4PDA вашим аккаунтом
   (<a href="/fourpda/{{ who.id }}/connect">подключение</a>){% endif %}. Сборки из разных источников могут отличаться
   подписью — <a href="/help#android-add">подробнее</a>.</p>
@@ -46,7 +47,9 @@
   var stop = document.getElementById('stop-search'), progress = document.getElementById('search-progress');
   var summary = document.getElementById('search-summary'), statuses = document.getElementById('source-statuses');
   var results = document.getElementById('search-results'), stream = null, timer = null, pending = null;
-  var names = {{ sources | tojson }}, rows = {}, started = 0;
+  var names = {{ sources | tojson }}, rows = {}, started = 0, lastQuery = '';
+  var architectures = form.elements.all_architectures;
+  architectures.checked = new URL(location.href).searchParams.get('all_architectures') === '1';
   function finish(text) {
     if (stream) stream.close();
     // visibility, а не hidden: место кнопки остаётся — найденное под формой не подскакивает, пока его читают
@@ -88,32 +91,82 @@
   function addRow(source) {
     var row = document.createElement('p'), title = document.createElement('b'), detail = document.createElement('span');
     title.textContent = (names[source] || source) + ': '; detail.textContent = 'ожидает'; row.className = 'meta';
-    row.append(title, detail); statuses.append(row); rows[source] = {row: row, detail: detail};
+    var retry = document.createElement('button');
+    retry.type = 'button'; retry.className = 'secondary sm'; retry.textContent = 'Повторить';
+    retry.setAttribute('aria-label', 'Повторить поиск в ' + (names[source] || source)); retry.hidden = true;
+    retry.onclick = function () { if (!stream && lastQuery) start(source); };
+    row.append(title, detail, ' ', retry); statuses.append(row); rows[source] = {row: row, detail: detail, retry: retry};
     return rows[source];
   }
-  function start() {
-    var query = input.value.trim(); if (!query) return;
+  function renderSource(source, html) {
+    var fragment = document.createElement('template'); fragment.innerHTML = html;
+    var incoming = Array.from(fragment.content.querySelectorAll('[data-result-source]')).filter(
+      function (row) { return row.dataset.resultSource === source; });
+    var list = results.querySelector('.source-results');
+    if (!list && incoming.length) {
+      list = document.createElement('div'); list.className = 'card list source-results'; results.replaceChildren(list);
+    }
+    if (!list) return;
+    list.querySelectorAll('[data-result-source]').forEach(function (row) {
+      if (row.dataset.resultSource !== source) return;
+      var index = incoming.findIndex(function (next) { return next.dataset.resultKey === row.dataset.resultKey; });
+      if (index < 0) { row.remove(); return; }
+      var next = incoming.splice(index, 1)[0], old = row.querySelector('select'), fresh = next.querySelector('select');
+      if (old && fresh && Array.from(fresh.options).some(function (option) { return option.value === old.value && !option.disabled; })) {
+        fresh.value = old.value;
+        if (old.dataset.userSelected) fresh.dataset.userSelected = old.dataset.userSelected;
+      }
+      var previousAck = row.querySelector('input[name="ack"]'), nextAck = next.querySelector('input[name="ack"]');
+      if (previousAck && nextAck) nextAck.checked = previousAck.checked;
+      if (!row.contains(document.activeElement)) row.replaceWith(next);
+    });
+    list.append.apply(list, incoming);
+  }
+  function start(only) {
+    var query = only ? lastQuery : input.value.trim(); if (!query) return;
     if (stream) stream.close(); clearInterval(timer);
-    progress.hidden = false; stop.hidden = false; stop.style.visibility = ''; results.replaceChildren(); statuses.replaceChildren(); rows = {}; pending = null;
-    {{ (['rustore', 'fourpda', 'fdroid', 'fdroid_archive', 'izzy', 'play', 'appgallery', 'apkpure', 'github'] if not public else ['rustore', 'fdroid', 'fdroid_archive', 'izzy', 'play', 'appgallery', 'apkpure', 'github']) | tojson }}.forEach(addRow);
+    progress.hidden = false; stop.hidden = false; stop.style.visibility = '';
+    if (!only) {
+      lastQuery = query; results.replaceChildren(); statuses.replaceChildren(); rows = {}; pending = null;
+      {{ (['rustore', 'fourpda', 'fdroid', 'fdroid_archive', 'izzy', 'play', 'appgallery', 'apkpure', 'github'] if not public else ['rustore', 'fdroid', 'fdroid_archive', 'izzy', 'play', 'appgallery', 'apkpure', 'github']) | tojson }}.forEach(addRow);
+    }
     started = Date.now(); form.querySelector('button').disabled = true;
     function tick() { summary.textContent = 'Поиск идёт · ' + Math.floor((Date.now() - started) / 1000) + ' с'; }
     tick(); timer = setInterval(tick, 1000);
-    var url = new URL(form.action); url.searchParams.set('q', query); history.replaceState(null, '', url);
+    var url = new URL(form.action); url.searchParams.set('q', query); url.hash = 'add-search';
+    var includeArchitecture = only ? new URL(location.href).searchParams.has('all_architectures') : architectures.checked;
+    if (includeArchitecture) url.searchParams.set('all_architectures', '1');
+    if (!only) history.replaceState(null, '', url);
     var searchUrl = new URL({{ post_url(prefix + '/search') | tojson }}, location.origin);
     searchUrl.searchParams.set('q', query);
+    if (includeArchitecture) searchUrl.searchParams.set('all_architectures', 'true');
+    if (only) {
+      searchUrl.searchParams.set('only', only);
+      var packages = new Set(Array.from(results.querySelectorAll('[data-result-package]')).map(
+        function (row) { return row.dataset.resultPackage; }).filter(Boolean));
+      Array.from(packages).slice(0, 5).forEach(function (pkg) { searchUrl.searchParams.append('package', pkg); });
+    }
     var active = new EventSource(searchUrl); stream = active;
     active.addEventListener('status', function (event) {
       if (stream !== active) return;
       // источника нет в списке области (4PDA на публичной полке) — его причина всё равно нужна человеку
       var data = JSON.parse(event.data), target = rows[data.source] || addRow(data.source);
+      if (only && data.source !== only) return;
       target.row.className = data.state === 'error' ? 'err' : data.state === 'running' ? 'meta busy' : 'meta';
       target.detail.textContent = (data.state === 'running' ? 'ищем · ' : '') + data.detail;
+      if (data.state === 'error') target.retry.hidden = false;
     });
-    active.addEventListener('results', function (event) { if (stream === active) render(JSON.parse(event.data)); });
+    active.addEventListener('results', function (event) { if (stream === active && !only) render(JSON.parse(event.data)); });
     active.addEventListener('done', function (event) {
       if (stream !== active) return;
-      var data = JSON.parse(event.data); render(data);
+      var data = JSON.parse(event.data);
+      if (only) {
+        if (!data.errors) {
+          renderSource(only, data.html);
+          if (rows[only].retry !== document.activeElement) rows[only].retry.hidden = true;
+        }
+      }
+      else render(data);
       Object.values(rows).forEach(function (target) {
         if (target.detail.textContent === 'ожидает') target.detail.textContent = 'не потребовался';
       });
@@ -125,7 +178,10 @@
   form.addEventListener('submit', function (event) { event.preventDefault(); start(); });
   stop.addEventListener('click', function () { finish('Поиск остановлен. Найденные варианты сохранены.'); });
   window.addEventListener('pagehide', function () { if (stream) stream.close(); clearInterval(timer); });
-  if (input.value.trim()) start();
+  document.querySelector('[data-add]').addEventListener('add-segment', function (event) {
+    if (event.detail === 'add-search' && input.value.trim() && !stream && !results.children.length) start();
+    else if (event.detail !== 'add-search' && stream) finish('Поиск остановлен. Найденные варианты сохранены.');
+  });
 }());
 </script>
 </section>
@@ -172,7 +228,7 @@
 </section>
 <section id="add-file" data-add-part aria-labelledby="add-file-title">
 <h2 id="add-file-title">Свой файл</h2>
-<form method="post" action="{{ post_url(prefix ~ '/add/upload') }}" enctype="multipart/form-data" class="card" data-apk-upload data-upload-target="{{ prefix }}" data-upload-api="{{ post_url(prefix ~ '/uploads') }}">
+<form method="post" action="{{ post_url(prefix ~ '/add/upload') }}" enctype="multipart/form-data" class="card" data-apk-upload data-upload-target="{{ post_url(prefix) }}" data-upload-api="{{ post_url(prefix ~ '/uploads') }}">
   {# Android file providers can report APKs as ZIP or generic binary data; validate on the server. Поле файла
      прозрачно лежит поверх кнопки «Выбрать APK…»: нажатие и фокус — его, вид — темы. #}
   <label>Файл APK<span class="file-pick"><input name="file" type="file" required><span class="btn secondary">Выбрать APK…</span></span>
@@ -197,6 +253,13 @@
       document.getElementById(a.hash.slice(1)).hidden = !on;
     });
     if (remember) { try { localStorage.setItem(KEY, id); } catch (e) {} }
+    if (remember) {
+      var url = new URL(location.href);
+      url.hash = id;
+      if (id !== 'add-search') url.searchParams.delete('q');
+      history.replaceState(null, '', url);
+    }
+    root.dispatchEvent(new CustomEvent('add-segment', {detail: id}));
   }
   nav.addEventListener('click', function (e) {
     var a = e.target.closest('a'); if (!a) return;

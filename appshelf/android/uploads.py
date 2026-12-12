@@ -26,6 +26,7 @@ NO_ROOM = "На сервере сейчас мало места для этог�
 NO_ROOM_PART = "На сервере сейчас нет места, чтобы продолжить загрузку. Полученные части сохранены; отправка продолжится позже"
 HEX = re.compile(r"[a-f0-9]{32}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
+CANCELLED = "Эту передачу отменили на сервере"
 
 
 class UploadError(Exception):
@@ -54,6 +55,8 @@ class Uploads:
         moment = datetime.fromisoformat(now)
         cutoff, empty = (moment - TTL).isoformat(), (moment - EMPTY_TTL).isoformat()
         with LOCK:
+            c.execute("DELETE FROM android_upload_cancellations WHERE cancelled_at<? OR "
+                      "NOT EXISTS (SELECT 1 FROM users WHERE id=android_upload_cancellations.user_id)", (cutoff,))
             # Квитанции из снимка SQLite не содержат локальных файлов докачки.
             for (upload_id,) in c.execute("SELECT id FROM android_uploads WHERE job_id IS NULL").fetchall():
                 if not self.folder(upload_id).is_dir():
@@ -87,7 +90,7 @@ class Uploads:
         if row["job_id"] is None:
             return False
         job = c.execute("SELECT status,payload FROM android_jobs WHERE id=?", (row["job_id"],)).fetchone()
-        return bool(job and job["status"] in ("queued", "running") and json.loads(job["payload"] or "{}").get("path")
+        return bool(job and job["status"] in ("queued", "running") and db.job_payload(job).get("path")
                     == str(self.folder(row["id"]) / "complete.apk"))
 
     def get(self, c, upload_id: str, user_id: int, shelf_id: int, now: str):
@@ -96,6 +99,9 @@ class Uploads:
                         "AND EXISTS (SELECT 1 FROM users WHERE id=u.user_id) "
                         "AND EXISTS (SELECT 1 FROM android_shelves WHERE id=u.shelf_id)",
                         (upload_id, user_id, shelf_id)).fetchone()
+        if row is None and c.execute("SELECT 1 FROM android_upload_cancellations WHERE user_id=? AND shelf_id=? "
+                                     "AND upload_id=?", (user_id, shelf_id, upload_id)).fetchone():
+            raise UploadError(410, CANCELLED)
         if row is None or row["job_id"] is None and not self.folder(upload_id).is_dir():
             raise UploadError(404, "Загрузка недоступна. Отмените эту передачу и выберите файл заново")
         age = datetime.fromisoformat(now) - datetime.fromisoformat(row["updated_at"])
@@ -106,7 +112,13 @@ class Uploads:
     @staticmethod
     def view(row) -> dict:
         return {"id": row["id"], "size": row["size"], "fingerprint": row["fingerprint"],
-                "chunk_size": CHUNK_SIZE, "parts": json.loads(row["parts"]), "job_id": row["job_id"]}
+                "chunk_size": CHUNK_SIZE, "parts": json.loads(row["parts"]), "job_id": row["job_id"],
+                "expires_at": Uploads.expires(row)}
+
+    @staticmethod
+    def expires(row) -> str:
+        ttl = TTL if json.loads(row["parts"]) else EMPTY_TTL
+        return (datetime.fromisoformat(row["updated_at"]) + ttl).isoformat()
 
     @staticmethod
     def received(row) -> int:
@@ -130,7 +142,7 @@ class Uploads:
                              "WHERE u.job_id IS NULL AND (? OR u.user_id=?) ORDER BY u.created_at",
                              (everyone, user_id)).fetchall()
         return [{"id": r["id"], "filename": r["filename"], "name": r["name"], "package": r["package"],
-                 "size": r["size"], "received": self.received(r), "updated_at": r["updated_at"],
+                 "size": r["size"], "received": self.received(r), "updated_at": r["updated_at"], "expires_at": self.expires(r),
                  "person": r["person"], "mine": r["user_id"] == user_id, "public": bool(r["public"])} for r in rows]
 
     def by_id(self, c, upload_id: str):
@@ -147,7 +159,7 @@ class Uploads:
                          "FROM android_upload_clients WHERE user_id=? AND client_id=?))",
                          (user_id, client_id, user_id, client_id)).fetchone()
 
-    def cancel_client(self, c, user_id: int, shelf_id: int | None, client_id) -> dict:
+    def cancel_client(self, c, user_id: int, shelf_id: int | None, client_id, now: str) -> dict:
         """Отмена передачи, чей ответ на создание не дошёл до браузера: по её client_id, без номера загрузки."""
         if not isinstance(client_id, str) or not HEX.fullmatch(client_id):
             raise UploadError(400, "Неверные сведения о файле")
@@ -158,7 +170,10 @@ class Uploads:
             if row is not None and row["job_id"] is not None:
                 return {"job_id": row["job_id"]}
             if row is not None:
-                self.cancel(c, row)
+                self.cancel(c, row, now)
+            else:
+                c.execute("INSERT OR IGNORE INTO android_upload_cancellations VALUES (?,?, '', ?,?)",
+                          (user_id, client_id, shelf_id, now))
         return {"cancelled": True}
 
     def create(self, c, user_id: int, shelf_id: int, payload: dict, now: str) -> dict:
@@ -181,6 +196,9 @@ class Uploads:
                     or not c.execute("SELECT 1 FROM android_shelves WHERE id=?", (shelf_id,)).fetchone()
                     or package and not db.get_app(c, shelf_id, package)):
                 raise UploadError(404, "Полка или приложение больше не существует")
+            if c.execute("SELECT 1 FROM android_upload_cancellations WHERE user_id=? AND client_id=?",
+                         (user_id, client)).fetchone():
+                raise UploadError(410, CANCELLED)
             previous = self._client_upload(c, user_id, client)
             if previous is not None:
                 if (previous["shelf_id"], previous["size"], previous["fingerprint"], previous["package"]) != (
@@ -265,9 +283,13 @@ class Uploads:
             parts, count = json.loads(row["parts"]), math.ceil(row["size"] / CHUNK_SIZE)
             if len(parts) != count:
                 raise UploadError(409, "Не все части файла получены. Продолжите загрузку")
-            self.room(row["size"], NO_ROOM_PART)
             folder = self.folder(row["id"])
             temp, dest = folder / "assembled.tmp", folder / "complete.apk"
+            # После обрыва до COMMIT квитанции частей остаются единственной привязкой к передаче.
+            dest.unlink(missing_ok=True)
+            temp.unlink(missing_ok=True)
+            self.room(row["size"], NO_ROOM_PART)
+            queued = False
             try:
                 with temp.open("wb") as output:
                     for index in range(count):
@@ -292,16 +314,25 @@ class Uploads:
                                                  # подпись задания без названия: строка докачки уйдёт по сроку
                                                  "filename": row["filename"]})
                     c.execute("UPDATE android_uploads SET job_id=?,updated_at=? WHERE id=?", (job_id, now, row["id"]))
+                queued = True
             finally:
                 temp.unlink(missing_ok=True)
+                if not queued:
+                    dest.unlink(missing_ok=True)
             for part in folder.glob("*.part"):
                 part.unlink(missing_ok=True)
             return self.view(self.get(c, row["id"], row["user_id"], row["shelf_id"], now))
 
-    def cancel(self, c, row) -> None:
-        with LOCK:
+    def cancel(self, c, row, now: str) -> None:
+        with LOCK, store.tx(c):
             current = c.execute("SELECT job_id FROM android_uploads WHERE id=?", (row["id"],)).fetchone()
             if current is not None and current["job_id"] is not None:
                 raise UploadError(409, "Файл уже передан на обработку")
+            c.execute("INSERT OR IGNORE INTO android_upload_cancellations VALUES (?,?,?,?,?)",
+                      (row["user_id"], row["client_id"], row["id"], row["shelf_id"], now))
+            c.execute("INSERT OR IGNORE INTO android_upload_cancellations "
+                      "SELECT user_id, client_id, upload_id, ?, ? FROM android_upload_clients WHERE upload_id=?",
+                      (row["shelf_id"], now, row["id"]))
             c.execute("DELETE FROM android_uploads WHERE id=?", (row["id"],))
+        with LOCK:
             shutil.rmtree(self.folder(row["id"]), ignore_errors=True)

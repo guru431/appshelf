@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import shutil
 from datetime import datetime, timezone
+from html import unescape
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -53,6 +54,37 @@ class ShelfClient(TestClient):
             if target is not None:
                 kwargs["params"] = {kind: target.id, **dict(kwargs.get("params") or {})}
         return super().post(url, **kwargs)
+
+    def approve(self, url, *, page=None, **kwargs):
+        if page is None:
+            page = self.get(url).text
+        action, data = confirmation_form(page, url)
+        data.update(kwargs.pop("data", {}))
+        return self.request("POST", action, data=data, **kwargs)
+
+
+def confirmation_form(page, url):
+    for action, content in re.findall(r'<form method="post" action="([^"]+)">(.*?)</form>', page, re.S):
+        action = unescape(action)
+        if urlsplit(action).path == urlsplit(url).path:
+            fields = re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', content)
+            return action, {name: unescape(value) for name, value in fields}
+    raise AssertionError(f"Confirmation form missing: {url}")
+
+
+def fill_seed_ipa(conn, cfg, aid=1, app_id=123):
+    """Files for tests that exercise the already-downloaded branch."""
+    from appshelf import ipa
+    version = store.current_version(conn, aid, app_id)
+    acct = people.get_account(conn, aid)
+    folder = cfg.shelf_root(acct) / version["dir"]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "app.ipa").write_bytes(b"test IPA")
+    (folder / "icon.png").write_bytes(ipa.placeholder_png())
+    (folder / "manifest.plist").write_bytes(ipa.manifest(
+        cfg.shelf_url(acct, version["dir"], "app.ipa"), cfg.shelf_url(acct, version["dir"], "icon.png"),
+        "org.example.app", version["version"], "Test"))
+    conn.execute("UPDATE versions SET size=? WHERE id=?", (len(b"test IPA"), version["id"]))
 
 
 class Clock:

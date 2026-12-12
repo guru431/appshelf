@@ -6,13 +6,15 @@ GitHub проверяется только по явной ссылке или �
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass
 
 from ..apk import PACKAGE_RE
 from . import apkpure, appgallery, discovery, fdroid_index, forge, fourpda, github, links, play, rustore
 from .net import FetchError, SourceError, StatusError
 
-NAMES = {**links.NAMES, "fdroid_archive": "Архив F-Droid", "github": "GitHub автора", "fourpda": "4PDA"}
+NAMES = {**links.NAMES, "fdroid_archive": "Архив F-Droid", "github": "GitHub автора", "fourpda": "4PDA",
+         "link": "Прямая ссылка"}
 DOMAINS = {"rustore": "backapi.rustore.ru", "play": "play.google.com", "appgallery": appgallery.HOST,
            "apkpure": "api.pureapk.com", "fdroid": "f-droid.org", "fdroid_archive": "f-droid.org",
            "izzy": "apt.izzysoft.de", "github": "github.com", "fourpda": "4pda.to", **forge.HOSTS}
@@ -48,7 +50,7 @@ class Update:
     result: Results | None = None
 
 
-def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
+def events(src, query: str, *, accounts=(), split_packages=(), user_id=None, only="", packages=(), all_architectures=False):
     """user_id — участник личной полки (его 4PDA); None — публичная полка: без 4PDA и без купленного в Play."""
     query = query.strip()[:200]
     options, errors, candidates, author_links, descriptions = {}, {}, {}, {}, {}
@@ -58,6 +60,7 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
     repo_source = "github"
     direct_topic = ""
     direct_gallery = ""
+    direct_apk = ""
     if query.startswith(fourpda.BASE + "/"):
         try:
             direct_topic = fourpda.topic_url(query)
@@ -73,10 +76,16 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
                 query = exact
             elif kind in forge.SOURCES:
                 repo_source, direct_repo = kind, ref
+            elif kind == "link" and urllib.parse.urlsplit(ref).path.lower().endswith(".apk"):
+                direct_apk, direct_repo = ref, ""
         except (FetchError, SourceError):
             pass
     if exact:
         candidates[exact] = exact
+    for package in packages:
+        candidates.setdefault(package, package)
+    if only == "github":
+        split.update(packages)
 
     def add(option):
         options[(option.source, option.ref, option.account)] = option
@@ -101,6 +110,8 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
         return fn()
 
     def run(source, detail, fn, *, missing="", report_missing=False):
+        if only and source != only:
+            return None
         # Первый yield обязательно до сетевого запроса: браузер уже видит, чего ждёт.
         yield Update("status", source, "running", detail)
         try:
@@ -141,6 +152,11 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
             add(Option("fourpda", topic.url, "", topic.name))
         yield Update("results", result=snapshot())
 
+    if direct_apk:
+        add(Option("link", direct_apk, "", "Файл APK по указанной ссылке"))
+        yield Update("done", result=snapshot())
+        return
+
     if direct_repo:
         release = yield from run(repo_source, direct_repo, lambda: request(
             lambda: src.release_app(repo_source, direct_repo)))
@@ -176,14 +192,16 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
     for source, catalog in (("fdroid", src.fdroid_catalog), ("fdroid_archive", src.fdroid_archive),
                             ("izzy", src.izzy_catalog)):
         detail = f"загрузка каталога — {DOMAINS[source]}" if getattr(catalog, "_apps", True) is None else "поиск в каталоге"
-        found = yield from run(source, detail, lambda: catalog.search(query, src._wait))
-        if getattr(catalog, "stale", False):
+        architecture = {"all_architectures": True} if all_architectures else {}
+        found = yield from run(source, detail, lambda: catalog.search(query, src._wait, **architecture))
+        if (not only or source == only) and getattr(catalog, "stale", False):
             errors[source] = f"{NAMES[source]}: показан устаревший кэш; перед скачиванием каталог будет проверен заново"
             yield Update("status", source, "error", "устаревший кэш — источник недоступен")
         for app in found or ():
-            build = app.select()
+            build = app.select() if app.choices() else None
             choices = tuple((b.name, f"{app.package}@{b.code}") for b in app.choices())
-            add(Option(source, app.package, app.package, app.name, build.name, versions=choices,
+            add(Option(source, app.package, app.package, app.name, build.name if build and source != "fdroid" else "",
+                       versions=choices,
                        builds=tuple(sorted(app.builds, key=lambda b: (-b.code, b.arm_rank)))))
             if app.upstream:
                 author_links.setdefault(app.package, []).append(app.upstream)
@@ -241,6 +259,6 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None):
                 add(Option("github", release.repository, "", candidates[package], release.version_name,
                            related_package=package))
             yield Update("results", result=snapshot())
-    if not checked:
+    if not checked and "github" not in errors and (not only or only == "github"):
         yield Update("status", "github", "skipped", "нет набора файлов со ссылкой на репозиторий автора")
     yield Update("done", result=snapshot())

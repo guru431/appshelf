@@ -12,7 +12,7 @@ from appshelf import ipa, ipatool, jobs, people, removed, store
 from appshelf.android import db as android_db
 from appshelf.config import GB
 from appshelf.ipatool import LicenseNotFound, SessionExpired
-from helpers import TOKEN, FakeTool, assert_shelf_gone, make_account, owner, seed_app, set_session
+from helpers import TOKEN, FakeTool, assert_shelf_gone, fill_seed_ipa, make_account, owner, seed_app, set_session
 from ipa_factory import make_ipa, png_bytes
 
 
@@ -326,6 +326,7 @@ def test_describe_hides_file_paths():
 def test_same_version_keeps_current(ctx, cfg, conn, clock, tmp_path):
     acct = owner(conn, clock)
     seed_app(conn, cfg, clock, versions=("1.2.3",), make_dirs=True)  # ext 900, задание publish в очереди
+    fill_seed_ipa(conn, cfg)
     set_session(conn, 1, "ok")
     ctx.tool.latest[123] = "900"
     ctx.tool.ipas[123] = make_ipa(tmp_path / "s.ipa", item_id=123, version="1.2.3", external_id="900")

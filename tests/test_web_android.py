@@ -521,7 +521,7 @@ def test_explicit_fdroid_build_adds_history_to_existing_card(web, conn, tmp_path
                   fdroid_index.Build("1.0", 1, "old.apk", ipa.sha256(path), "", ()))
         web.sources.found = [Option("fdroid_archive", PKG, PKG, "Пример", builds=builds)]
         html = search_results(web, PKG)
-        assert "уже сохранена" in html and f'value="{PKG}@1"' in html
+        assert "уже сохранена" in html and f'value="{PKG}@1@' in html
         endpoint = "/android/add/source"
         data = {"source": "fdroid_archive", "package": PKG, "ref": PKG + "@1"}
     assert web.client.post(endpoint, data=data, follow_redirects=False).status_code == 303
@@ -557,7 +557,7 @@ def test_retry_failed_rustore_add(web, conn):
 def test_remove_and_pin(web, conn, cfg, tmp_path):
     add_link(web, conn, tmp_path)
     vid = db.list_apps(conn, shelf(conn).id)[0].current["id"]
-    assert web.client.post(f"/android/apps/{PKG}/versions/{vid}/pin", follow_redirects=False).status_code == 303
+    assert web.client.approve(f"/android/apps/{PKG}/versions/{vid}/pin", page=web.client.get("/android").text, follow_redirects=False).status_code == 303
     assert db.list_apps(conn, shelf(conn).id)[0].current["pinned"] == 1
     files = {"file": ("b.apk", make_apk(tmp_path / "b.apk", version_code=2, version_name="2").read_bytes())}
     web.client.post(f"/android/apps/{PKG}/upload", files=files)
@@ -571,9 +571,9 @@ def test_remove_and_pin(web, conn, cfg, tmp_path):
     assert "у гостей" not in page.text
     r = web.client.post(f"/android/apps/{PKG}/remove")                   # форма старой страницы — тот же вопрос
     assert r.status_code == 200 and "Снять с полки" in r.text and len(db.list_apps(conn, shelf(conn).id)) == 1
-    web.client.post(f"/android/apps/{PKG}/versions/{vid}/unpin")
+    web.client.approve(f"/android/apps/{PKG}/versions/{vid}/unpin", page=web.client.get("/android").text)
     assert db.list_apps(conn, shelf(conn).id)[0].previous["pinned"] == 0
-    web.client.post(f"/android/apps/{PKG}/remove", data={"confirm": "1"})
+    web.client.approve(f"/android/apps/{PKG}/remove")
     assert db.list_apps(conn, shelf(conn).id) == [] and not list((cfg.archive / shelf(conn).shelf).iterdir())
     r = web.client.get(f"/android/apps/{PKG}/remove?person=1")
     assert r.status_code == 404 and "уже нет на полке" in r.text
@@ -585,7 +585,7 @@ def test_remove_after_interrupted_rotation_clears_new_dir(web, conn, cfg, tmp_pa
     old = shelf(conn)
     db.set_shelf_next(conn, old.id, "e" * 32)
     (cfg.archive / old.shelf).rename(cfg.archive / ("e" * 32))
-    web.client.post(f"/android/apps/{PKG}/remove", data={"confirm": "1"})
+    web.client.approve(f"/android/apps/{PKG}/remove")
     assert shelf(conn).shelf == "e" * 32 and db.list_apps(conn, old.id) == []
     assert not list((cfg.archive / ("e" * 32)).iterdir()) and not (cfg.archive / old.shelf).exists()
 

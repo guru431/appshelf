@@ -1,4 +1,5 @@
 """Real local Chromium checks for compact shelf interactions and accessible contrast."""
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -141,7 +142,7 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 page.get_by_role('button', name='Сохранить профиль', exact=True).click()
                 page.goto('https://apps.example/android')
                 # на Android-странице профиль — одна строка, форма в раскрывашке
-                assert page.locator('[data-device-summary]').inner_text() == 'Устройство: Android 15 · ARM64 (только 64 бит)'
+                assert page.locator('[data-device-summary]').inner_text() == 'Устройство: Моё устройство · Android 15 · ARM64 (только 64 бит)'
                 assert page.locator('[data-device-form]').is_hidden()
                 box = page.locator('[data-compatibility]')
                 assert box.locator('summary').inner_text() == 'Совместима по известным требованиям'
@@ -152,7 +153,7 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 assert 'targetSdk 22' in box.inner_text() and 'APK: x86' in box.inner_text()
                 page.reload()
                 assert box.locator('summary').inner_text() == 'Совместима по известным требованиям'
-                assert page.evaluate("JSON.parse(localStorage.getItem('appshelf-device-profile')).sdk") == 35
+                assert page.evaluate("JSON.parse(localStorage.getItem('appshelf-device-profile')).profiles[0].sdk") == 35
                 select.select_option(index=1)
                 assert page.locator('[data-apk-warning]').is_visible()
                 for tag in page.locator('.app .tag, .app [data-apk-warning], .app [data-compatibility] summary').all():
@@ -172,14 +173,15 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 page.goto('https://apps.example/android/add?q=device')
                 builds = page.locator('[data-fdroid-builds]')
                 page.wait_for_selector('[data-fdroid-builds]', timeout=5000)
-                page.wait_for_function("document.querySelector('[data-fdroid-builds]')?.value.endsWith('@7')", timeout=5000)
-                builds.select_option(package + '@8')
-                assert builds.input_value() == package + '@8'
+                page.wait_for_function("document.querySelector('[data-fdroid-builds]')?.value.includes('@7@')", timeout=5000)
+                chosen = builds.locator(f'option[value^="{package}@8@"]').get_attribute("value")
+                builds.select_option(chosen)
+                assert builds.input_value() == chosen
                 assert 'Есть ограничения' in page.locator('[data-build-hint]').inner_text()
                 page.locator('[data-device-profile] > summary').click()
                 page.get_by_label('Android устройства').select_option('36')
                 page.get_by_role('button', name='Сохранить профиль', exact=True).click()
-                assert builds.input_value() == package + '@8'  # Manual selection survives profile changes.
+                assert builds.input_value() == chosen  # Manual selection survives profile changes.
                 page.get_by_role('button', name='Сбросить', exact=True).click()
                 assert page.evaluate("localStorage.getItem('appshelf-device-profile')") is None
                 page.goto('https://apps.example/android/public/add/from-shelf?person=1&package=ru.example.app')
@@ -200,8 +202,8 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 JSON.stringify({sdk: 36, abi: 'arm64-v8a'}))""")
             page.goto('https://apps.example/android/add?q=device')
             history = page.locator('[data-fdroid-builds][data-history]')
-            playwright.expect(history.locator(f'option[value="{package}@9"]')).to_be_disabled()
-            playwright.expect(history).to_have_value(package + '@7')
+            playwright.expect(history.locator(f'option[value^="{package}@9@"]')).to_be_disabled()
+            playwright.expect(history).to_have_value(re.compile(re.escape(package + '@7@')))
             assert 'Источник обновлений сохранится' in page.locator('[data-build-hint]').inner_text()
             assert not errors
         finally:
@@ -344,9 +346,10 @@ def test_android_upload_with_generic_file_type(web, conn, cfg, tmp_path, prefix,
                 path = make_apk(tmp_path / f"upload-{code}.apk", package=package,
                                 version_code=code, version_name=f"{code}.0", label="Upload app")
                 chooser.set_files({"name": f"Приложение {code}.apk", "mimeType": mime, "buffer": path.read_bytes()})
-                with page.expect_navigation(url="https://apps.example" + prefix, wait_until="domcontentloaded", timeout=10000):
+                with page.expect_navigation(url="https://apps.example" + prefix + "?person=1",
+                                            wait_until="domcontentloaded", timeout=10000):
                     form.get_by_role("button", name="Загрузить", exact=True).click()
-                assert page.url == "https://apps.example" + prefix, errors
+                assert page.url == "https://apps.example" + prefix + "?person=1", errors
                 work(web, conn)
                 page.reload()
                 assert page.get_by_label("Действия с Upload app", exact=True).is_visible()
@@ -778,9 +781,9 @@ def test_download_mark_remembers_version_in_this_browser(web, make_web, conn, cf
             page.get_by_label("Версия Mark app", exact=True).select_option(index=1)
             with page.expect_download():
                 card.get_by_role("link", name="Скачать APK", exact=True).click()
-            assert mark.inner_text() == "Вы скачивали 1.0 — на полке 2.0"
+            assert "Скачивание версии 1.0 запущено" in mark.inner_text()
             page.reload()
-            assert mark.inner_text() == "Вы скачивали 1.0 — на полке 2.0"
+            assert "Скачивание версии 1.0 запущено" in mark.inner_text()
             # фильтр только в этом браузере: оставляет карточки, где на полке новее скачанного
             assert page.locator(".mine-filter").inner_text() == "Есть обновление для меня · 1"
             mine.check()
@@ -788,7 +791,7 @@ def test_download_mark_remembers_version_in_this_browser(web, make_web, conn, cf
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             with page.expect_download():
                 card.get_by_role("link", name="Скачать APK", exact=True).click()
-            assert mark.inner_text() == "Скачана в этом браузере"
+            assert "Скачивание версии 2.0 запущено" in mark.inner_text()
             # обновлять больше нечего — фильтр снят и спрятан, видны все карточки
             assert page.locator(".mine-filter").is_hidden() and page.locator(f'.app[data-package="{other}"]').is_visible()
             assert not errors
@@ -877,7 +880,7 @@ def test_help_tip_segments_and_removed_filter(web, conn, cfg, clock, acct, width
             assert danger.evaluate(CONTRAST) >= 4.5   # тёмная тема: красный на подложке меню
             page.keyboard.press("Escape")
             if desktop:
-                page.get_by_role("button", name="Показать QR-код для Test App").click()
+                page.get_by_role("button", name="Показать QR-код для Test App", exact=True).click()
                 assert page.get_by_alt_text("QR-код установки Test App на iPhone").is_visible()
 
             # «Добавить»: раздел запомнен, выбранный файл назван; галочка APKPure — только для его адреса

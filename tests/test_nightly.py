@@ -5,7 +5,7 @@ from appshelf import jobs, nightly, notify, people, store
 from appshelf.android import db as android_db
 from appshelf.config import GB
 from appshelf.ipatool import SessionExpired
-from helpers import FakeTool, assert_shelf_gone, make_account, owner, seed_app, set_session
+from helpers import FakeTool, assert_shelf_gone, fill_seed_ipa, make_account, owner, seed_app, set_session
 from ipa_factory import make_ipa
 
 
@@ -14,9 +14,11 @@ def stamp(cfg) -> str:
     return p.read_text(encoding="utf-8").strip() if p.exists() else ""
 
 
-def ready(conn, cfg, clock, versions=("1.0",), app_id=123, acct=None):
+def ready(conn, cfg, clock, versions=("1.0",), app_id=123, acct=None, *, files=True):
     acct = acct or owner(conn, clock)
     seed_app(conn, cfg, clock, app_id=app_id, versions=versions, make_dirs=True, acct=acct)
+    if files and versions:
+        fill_seed_ipa(conn, cfg, acct.id, app_id)
     for j in conn.execute("SELECT id FROM jobs WHERE status='queued'").fetchall():
         store.finish_job(conn, j["id"], "done", clock.iso())
     set_session(conn, acct.id, "ok")
@@ -276,8 +278,9 @@ REAL_INTEGRITY = nightly._integrity  # conftest подменяет сводку 
 
 def test_integrity_summary_reports_owner_once_per_episode(ctx, cfg, conn, clock, monkeypatch):
     monkeypatch.setattr(nightly, "_integrity", REAL_INTEGRITY)
-    acct = ready(conn, cfg, clock)                   # каталог версии без файлов
+    acct = ready(conn, cfg, clock, files=False)      # каталог версии без файлов
     set_session(conn, acct.id, "expired")            # Apple ни при чём: сводка идёт и без входа
+    people.claim_expired_mail(conn, acct.id, clock.iso())
     result = nightly.run(ctx.env, conn)
     assert result == (f"{nightly.NO_LOGIN} | Целостность: проблем 3: нет app.ipa — 1, нет icon.png — 1, "
                       "нет manifest.plist — 1")
@@ -289,6 +292,7 @@ def test_integrity_summary_reports_owner_once_per_episode(ctx, cfg, conn, clock,
     nightly.run(ctx.env, conn)
     assert ctx.sent == [nightly.INTEGRITY_SUBJECT]                         # тот же эпизод — без письма
     conn.execute("DELETE FROM versions")
+    conn.execute("DELETE FROM apps")
     (cfg.shelf_root(acct) / "123-1.0").rmdir()
     assert nightly.run(ctx.env, conn).endswith(" | Целостность: проблем нет")
     (cfg.archive / ("beef" + "0" * 28)).mkdir()                           # новый эпизод — новое письмо

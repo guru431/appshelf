@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from android_fakes import FakeHttp
-from appshelf.android import db, fdroid_index, fetch, links, net, sources
+from appshelf.android import db, fdroid, fdroid_index, fetch, links, net, sources
 from helpers import make_account, sign_in
 
 PKG = "org.example.app"
@@ -53,7 +53,8 @@ def test_direct_fdroid_link_respects_pinned_version_and_arm_build(monkeypatch, s
 
 
 def test_direct_fdroid_link_falls_back_to_archive(monkeypatch):
-    src = sources.Sources(FakeHttp(), sleep=lambda _: None, pause=0)
+    http = FakeHttp(raw={fdroid.API + PKG: (404, {}, b'{"error":"NOT_FOUND"}')})
+    src = sources.Sources(http, sleep=lambda _: None, pause=0)
     monkeypatch.setattr(src.fdroid_catalog, "apps", lambda wait: {})
     build = fdroid_index.Build("1", 42, "old.apk", "a" * 64, "b" * 64, ())
     app = fdroid_index.App(PKG, "Example", "", 42, (build,))

@@ -120,7 +120,7 @@ def test_deleting_apple_id_keeps_browser_signed_in_when_google_left(make_web, cf
     people.create_google(conn, petr.user_id, "sub-p", "petr@gmail.example", "Пётр", clock.iso())
     wb = make_web(cfg, conn)
     sign_in(wb.client, cfg, conn, clock, petr.user_id)
-    r = wb.client.post(f"/apple/{petr.id}/delete", follow_redirects=False)
+    r = wb.client.approve(f"/apple/{petr.id}/delete", follow_redirects=False)
     assert (r.status_code, r.headers["location"]) == (303, "/apple")
     assert people.get_account(conn, petr.id) is None and people.get_user(conn, petr.user_id) is not None
     assert wb.client.get("/apple").status_code == 200

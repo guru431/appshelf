@@ -257,7 +257,7 @@ def test_idle_upload_reserves_only_received_parts(cfg, conn, clock, acct, monkey
     with pytest.raises(uploads.UploadError) as full:
         manager.part(conn, row, 1, raw[4:8], hashlib.sha256(raw[4:8]).hexdigest(), clock.iso())
     assert full.value.status == 507
-    manager.cancel(conn, manager.get(conn, other["id"], member.user_id, theirs.id, clock.iso()))
+    manager.cancel(conn, manager.get(conn, other["id"], member.user_id, theirs.id, clock.iso()), clock.iso())
     assert manager.part(conn, row, 1, raw[4:8], hashlib.sha256(raw[4:8]).hexdigest(), clock.iso())["parts"].keys() == {"0", "1"}
 
 
@@ -358,7 +358,9 @@ def test_cancel_by_client_id_without_session(web, conn, acct):
     assert web.client.post(f"/android/uploads/cancel?person={acct.user_id}", json=cancel).json() == {"cancelled": True}
     assert not uploads.Uploads(web.app.state.worker.env.cfg).folder(item["id"]).exists()
     assert web.client.post(f"/android/uploads/cancel?person={acct.user_id}", json=cancel).json() == {"cancelled": True}
-    item = web.client.post("/android/uploads", json=payload(raw)).json()
+    assert web.client.post("/android/uploads", json=payload(raw)).status_code == 410
+    cancel = {"client_id": "b" * 32}
+    item = web.client.post("/android/uploads", json=payload(raw, client_id=cancel["client_id"])).json()
     post_part(web.client, "/android/uploads/" + item["id"], acct.user_id, 0, raw)
     done = web.client.post("/android/uploads/" + item["id"] + "/finish").json()
     assert web.client.post(f"/android/uploads/cancel?person={acct.user_id}", json=cancel).json() == {"job_id": done["job_id"]}

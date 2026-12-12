@@ -10,7 +10,7 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from .. import jobs, people, store, webauth
-from ..android import db as android_db, net, play
+from ..android import net, play
 from ..config import GB
 from .common import ACCT_COOKIE, WHO_COOKIE, WebCtx, back, relogin_query
 from .signin import label, login_page, submit
@@ -37,14 +37,15 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         return LAST_OWNER_ID if person.role == people.OWNER and last else ""
 
     def confirm(request: Request, a, error: str = "", status_code: int = 200, refused: bool = False):
-        with w.conn() as c:
+        with w.conn() as c, store.tx(c):
             size = store.shelf_size(c, a.id)
-            last = len(people.accounts_of(c, a.user_id)) == 1 and not people.google_of(c, a.user_id)
+            snapshot, last, _, _ = jobs.account_removal(c, a.user_id, aid=a.id)
         tail = " Это последний аккаунт участника: участник и его Android-полка тоже удалятся." if last else ""
         return w.page(request, "confirm.html", "apple", status_code,
                       question=f"Удалить полку {a.email} ({size / GB:.1f} ГБ)? Приложения, история и вход этого "
                                f"Apple ID на сервере удалятся.{tail}",
-                      action=f"/apple/{a.id}/delete", button="Удалить", cancel="/apple", error=error, refused=refused)
+                      action=f"/apple/{a.id}/delete", button="Удалить", cancel="/apple", error=error, refused=refused,
+                      hidden={"snapshot": snapshot})
 
     def signed_here(request: Request, uid: int):
         return next((u for u in request.state.users if u.id == uid), None)
@@ -66,6 +67,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         users, order = request.state.users, [u.id for u in request.state.users]
         with w.conn() as c:
             groups = [{"user": u, "rows": [{"a": a, "size": store.shelf_size(c, a.id),
+                                            "space": store.version_space(c.execute(
+                                                "SELECT role, size, pinned FROM versions WHERE account_id=?", (a.id,))),
                                             "relogin": relogin_query(a, "/apple")}
                                            for a in request.state.accounts if a.user_id == u.id],
                        "google": people.google_of(c, u.id)}
@@ -79,12 +82,17 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         with w.conn() as c:
             conflicts, digest = jobs.link_conflicts(c, keep.id, gone.id)
             keep_label, gone_label = label(c, keep), label(c, gone)
+            try:
+                space = jobs.link_space(w.cfg, c, keep.id, gone.id, disk_free=w.env.disk_free)
+            except (jobs.ArchiveUnavailable, OSError):
+                space = None
+                error = error or "Архив не прочитан полностью. Оценка места сейчас недоступна."
         return w.page(request, "confirm.html", "apple", status_code,
                       question=f"Связать {gone_label} с {keep_label}? Google-аккаунты и Android-полка {gone_label} "
                                f"перейдут к {keep_label}. Вход любым из этих аккаунтов откроет полки {keep_label}. "
                                "Связку не отменить; аккаунт, которым пользуются несколько человек, не связывайте.",
                       action="/apple/link", button="Связать", cancel="/apple", error=error, refused=refused,
-                      hidden={"a": keep.id, "b": gone.id, "conflicts": digest}, conflicts=conflicts)
+                      hidden={"a": keep.id, "b": gone.id, "conflicts": digest}, conflicts=conflicts, link_space=space)
 
     def link_pair(request: Request, a: int, b: int):
         """Оба — среди вошедших в этом браузере: так человек доказал, что владеет обоими. → (A, B, роли) или None."""
@@ -116,7 +124,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         keep, gone = (ua, ub) if roles[0] == a else (ub, ua)
         try:
             with w.conn() as c:
-                jobs.link_users(w.cfg, c, keep.id, gone.id, confirmed_conflicts=conflicts)
+                jobs.link_users(w.cfg, c, keep.id, gone.id, confirmed_conflicts=conflicts, disk_free=w.env.disk_free)
         except jobs.LinkConfirmationChanged:
             return link_page(request, keep, gone, "Список удаляемых версий изменился. Проверьте его и подтвердите заново", 409)
         except jobs.LinkRefused as e:  # у уходящего появился Apple ID, пока шёл запрос
@@ -135,12 +143,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         return g if g is not None and signed_here(request, g.user_id) is not None else None
 
     def google_confirm(request: Request, g, error: str = "", status_code: int = 200):
-        with w.conn() as c:
-            last = not people.has_apple(c, g.user_id) and len(people.google_of(c, g.user_id)) == 1
-            shelf = android_db.shelf_for_user(c, g.user_id)
-            apps = len(android_db.list_apps(c, shelf.id)) if shelf is not None else 0
-            used = c.execute("SELECT COUNT(*) FROM android_apps WHERE source='play' AND google_account_id=?",
-                             (g.id,)).fetchone()[0]
+        with w.conn() as c, store.tx(c):
+            snapshot, last, apps, used = jobs.account_removal(c, g.user_id, gid=g.id)
         person = signed_here(request, g.user_id)
         tail = (f" Это последний аккаунт участника «{person.name}»: участник и его Android-полка (приложений: "
                 f"{apps}) удалятся." if last else "")
@@ -148,7 +152,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
             tail += f" Приложений из Google Play этим аккаунтом: {used}; для их обновлений понадобится другой источник."
         return w.page(request, "confirm.html", "apple", status_code,
                       question=f"Удалить Google-аккаунт {g.email}? Входить им в панель станет нельзя.{tail}",
-                      action=f"/google/{g.id}/delete", button="Удалить", cancel="/apple", error=error)
+                      action=f"/google/{g.id}/delete", button="Удалить", cancel="/apple", error=error,
+                      hidden={"snapshot": snapshot})
 
     @app.get("/google/{gid}/delete", response_class=HTMLResponse)
     def google_delete_form(request: Request, gid: int):
@@ -158,13 +163,15 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         return google_confirm(request, g)
 
     @app.post("/google/{gid}/delete", response_class=HTMLResponse)
-    def google_delete(request: Request, gid: int):
+    def google_delete(request: Request, gid: int, snapshot: str = Form("")):
         g = own_google(request, gid)
         if g is None:
             return PlainTextResponse("not found", status_code=404)
         try:
             with w.conn() as c:
-                gone = jobs.remove_google(w.cfg, c, gid, g.user_id)
+                gone = jobs.remove_google(w.cfg, c, gid, g.user_id, snapshot=snapshot)
+        except jobs.RemovalChanged:
+            return google_confirm(request, g, "Последствия удаления изменились. Проверьте и подтвердите заново.", 409)
         except jobs.GoogleOwnershipChanged:
             return PlainTextResponse("not found", status_code=404)
         except jobs.ArchiveUnavailable:
@@ -265,7 +272,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         return confirm(request, a, why, refused=bool(why))
 
     @app.post("/apple/{aid}/delete", response_class=HTMLResponse)
-    def delete(request: Request, aid: int):
+    def delete(request: Request, aid: int, snapshot: str = Form("")):
         a = own(request, aid)
         if a is None:
             return PlainTextResponse("not found", status_code=404)
@@ -274,7 +281,9 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
             return confirm(request, a, why, 400, refused=True)
         try:
             with w.conn() as c:
-                jobs.remove_account(w.cfg, c, a)
+                jobs.remove_account(w.cfg, c, a, snapshot)
+        except jobs.RemovalChanged:
+            return confirm(request, a, "Последствия удаления изменились. Проверьте и подтвердите заново.", 409)
         except jobs.ArchiveUnavailable:
             return confirm(request, a, ARCHIVE_DOWN, 503)
         except jobs.AccountBusy:

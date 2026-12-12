@@ -11,6 +11,11 @@
 {% for v in app.versions %}{{ v.version_name }} ({{ v.version_code }}){{ ', ' if not loop.last }}{% endfor %}</li>{% endfor %}</ul>
 <p>Чтобы сохранить нужные APK, отмените связку и сначала скачайте их с уходящей полки.</p></div>
 {% endif %}
+{% if link_space %}
+<p>Нужно скопировать APK: {{ link_space.copied }} ({{ link_space.required | mb }} МБ).
+  Уже проверенных копий: {{ link_space.reused }}. Свободно {{ link_space.free | gb }} ГБ.
+  {% if not link_space.fits %}<strong>Места с учётом резерва сейчас недостаточно.</strong>{% endif %}</p>
+{% endif %}
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if refused %}<div class="bar"><a class="btn secondary" href="{{ cancel }}">Назад</a></div>
 {% else %}<form method="post" action="{{ post_url(action) }}">

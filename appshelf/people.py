@@ -172,7 +172,7 @@ def set_expired(c, aid: int, now: str) -> None:
 def claim_expired_mail(c, aid: int, now: str) -> bool:
     """Метка «письмо об истечении отправлено» на эпизод. True — поставили мы (пишут два процесса)."""
     with store.tx(c):
-        row = c.execute("SELECT expired_mail_sent FROM accounts WHERE id=?", (aid,)).fetchone()
+        row = c.execute("SELECT expired_mail_sent FROM accounts WHERE id=? AND session='expired'", (aid,)).fetchone()
         if row is None or row["expired_mail_sent"]:
             return False
         c.execute("UPDATE accounts SET expired_mail_sent=? WHERE id=?", (now, aid))
@@ -243,7 +243,7 @@ def set_proxy(c, gid: int, name: str) -> None:
 def claim_play_mail(c, gid: int, now: str) -> bool:
     """Метка «письмо об истечении подключения к Play отправлено» на эпизод, как claim_expired_mail."""
     with store.tx(c):
-        row = c.execute("SELECT play_mail_sent FROM google_accounts WHERE id=?", (gid,)).fetchone()
+        row = c.execute("SELECT play_mail_sent FROM google_accounts WHERE id=? AND play='expired'", (gid,)).fetchone()
         if row is None or row["play_mail_sent"]:
             return False
         c.execute("UPDATE google_accounts SET play_mail_sent=? WHERE id=?", (now, gid))

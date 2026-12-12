@@ -13,7 +13,7 @@
 <p id="browser-error" class="err" role="alert"></p>
 <div class="card" style="padding:0;overflow:hidden"><img id="fourpda-screen" width="1000" height="800" alt="Окно входа на 4PDA" style="display:block;width:100%;height:auto;cursor:pointer;touch-action:manipulation"></div>
 <label>Клавиатура для выбранного поля<input id="fourpda-keyboard" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ввод в выбранное поле 4PDA"></label>
-<div class="bar" id="fourpda-keys"><button type="button" class="secondary" data-key="Tab">Следующее поле</button><button type="button" class="secondary" data-key="Control+A">Выделить всё</button><button type="button" class="secondary" data-key="Backspace">⌫</button><button type="button" class="secondary" data-key="Enter">Ввод</button><button type="button" class="secondary" data-delta="-550">Вверх</button><button type="button" class="secondary" data-delta="550">Вниз</button></div>
+<div class="bar" id="fourpda-keys"><button type="button" class="secondary" data-key="Tab">Следующее поле</button><button type="button" class="secondary" data-key="Shift+Tab">Предыдущее поле</button><button type="button" class="secondary" data-key="Control+A">Выделить всё</button><button type="button" class="secondary" data-key="Backspace">⌫</button><button type="button" class="secondary" data-key="Enter">Ввод</button><button type="button" class="secondary" data-delta="-550">Вверх</button><button type="button" class="secondary" data-delta="550">Вниз</button></div>
 <div class="bar"><form id="fourpda-finish" method="post" action="{{ post_url('/fourpda/' ~ person.id ~ '/finish') }}"><input type="hidden" name="token" value="{{ token }}"><button>Подключить аккаунт</button></form>
 <form method="post" action="{{ post_url('/fourpda/' ~ person.id ~ '/cancel') }}"><input type="hidden" name="token" value="{{ token }}"><button class="secondary">Отмена</button></form></div>
 <script>
@@ -56,8 +56,8 @@
     keyboard.value = '';
   });
   keyboard.addEventListener('keydown', function (e) {
-    if (['Enter','Tab','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
-      e.preventDefault(); send({action:'key',key:e.key === 'Tab' && e.shiftKey ? 'Shift+Tab' : e.key});
+    if (['Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
+      e.preventDefault(); send({action:'key',key:e.key});
     } else if (e.ctrlKey && e.key.toLowerCase() === 'a') { e.preventDefault(); send({action:'key',key:'Control+A'}); }
   });
   document.getElementById('fourpda-keys').addEventListener('click', function (e) {

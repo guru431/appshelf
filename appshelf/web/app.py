@@ -214,7 +214,10 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
     def settings(request: Request):
         with w.conn() as c:
             digest = {u.id: notify.digest_enabled(c, u.id) for u in request.state.users}
-        return w.page(request, "settings.html", "settings", digest=digest)
+            delivery = {u.id: (store.get_state(c, notify.DIGEST_SENT + str(u.id)),
+                               store.get_state(c, notify.DIGEST_RESULT + str(u.id))) for u in request.state.users}
+        return w.page(request, "settings.html", "settings", digest=digest, delivery=delivery,
+                      next_digest=lambda last: (datetime.fromisoformat(last).date() + timedelta(days=7)).isoformat())
 
     @app.get("/help", response_class=HTMLResponse)
     def help_page(request: Request):
@@ -248,7 +251,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
 
     @app.get("/pwa/upload-worker.js")
     def apk_upload_worker():
-        return Response("importScripts('/pwa/apk-transfers.js?v=1');", media_type="application/javascript",
+        return Response("importScripts('/pwa/apk-transfers.js?v=2');", media_type="application/javascript",
                         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
 
     @app.get("/pwa/icon-{size:int}.png")
@@ -286,7 +289,9 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         apps, filters = filter_shelf(apps, request, fresh)
         return w.page(request, "catalog.html", "catalog", status_code, apps=apps, banners=banners, nightly=nightly,
                       busy=busy, statuses=statuses, fresh=fresh, waiting=waiting, status_url=f"/api/status?account={a.id}", **filters,
-                      public_url=lambda d, f: cfg.shelf_url(a, d, f), state_links=state_links, checkable=checkable)
+                      public_url=lambda d, f: cfg.shelf_url(a, d, f), state_links=state_links, checkable=checkable,
+                      pin_snapshot=store.pin_snapshot, filter_action="/", filter_target={"os": "apple", "account": a.id},
+                      page_url="/?" + urlencode({**dict(request.query_params), "os": "apple", "account": a.id}))
 
     @app.get("/", response_class=HTMLResponse)
     def catalog(request: Request, explicit: str = Query("", alias="os")):
@@ -349,11 +354,13 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         links = []
         for k, (lbl, kdir, _) in HISTORY_SORTS.items():
             ndir = ("asc" if dir == "desc" else "desc") if k == sort else kdir
-            links.append((lbl, "/history?" + urlencode({"q": q, "sort": k, "dir": ndir}),
+            links.append((lbl, "/history?" + urlencode({"q": q, "sort": k, "dir": ndir, "account": aid}),
                           ("↓" if dir == "desc" else "↑") if k == sort else ""))
         return w.page(request, "history.html", "history", rows=rows, q=q, refreshed=refreshed, busy=busy,
                       refreshing=refreshing, refresh_error=refresh_error, refresh_error_at=refresh_error_at,
-                      progress=progress_text(checking) if checking else "", sort=sort, dir=dir, sort_links=links)
+                      progress=progress_text(checking) if checking else "", sort=sort, dir=dir, sort_links=links,
+                      status_url=f"/api/status?account={aid}",
+                      page_url="/history?" + urlencode({"account": aid, "q": q, "sort": sort, "dir": dir}))
 
     def blocked_page(request: Request, q: str = "", status_code: int = 200, add_error: str = "", add_ref: str = "",
                      shown: str = ""):
@@ -366,9 +373,10 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             refreshing, _, _ = store.refresh_status(c, aid)
             busy = store.has_active_jobs(c, aid)
             progress, last = store.removed_progress(c, aid)
+            deferred = store.removed_retry_status(c, aid)
         # техническая ошибка в последней проверке и в идущей: до id, ещё не спрошенного заново, идущая не дошла;
         # спрошенный заново стал «есть» или «нет в аккаунте» — эти статусы сильнее
-        failed = {i for p in (last, progress) if p for i in p.get("failed", [])}
+        failed = set(deferred) | {i for p in (last, progress) if p for i in p.get("failed", [])}
         items = []
         for e in catalog:
             row = rows.get(e["id"])
@@ -382,7 +390,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
                           "catalog_name": e["name"], "aliases": " ".join(e.get("aliases", [])),
                           "version": row["version"] if row is not None else "",
                           "version_at": row["version_at"] if row is not None else "", "status": status,
-                          "published": e["id"] in published})
+                          "published": e["id"] in published, "deferred": deferred.get(e["id"], "")})
         counts = {s: sum(1 for i in items if i["status"] == s) for s in ("owned", "missing", "unknown", "failed")}
         # фильтр по состоянию; по умолчанию — что есть в аккаунте, если есть, иначе всё
         if shown not in BLOCKED_FILTERS:
@@ -401,7 +409,9 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
                       shown=shown, filters=filters,
                       checking=refreshing == "check_removed", busy=busy, add_error=add_error, add_ref=add_ref,
                       progress=progress_text(progress) if progress else "",
-                      last=last and {"at": last["at"], "text": counts_text(last)})
+                      last=last and {"at": last["at"], "text": counts_text(last)},
+                      status_url=f"/api/status?account={aid}",
+                      page_url="/blocked?" + urlencode({"account": aid, "q": q, "status": shown}))
 
     @app.get("/blocked", response_class=HTMLResponse)
     def blocked(request: Request, q: str = "", status: str = ""):
@@ -411,7 +421,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
     def blocked_check(request: Request):
         with w.conn() as c:
             store.enqueue_once(c, request.state.acct.id, "check_removed", None, now())
-        return done(request, "/blocked")
+        return done(request, f"/blocked?account={request.state.acct.id}")
 
     @app.post("/blocked/add", response_class=HTMLResponse)
     def add_by_link(request: Request, ref: str = Form("")):
@@ -429,7 +439,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         with w.conn() as c:
             store.enqueue_once(c, aid, "refresh_history", None, now())
             store.enqueue_once(c, aid, "check_removed", None, now())  # удалённые из App Store — по справочнику
-        return done(request, "/history")
+        return done(request, f"/history?account={aid}")
 
     @app.post("/apps/{app_id}/publish")
     def publish(request: Request, app_id: int, back_url: str = Form("", alias="back")):
@@ -468,28 +478,31 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             store.check_update(c, aid, app_id, now())
         return done(request)
 
-    def unpublish_page(request: Request, app_id: int):
+    def unpublish_page(request: Request, app_id: int, changed: bool = False):
         """Подтверждение «Снять с публикации»: удаляются все версии, и закреплённые тоже, — их список с размерами."""
+        aid = request.state.acct.id
         with w.conn() as c:
-            item = next((x for x in store.list_apps(c, request.state.acct.id) if x.app_id == app_id), None)
+            item, rows = store.app_removal(c, aid, app_id)
         if item is None:
             return gone(request)
         roles = {"current": "текущая", "previous": "предыдущая", "kept": "сохранённая"}
         versions = [{"name": v["version"], "size": v["size"],
                      "notes": [roles[v["role"]]] + (["закреплена"] if v["pinned"] else [])}
-                    for v in (item.current, item.previous, item.kept) if v is not None]
-        return w.page(request, "confirm.html", "catalog",
-                      question=f"Снять с публикации «{item.name}»? Файлы IPA и ссылки установки всех версий удалятся, "
-                               "включая закреплённые." if versions else f"Снять с публикации «{item.name}»?",
+                    for v in rows]
+        name = item["name"]
+        return w.page(request, "confirm.html", "catalog", 409 if changed else 200,
+                      error="Публикация изменилась. Проверьте версии и подтвердите снятие заново." if changed else "",
+                      question=f"Снять с публикации «{name}»? Файлы IPA и ссылки установки всех версий удалятся, "
+                               "включая закреплённые." if versions else f"Снять с публикации «{name}»?",
                       versions=versions, action=f"/apps/{app_id}/unpublish", button="Снять с публикации",
-                      cancel=APPLE_HOME, hidden={"confirm": "1"})
+                      cancel=APPLE_HOME, hidden={"confirm": "1", "snapshot": store.removal_snapshot(aid, app_id, item, rows)})
 
     @app.get("/apps/{app_id}/unpublish", response_class=HTMLResponse)
     def confirm_unpublish(request: Request, app_id: int):
         return unpublish_page(request, app_id)
 
     @app.post("/apps/{app_id}/unpublish", response_class=HTMLResponse)
-    def unpublish(request: Request, app_id: int, confirm: str = Form("")):
+    def unpublish(request: Request, app_id: int, confirm: str = Form(""), snapshot: str = Form("")):
         if confirm != "1":  # форма открытой до подтверждения страницы — сначала вопрос
             return unpublish_page(request, app_id)
         a = request.state.acct
@@ -497,7 +510,8 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             if not store.has_app(c, a.id, app_id):
                 return gone(request)
             try:
-                jobs.unpublish(cfg, c, a, app_id)
+                if not jobs.unpublish(cfg, c, a, app_id, snapshot):
+                    return unpublish_page(request, app_id, changed=True)
             except jobs.ArchiveUnavailable:
                 return catalog_page(request, 503, UNPUBLISH_ARCHIVE_DOWN)
             except jobs.AccountBusy:  # общий замок скачивания держит чужая загрузка IPA или APK
@@ -522,13 +536,39 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
                 return catalog_page(request, 503, SHELF_BUSY)
         return done(request)
 
+    def change_pin(request, app_id, version_id, snapshot, confirm, *, unpin):
+        action, fn, label = (("unpin", jobs.unpin_version, "Снять закрепление") if unpin
+                             else ("pin", jobs.pin_version, "Закрепить"))
+
+        def verify():
+            aid = request.state.acct.id
+            with w.conn() as c:
+                row = store._version_row(c, aid, app_id, version_id)
+                pinned = store.pinned_versions(c, aid, app_id)
+            if row is None:
+                return gone(request, "Версия не найдена: её уже удалили или заменили.")
+            current = store.pin_snapshot(row, pinned)
+            versions = [{"name": v["version"], "size": v["size"], "notes": ["файл IPA будет удалён"]}
+                        for v in store.pin_drops(row, pinned, unpin=unpin)]
+            changed = current != snapshot
+            return w.page(request, "confirm.html", "catalog", 409 if changed else 200,
+                          question=f"{label} версию {row['version']}?", button=label, versions=versions,
+                          error="Версия или закрепление изменились. Подтвердите действие заново." if changed else "",
+                          action=f"/apps/{app_id}/versions/{version_id}/{action}", cancel=APPLE_HOME,
+                          hidden={"snapshot": current, "confirm": "1"})
+
+        return change_version(request, app_id, version_id,
+                              lambda cfg, c, a, app_id, vid: fn(cfg, c, a, app_id, vid, snapshot,
+                                                                  confirm_drop=confirm == "1"),
+                              missing=verify)
+
     @app.post("/apps/{app_id}/versions/{version_id}/pin", response_class=HTMLResponse)
-    def pin(request: Request, app_id: int, version_id: int):
-        return change_version(request, app_id, version_id, jobs.pin_version)
+    def pin(request: Request, app_id: int, version_id: int, snapshot: str = Form(""), confirm: str = Form("")):
+        return change_pin(request, app_id, version_id, snapshot, confirm, unpin=False)
 
     @app.post("/apps/{app_id}/versions/{version_id}/unpin", response_class=HTMLResponse)
-    def unpin(request: Request, app_id: int, version_id: int):
-        return change_version(request, app_id, version_id, jobs.unpin_version)
+    def unpin(request: Request, app_id: int, version_id: int, snapshot: str = Form(""), confirm: str = Form("")):
+        return change_pin(request, app_id, version_id, snapshot, confirm, unpin=True)
 
     def remove_page(request: Request, app_id: int, version_id: int, changed: bool = False):
         """Подтверждение удаления старой версии. changed — подтверждали другой снимок (версию закрепили или заменили
@@ -568,6 +608,9 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             status = {"busy": store.has_active_jobs(c, aid), "session": request.state.acct.session,
                       "apps": {str(x.app_id): x.status for x in store.list_apps(c, aid)}}
             progress, _ = store.removed_progress(c, aid)  # только активной полки: чужие Apple ID не видны
+            refreshing = store.refresh_status(c, aid)[0]
+            if refreshing:
+                status["refreshing"] = refreshing
         if progress:
             status["progress"] = {**{k: progress[k] for k in ("done", "total", "added", "missing", "errors")},
                                   "text": progress_text(progress)}

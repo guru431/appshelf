@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 import sys
 from math import ceil
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
@@ -434,11 +434,18 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
 
     @app.get("/acct/{aid}")
     def switch_shelf(request: Request, aid: int, back_url: str = Query("", alias="back")):
-        resp = back(back_to(request, back_url))
+        target = back_to(request, back_url)
         # GET с cookie приходит и по ссылке с чужого сайта — такая полку не переключает (Sec-Fetch-Site ставит браузер)
         if request.headers.get("sec-fetch-site") != "cross-site" and any(a.id == aid for a in request.state.accounts):
+            parts = urlsplit(target)
+            parameters = parse_qsl(parts.query, keep_blank_values=True)
+            if any(name == "account" for name, _ in parameters):
+                parameters = [(name, value) for name, value in parameters if name != "account"]
+                target = parts._replace(query=urlencode([*parameters, ("account", aid)])).geturl()
+            resp = back(target)
             w.set_cookie(resp, ACCT_COOKIE, str(aid), webauth.COOKIE_AGE)
-        return resp
+            return resp
+        return back(target)
 
     @app.get("/who/{uid}")
     def switch_who(request: Request, uid: int, back_url: str = Query("", alias="back")):

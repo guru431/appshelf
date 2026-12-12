@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import sys
@@ -32,7 +33,6 @@ LOW_SPACE_SUBJECT = f"appshelf: мало места на {notify.HOST}"
 REMOVE_LOCK_WAIT = 10.0  # идёт вызов ipatool этого Apple ID — ждём, как вход; скачивание отсекает проверка заданий
 NOT_PURCHASED = "этого приложения нет в покупках Apple ID — проверьте ссылку или ID"
 ACCOUNT_GONE = "Apple ID удалён"
-FAILED_MAX = 50          # id с технической ошибкой в ходе проверки справочника — не больше
 INTERACTIVE_BATCH = 8   # после восьми действий — один шаг фоновой проверки, чтобы она тоже продвигалась
 DELETED_HOME = ".deleted-"  # accounts/.deleted-<id> — HOME удаляемого Apple ID (_remove, Worker.recover)
 # state: надгробие Apple ID, удалённого этой базой (id не повторяются — AUTOINCREMENT): его HOME, появившийся после
@@ -158,10 +158,13 @@ def app_failed(c, aid: int, app_id: int, e: Exception, now: str) -> None:
 def mark_expired(env: Env, c, acct) -> None:
     """Токен Apple ID истёк: его задания ждут входа. Письмо — только владельцу о его Apple ID, одно на эпизод;
     участники видят баннер в панели и раздел «Требует входа» еженедельного письма (nightly.digests)."""
-    now = env.now()
-    people.set_expired(c, acct.id, now)
+    people.set_expired(c, acct.id, env.now())
+    mail_expired(env, c, acct)
+
+
+def mail_expired(env: Env, c, acct) -> None:
     if people.is_owner_account(c, acct):
-        notify.once_for(lambda: people.claim_expired_mail(c, acct.id, now),
+        notify.once_for(lambda: people.claim_expired_mail(c, acct.id, env.now()),
                         lambda: people.release_expired_mail(c, acct.id), EXPIRED_SUBJECT,
                         f"Токен App Store для {acct.email} истёк: публикация и ночная проверка этого Apple ID стоят, "
                         f"задания ждут.\nВойти: {env.cfg.public_base}/apple\n", env.send, env.cfg.mail_to)
@@ -218,7 +221,8 @@ def fetch_version(env: Env, c, acct, app_id: int, work_root: Path) -> str:
                 store.fill_names(c, acct.id, app_id, info.title, info.bundle_id)  # добавленное по ссылке — с именем
             store.set_downloaded(c, acct.id, app_id, info.version, env.now())
             cur = store.current_version(c, acct.id, app_id)
-            if cur is not None and cur["external_version_id"] == info.external_version_id:
+            repair = cur is not None and cur["external_version_id"] == info.external_version_id
+            if repair and ipa_complete(cfg, acct, cur):
                 notify.reset(c, notify.LOW_SPACE_KEY)  # архиву не нужна ещё одна копия
                 store.set_app_status(c, acct.id, app_id, "ok")
                 return "same"
@@ -243,31 +247,43 @@ def fetch_version(env: Env, c, acct, app_id: int, work_root: Path) -> str:
                     f.chmod(0o644)  # UMask служб 0077, а файлы отдаёт Apache (www-data)
                 partial.chmod(0o755)
                 os.replace(partial, final)
-                store.add_version(c, acct.id, root, app_id, store.NewVersion(
+                version = store.NewVersion(
                     version=info.version, build=info.build, external_version_id=info.external_version_id,
                     min_ios=info.min_ios, device_family=info.device_family, size=size, dir=name,
-                    built=info.built, sha256=digest), env.now())
+                    built=info.built, sha256=digest)
+                if repair:
+                    store.repair_version(c, acct.id, root, app_id, cur, version)
+                else:
+                    store.add_version(c, acct.id, root, app_id, version, env.now())
             except BaseException:
                 # обрыв шары, ENOSPC, «database is locked», сняли с публикации (AppGone): строки версии нет, а
                 # .partial с частью IPA или каталог без строки потом не убрал бы никто
                 shutil.rmtree(partial, ignore_errors=True)
                 shutil.rmtree(final, ignore_errors=True)
                 raise
-            return "updated"
+            return "same" if repair else "updated"
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
 
-def unpublish(cfg: Config, c, acct, app_id: int) -> None:
+def ipa_complete(cfg, acct, version) -> bool:
+    root = cfg.shelf_root(acct) / version["dir"]
+    app = root / "app.ipa"
+    return (app.is_file() and app.stat().st_size == version["size"]
+            and all((root / name).is_file() and (root / name).stat().st_size > 0
+                    for name in ("icon.png", "manifest.plist")))
+
+
+def unpublish(cfg: Config, c, acct, app_id: int, snapshot: str | None = None) -> bool:
     """Снять с публикации. Архив недоступен — ArchiveUnavailable и ничего не тронуто: файлы остались бы на шаре без
     строк, и удалить их из панели было бы нечем. Добавленное по ссылке, лицензию на которое Apple не подтвердил,
     уходит и из «Покупок»."""
     with shelf_change(cfg, c, acct) as fresh:
-        if fresh is None:
-            return
-        store.unpublish(c, fresh.id, cfg.shelf_root(fresh), app_id)
+        if fresh is None or not store.unpublish(c, fresh.id, cfg.shelf_root(fresh), app_id, snapshot):
+            return False
         if stub(c, fresh.id, app_id):
             store.drop_purchase(c, fresh.id, app_id)
+        return True
 
 
 @contextmanager
@@ -281,14 +297,18 @@ def shelf_change(cfg: Config, c, acct):
         raise AccountBusy(acct.email) from e
 
 
-def pin_version(cfg: Config, c, acct, app_id: int, version_id: int) -> bool:
+def pin_version(cfg: Config, c, acct, app_id: int, version_id: int, snapshot: str | None = None,
+                *, confirm_drop: bool = False) -> bool:
     with shelf_change(cfg, c, acct) as fresh:
-        return fresh is not None and store.pin_version(c, fresh.id, cfg.shelf_root(fresh), app_id, version_id)
+        return fresh is not None and store.pin_version(c, fresh.id, cfg.shelf_root(fresh), app_id, version_id, snapshot,
+                                                        confirm_drop=confirm_drop)
 
 
-def unpin_version(cfg: Config, c, acct, app_id: int, version_id: int) -> bool:
+def unpin_version(cfg: Config, c, acct, app_id: int, version_id: int, snapshot: str | None = None,
+                  *, confirm_drop: bool = False) -> bool:
     with shelf_change(cfg, c, acct) as fresh:
-        return fresh is not None and store.unpin_version(c, fresh.id, cfg.shelf_root(fresh), app_id, version_id)
+        return fresh is not None and store.unpin_version(c, fresh.id, cfg.shelf_root(fresh), app_id, version_id, snapshot,
+                                                          confirm_drop=confirm_drop)
 
 
 def remove_version(cfg: Config, c, acct, app_id: int, version_id: int, snapshot: str) -> bool:
@@ -297,16 +317,43 @@ def remove_version(cfg: Config, c, acct, app_id: int, version_id: int, snapshot:
                                                          version_id, snapshot)
 
 
-def remove_account(cfg: Config, c, acct) -> None:
+class RemovalChanged(Exception):
+    """Последствия удаления изменились после показа подтверждения."""
+
+
+def account_removal(c, uid: int, *, aid: int | None = None, gid: int | None = None):
+    apple = [a.id for a in people.accounts_of(c, uid)]
+    google = [g.id for g in people.google_of(c, uid)]
+    last = len(apple) + len(google) == 1
+    shelf = android_db.shelf_for_user(c, uid)
+    apps, versions = [], []
+    if last and shelf is not None:
+        apps = sorted(r[0] for r in c.execute("SELECT package FROM android_apps WHERE shelf_id=?", (shelf.id,)))
+        versions = sorted(store.version_snapshot(r) for r in c.execute(
+            "SELECT * FROM android_versions WHERE shelf_id=?", (shelf.id,)))
+    use = sorted(tuple(r) for r in c.execute(
+        "SELECT shelf_id, package FROM android_apps WHERE source='play' AND google_account_id=?", (gid,))) if gid else []
+    ipa_versions = sorted(store.version_snapshot(r) for r in c.execute(
+        "SELECT * FROM versions WHERE account_id=?", (aid,))) if aid else []
+    value = store.snapshot([uid, aid, gid, sorted(apple), sorted(google), shelf.id if shelf else None,
+                            apps, versions, use, ipa_versions])
+    return value, last, len(apps), len(use)
+
+
+def remove_account(cfg: Config, c, acct, snapshot: str | None = None) -> None:
     """Apple ID целиком: строки полки, каталог в архиве, HOME ipatool (учётка и cookies). Был последним у
     человека — удаляется и человек. Архив недоступен — ArchiveUnavailable и ничего не удалено: IPA с данными
     покупателя не должен остаться без хозяина. Идёт задание или вызов ipatool этого Apple ID — AccountBusy.
     Последний Apple ID владельца — LastOwnerAccount: проверка здесь, под транзакцией, — два удаления разных его
     полок в один момент оба видели бы «не последний»."""
     def last_owner_id():
+        fresh = people.get_account(c, acct.id)
         last = [a.id for a in people.accounts_of(c, acct.user_id)] == [acct.id]
         if last and people.is_owner_account(c, acct):
             raise LastOwnerAccount(acct.email)
+        if snapshot is not None and (fresh is None or fresh.user_id != acct.user_id
+                                     or account_removal(c, acct.user_id, aid=acct.id)[0] != snapshot):
+            raise RemovalChanged()
 
     _remove(cfg, c, [acct], last_owner_id)
 
@@ -456,7 +503,7 @@ def google_guard(cfg: Config, c, gid: int, user_id: int | None):
         yield google
 
 
-def remove_google(cfg: Config, c, gid: int, user_id: int | None = None) -> bool:
+def remove_google(cfg: Config, c, gid: int, user_id: int | None = None, *, snapshot: str | None = None) -> bool:
     """Google-аккаунт; был последним аккаунтом участника — уходят и участник, и его Android-полка (True). Полка
     уходит — под замком скачивания, как rotate_shelf: store_apk не пишет в удаляемый каталог; не дождались или у
     полки либо аккаунта (включая публичную полку) идёт задание — AccountBusy. Архив недоступен при удалении личной
@@ -472,6 +519,8 @@ def remove_google(cfg: Config, c, gid: int, user_id: int | None = None) -> bool:
         if android_db.shelf_for_user(c, g.user_id) is not None:
             _archive(cfg)
         with store.tx(c):
+            if snapshot is not None and account_removal(c, g.user_id, gid=gid)[0] != snapshot:
+                raise RemovalChanged()
             if _google_running(c, gid):
                 raise AccountBusy(g.email)
             _google_apps_gone(c, gid)
@@ -522,11 +571,35 @@ def link_conflicts(c, keep_uid: int, gone_uid: int) -> tuple[list[dict], str]:
     return rows, digest
 
 
+def link_space(cfg, c, keep_uid: int, gone_uid: int, *, disk_free=None) -> dict | None:
+    src, dst = android_db.shelf_for_user(c, gone_uid), android_db.shelf_for_user(c, keep_uid)
+    if src is None or dst is None:
+        return None
+    root = _archive(cfg)
+    versions = c.execute("""SELECT v.* FROM android_versions v JOIN android_apps a
+        ON a.shelf_id=v.shelf_id AND a.package=v.package
+        WHERE v.shelf_id=? AND NOT EXISTS (
+            SELECT 1 FROM android_apps b WHERE b.shelf_id=? AND b.package=v.package)""",
+                         (src.id, dst.id)).fetchall()
+    copied = reuse = required = 0
+    for version in versions:
+        source, _, existing = _link_destination(c, root / src.shelf, root / dst.shelf, dst.id, version)
+        if existing:
+            reuse += 1
+        else:
+            copied += 1
+            required += version["size"] + (source / "icon.png").stat().st_size
+    available = disk_free(root) if disk_free is not None else shutil.disk_usage(root).free
+    return {"copied": copied, "reused": reuse, "required": required, "free": available,
+            "fits": not required or available - required >= RESERVE}
+
+
 class LinkConfirmationChanged(Exception):
     pass
 
 
-def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_conflicts: str | None = None) -> None:
+def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_conflicts: str | None = None,
+               disk_free=None) -> None:
     """«Связать» (spec 2026-10-28 §5): Google-аккаунты и Android-полка уходящего — остающемуся; уходящий удаляется
     вместе со своими запасными ссылками входа. Под замком скачивания — store_apk не пишет в полки посреди переноса
     (не дождались — AccountBusy); строки — одной транзакцией. Каталоги версий копируются до COMMIT,
@@ -545,7 +618,7 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
                     if c.execute("SELECT 1 FROM android_uploads WHERE user_id IN (?,?) AND job_id IS NULL LIMIT 1",
                                  (keep_uid, gone_uid)).fetchone():
                         raise AccountBusy("загрузка APK: завершите или отмените передачу перед связыванием")
-                    drop = _link(cfg, c, keep_uid, gone_uid, moved, copied)
+                    drop = _link(cfg, c, keep_uid, gone_uid, moved, copied, disk_free=disk_free)
             except BaseException:
                 for folder in copied:
                     store.rmtree_logged(folder, "копия APK при связывании")
@@ -562,7 +635,8 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
         raise AccountBusy(f"участник №{gone_uid}") from e
 
 
-def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: list[Path]) -> android_db.Shelf | None:
+def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: list[Path],
+          *, disk_free=None) -> android_db.Shelf | None:
     """Строки связки — в транзакции link_users. → полка уходящего, если её каталоги надо удалить после COMMIT."""
     if people.get_user(c, keep_uid) is None or people.get_user(c, gone_uid) is None:
         raise LinkRefused("участника уже нет")
@@ -581,6 +655,9 @@ def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: lis
     if src is not None and dst is None:  # у остающегося полки нет — полка переходит целиком, каталог на месте
         c.execute("UPDATE android_shelves SET user_id=? WHERE id=?", (keep_uid, src.id))
     elif src is not None:
+        space = link_space(cfg, c, keep_uid, gone_uid, disk_free=disk_free)
+        if space is not None and not space["fits"]:
+            raise LinkRefused("На архивном томе не хватает места для копирования APK с учётом резерва")
         _merge_shelves(cfg, c, src, dst, copied)
         android_db.delete_shelf(c, src.id)  # остались совпавшие пакеты и задания — их строки прочь
         drop = src
@@ -602,7 +679,7 @@ def _merge_shelves(cfg: Config, c, src, dst, copied: list[Path]) -> None:
         c.execute("UPDATE android_apps SET shelf_id=? WHERE shelf_id=? AND package=?", (dst.id, src.id, pkg))
         # решения о подписи, метка обновления и «Что нового» — вместе с пакетом
         for key in (android_db._rejected_key, android_db.pending_mail_key, android_db.updated_key,
-                    android_db._whats_new_key):
+                    android_db._whats_new_key, android_db._pending_source_key):
             # у dst карточки этого пакета нет; забытая строка прежних версий кода не должна сорвать связку
             c.execute("UPDATE OR REPLACE state SET key=? WHERE key=?", (key(dst.id, pkg), key(src.id, pkg)))
         for v in c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=?",
@@ -613,20 +690,13 @@ def _merge_shelves(cfg: Config, c, src, dst, copied: list[Path]) -> None:
               f"AND package NOT IN ({','.join('?' * len(theirs))})", (dst.id, src.id, *theirs))
 
 
-def _copy_link_version(c, src_root: Path, dst_root: Path, shelf_id: int, v, copied: list[Path]) -> str:
+def _link_destination(c, src_root: Path, dst_root: Path, shelf_id: int, v):
     name = v["dir"]
     if not android_db.ANDROID_DIR_RE.fullmatch(name):
         raise ArchiveUnavailable("некорректный каталог версии Android-полки")
     source = src_root / name
     # With a legacy interrupted move the source may already be gone. A destination copy
     # belongs to this version only if it matches the stored size and digest.
-    apk_name = android_db.apk_name(v["package"], v["version_name"])
-
-    def valid(folder: Path) -> bool:
-        file = folder / apk_name
-        return (file.is_file() and (folder / "icon.png").is_file()
-                and file.stat().st_size == v["size"] and ipa.sha256(file) == v["sha256"])
-
     taken = {r[0] for r in c.execute("SELECT dir FROM android_versions WHERE shelf_id=?", (shelf_id,))}
     target = dst_root / name
     if name in taken or target.exists() or not source.is_dir():
@@ -636,12 +706,19 @@ def _copy_link_version(c, src_root: Path, dst_root: Path, shelf_id: int, v, copi
         candidates.extend(p for p in sorted(dst_root.glob(f"{base}*"))
                           if p != target and re.fullmatch(re.escape(base) + suffix, p.name))
         for candidate in candidates:
-            if candidate.name not in taken and valid(candidate):
-                return candidate.name
+            if candidate.name not in taken and android_fetch._matches_version(candidate, v):
+                return source, candidate, True
         if not source.is_dir():
             raise ArchiveUnavailable("версия на исходной Android-полке отсутствует, проверенной копии нет")
         target = dst_root / android_db.version_dir(c, shelf_id, dst_root, v["package"], v["version_code"],
                                                     pending=v["role"] == "pending")
+    return source, target, False
+
+
+def _copy_link_version(c, src_root: Path, dst_root: Path, shelf_id: int, v, copied: list[Path]) -> str:
+    source, target, existing = _link_destination(c, src_root, dst_root, shelf_id, v)
+    if existing:
+        return target.name
     dst_root.mkdir(exist_ok=True)
     dst_root.chmod(0o711)
     partial = dst_root / f".link-{v['id']}.partial"
@@ -649,7 +726,7 @@ def _copy_link_version(c, src_root: Path, dst_root: Path, shelf_id: int, v, copi
         shutil.rmtree(partial)
     try:
         shutil.copytree(source, partial)
-        if not valid(partial):
+        if not android_fetch._matches_version(partial, v):
             raise ArchiveUnavailable("копия APK при связывании не совпала со снимком версии")
         os.replace(partial, target)
         copied.append(target)
@@ -708,7 +785,7 @@ def _move_files(cfg: Config, c, acct) -> people.Account:
                 os.replace(d, target)
         src.rmdir()  # непустой или недоступный корень — перенос всё ещё не завершён
     for m in dst.glob("*/manifest.plist"):
-        _relink(m, f"{cfg.public_base}/d/{old}/", f"{cfg.public_base}/d/{new}/")
+        _relink(m, f"{cfg.public_base}/d/{new}/{m.parent.name}")
     people.set_shelf(c, acct.id, new)
     return people.get_account(c, acct.id)
 
@@ -745,12 +822,22 @@ def _finish_move(cfg: Config, c, acct):
         raise ArchiveUnavailable(f"перенос каталога полки не завершён: {store.fs_error(e)}") from e
 
 
-def _relink(manifest: Path, old: str, new: str) -> None:
-    data = manifest.read_bytes()
-    fixed = data.replace(old.encode(), new.encode())
-    if fixed != data:  # Apache может отдавать manifest прямо сейчас — подмена целиком
+def _relink(manifest: Path, base: str) -> None:
+    names = {"software-package": "app.ipa", "display-image": "icon.png"}
+    try:
+        doc = plistlib.loads(manifest.read_bytes())
+        assets = doc["items"][0]["assets"]
+        if not names.keys() <= {a["kind"] for a in assets}:
+            raise ValueError("assets")
+    except (ValueError, KeyError, TypeError, IndexError, plistlib.InvalidFileException):
+        raise ArchiveUnavailable("некорректный манифест версии; перенос полки не завершён") from None
+    before = [a.get("url") for a in assets]
+    for asset in assets:
+        if asset["kind"] in names:
+            asset["url"] = f"{base}/{names[asset['kind']]}"
+    if before != [a.get("url") for a in assets]:
         tmp = manifest.with_name(".manifest.plist.tmp")
-        tmp.write_bytes(fixed)
+        tmp.write_bytes(plistlib.dumps(doc))
         tmp.chmod(0o644)
         os.replace(tmp, manifest)
 
@@ -785,7 +872,7 @@ def merge_progress(prev: dict | None, cur: dict) -> dict:
         base = prev["done"] - prev["errors"]
         cur = {**cur, "done": base + cur["done"], "total": base + cur["total"],
                "added": prev["added"] + cur["added"], "missing": prev["missing"] + cur["missing"]}
-    return {**cur, "failed": cur["failed"][:FAILED_MAX]}
+    return cur
 
 
 class Worker:
@@ -980,7 +1067,8 @@ class Worker:
             else:
                 store.set_app_status(c, acct.id, app_id, "downloading")
                 cur = store.current_version(c, acct.id, app_id)
-                if cur is not None and env.tools(acct).latest_version_id(app_id) == cur["external_version_id"]:
+                if (cur is not None and removed.checked_latest(env.tools(acct), app_id) == cur["external_version_id"]
+                        and ipa_complete(env.cfg, acct, cur)):
                     store.set_app_status(c, acct.id, app_id, "ok")  # «Повторить» при той же версии — IPA не качаем
                     result = "same"
                 else:
@@ -1002,6 +1090,7 @@ class Worker:
         except Exception as e:  # ошибка задания — текст у карточки
             if isinstance(e, LowSpace):
                 low_space(env, c, e)
-            store.finish_job(c, job["id"], "error", env.now(), describe(e))
-            if app_id is not None:
-                app_failed(c, acct.id, app_id, e, env.now())
+            with store.tx(c):
+                store.finish_job(c, job["id"], "error", env.now(), describe(e))
+                if app_id is not None:
+                    app_failed(c, acct.id, app_id, e, env.now())

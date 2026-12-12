@@ -17,11 +17,15 @@
 <h2>Письма</h2>
 <div class="card">
 <p class="hint">Раз в неделю — письмо о новых версиях на ваших полках и об истёкшем входе в аккаунты; если писать не о чем,
-  письма нет.</p>
+  письма нет. Владелец получает сводку по адресу рассылки сервера. Если адрес пуст, сводка владельцу не отправляется.</p>
 {% for u in users %}{% set on = digest.get(u.id, True) %}
 <form method="post" action="/settings/digest" class="bar"><input type="hidden" name="user" value="{{ u.id }}"><input type="hidden" name="on" value="{{ 0 if on else 1 }}">
   <span>{% if users | length > 1 %}{{ u.name }}: {% endif %}{{ 'включено' if on else 'отключено' }}</span>
   <button class="secondary">{{ 'Отключить' if on else 'Включить' }}</button></form>
+  {% set last, result = delivery[u.id] %}
+  {% if on %}<p class="meta">{% if last %}Последнее письмо передано {{ last[:16] | replace('T', ' ') }} UTC.
+    Следующая возможная отправка с {{ next_digest(last) }} UTC.
+    {% else %}Письма ещё не отправлялись.{% endif %}{% if result %} Последняя проверка рассылки — {{ result }}.{% endif %}</p>{% endif %}
 {% endfor %}
 </div>
 <h2>Справка</h2>

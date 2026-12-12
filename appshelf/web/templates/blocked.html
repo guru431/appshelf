@@ -3,7 +3,7 @@
 <p>Удалённые из App Store приложения (банки и их клоны, VK, МАКС…): Apple их не показывает в истории покупок,
 но то, что есть у вашего Apple ID, скачивается. Не удавшуюся проверку повторит следующая.</p>
 <nav class="sortbar" aria-label="Состояние в аккаунте">
-  {%- for value, label, n in filters %}<a href="/blocked?{{ {'status': value, 'q': q} | urlencode }}"
+  {%- for value, label, n in filters %}<a href="/blocked?{{ {'status': value, 'q': q, 'account': acct.id} | urlencode }}"
     {%- if shown == value %} class="on" aria-current="true"{% endif %}>{{ label }} · {{ n }}</a>{% endfor %}
 </nav>
 <form method="post" action="{{ post_url('/blocked/check') }}" class="bar">
@@ -14,6 +14,7 @@
     всё заново — ночная проверка, раз в неделю{% endif %}</span>{% endif %}
 </form>
 <form method="get" action="/blocked" class="search"><input type="hidden" name="status" value="{{ shown }}">
+  <input type="hidden" name="account" value="{{ acct.id }}">
   <input type="search" name="q" value="{{ q }}" placeholder="Поиск: сбер, vk, max, тинькофф…" aria-label="Поиск по справочнику"></form>
 <div class="card list">
 {% for i in items %}
@@ -22,13 +23,13 @@
     'missing': 'нет в аккаунте', 'unknown': 'не проверено', 'failed': 'ошибка проверки'}[i.status] }}</span>{% endif %}<div class="meta">
     {%- if i.version %}{{ i.version }}{% if i.version_at %} · проверено {{ i.version_at[8:10] }}.{{ i.version_at[5:7] }}{% endif %} · {% endif -%}
     {%- if i.name != i.catalog_name %}{{ i.catalog_name }} · {% endif -%}
-    ID {{ i.id }}</div></div>
+    ID {{ i.id }}{% if i.deferred %} · {{ i.deferred }}{% endif %}</div></div>
   {% if i.status == 'owned' %}<div class="act">{% if i.published %}<span class="meta done">в каталоге</span>{% else %}
     <form method="post" action="{{ post_url('/apps/' ~ i.id ~ '/publish') }}"><input type="hidden" name="back" value="{{ here }}"><button class="sm tint">Опубликовать</button></form>{% endif %}</div>{% endif %}
 </div>
 {% else %}
 <div class="row hint">{% if q %}Ничего не найдено{% elif shown == 'owned' %}В аккаунте пока ничего не найдено{% else %}Здесь пусто{% endif %}
-  {%- if shown != 'all' %} · <a href="/blocked?{{ {'status': 'all', 'q': q} | urlencode }}">показать все</a>{% endif %}</div>
+  {%- if shown != 'all' %} · <a href="/blocked?{{ {'status': 'all', 'q': q, 'account': acct.id} | urlencode }}">показать все</a>{% endif %}</div>
 {% endfor %}
 </div>
 <form method="post" action="{{ post_url('/blocked/add') }}">

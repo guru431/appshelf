@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from appshelf import cli, jobs, people, store
+from appshelf import cli, ipa, jobs, people, store
 from helpers import TOKEN
 
 
@@ -72,7 +72,8 @@ def test_rotate_token_failure_tells_to_repeat(monkeypatch, tmp_path, capsys):
     aid = people.create_account(c, uid, "petr@example", {}, "", "2026-10-08T00:00:00+00:00")
     old = people.get_account(c, aid).shelf
     (tmp_path / "data" / "pub" / old / "7-1.0").mkdir(parents=True)
-    (tmp_path / "data" / "pub" / old / "7-1.0" / "manifest.plist").write_bytes(b"/d/" + old.encode() + b"/")
+    (tmp_path / "data" / "pub" / old / "7-1.0" / "manifest.plist").write_bytes(ipa.manifest(
+        "https://previous.example/app.ipa", "https://previous.example/icon.png", "org.example.app", "1.0", "Test"))
     def share_fails(*a):
         raise OSError("share")
 
