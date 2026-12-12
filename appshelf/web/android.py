@@ -480,11 +480,11 @@ def _register_scope(app, w, scope: Scope):
         """Загрузка — потоком во временный файл (tmp/web, локально); (путь, None) или (None, (код, текст))."""
         if file is None:
             return None, (400, "Выберите файл APK")
-        # спул Starlette уже на диске данных, копия займёт столько же: запас — как у скачиваний
-        if w.env.disk_free(cfg.data_dir) - min(file.size or net.MAX_APK, net.MAX_APK) < jobs.RESERVE:
-            return None, (507, NO_ROOM)
         dest = cfg.tmp_dir / "web" / f"up-{secrets.token_hex(8)}.apk"
         dest.parent.mkdir(parents=True, exist_ok=True)
+        # Спул Starlette уже создан. Проверяем место на томе, куда пишем копию APK.
+        if w.env.disk_free(dest.parent) - min(file.size or net.MAX_APK, net.MAX_APK) < jobs.RESERVE:
+            return None, (507, NO_ROOM)
         n = 0
         try:
             with open(dest, "wb") as out:

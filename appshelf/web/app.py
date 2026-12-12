@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 import time
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import FastAPI, Form, Query, Request
@@ -116,6 +118,14 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
     site = urlsplit(cfg.public_base).netloc.lower()
     app.state.uploading = set()  # участники, чей файл сейчас идёт запасной формой
 
+    def upload_form_fits(size: int) -> bool:
+        spool = Path(tempfile.gettempdir())
+        copy_dir = cfg.tmp_dir / "web"
+        copy_dir.mkdir(parents=True, exist_ok=True)
+        if spool.stat().st_dev == copy_dir.stat().st_dev:
+            return env.disk_free(copy_dir) - 2 * size >= jobs.RESERVE
+        return min(env.disk_free(spool), env.disk_free(copy_dir)) - size >= jobs.RESERVE
+
     @app.middleware("http")
     async def upload_form_gate(request: Request, call_next):
         # Запасная форма без JS (multipart): Starlette кладёт файл во TMPDIR ещё до обработчика, квоты докачки его не
@@ -129,7 +139,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         try:
             length = request.headers.get("content-length", "")
             size = min(int(length), net.MAX_APK) if length.isascii() and length.isdigit() and len(length) <= 10 else net.MAX_APK
-            if await run_in_threadpool(env.disk_free, cfg.data_dir) - 2 * size < jobs.RESERVE:
+            if not await run_in_threadpool(upload_form_fits, size):
                 return PlainTextResponse(android.NO_ROOM, status_code=507)
             return await call_next(request)
         finally:
@@ -235,7 +245,6 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
 
     @app.get("/pwa/device-profile.js")
     def device_profile_script():
-        from pathlib import Path
         return Response((Path(__file__).parent / "templates" / "device-profile.js").read_text(encoding="utf-8"),
                         media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
@@ -245,7 +254,6 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
 
     @app.get("/pwa/apk-transfers.js")
     def apk_transfer_script():
-        from pathlib import Path
         return Response((Path(__file__).parent / "templates" / "apk_transfers.js").read_text(encoding="utf-8"),
                         media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 

@@ -42,10 +42,15 @@ def _tree(raw):
             attrs = {}
             if count > 64 or step < 20 or ext + offset + step * count > end:
                 raise ValueError("invalid drawable attributes")
+            if name >= len(strings):
+                raise ValueError("invalid drawable element name index")
             for i in range(count):
                 _, key, text, _, _, dtype, value = struct.unpack_from("<IIIHBBI", raw, ext + offset + step * i)
-                attrs[strings[key]] = (struct.unpack("<f", struct.pack("<I", value))[0] if dtype == 4
-                                      else apk._value(strings, text, dtype, value))
+                try:
+                    attrs[strings[key]] = (struct.unpack("<f", struct.pack("<I", value))[0] if dtype == 4
+                                          else apk._value(strings, text, dtype, value))
+                except IndexError:
+                    raise ValueError("invalid drawable attribute string index") from None
             node = (strings[name], attrs, [])
             if stack:
                 stack[-1][2].append(node)

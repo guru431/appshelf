@@ -1,10 +1,13 @@
 import hashlib
 import hmac
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from appshelf import config
 from appshelf.config import from_env
 
 TOKEN = "0123456789abcdef0123456789abcdef"
@@ -35,6 +38,22 @@ def test_archive_on_share():
     cfg = from_env({"PUB_TOKEN": TOKEN, "APPSHELF_PUBLIC_BASE": BASE, "APPSHELF_PUB": "/mnt/archive/appshelf/pub"})
     assert cfg.archive == Path("/mnt/archive/appshelf/pub")
     assert cfg.db == Path("/var/lib/appshelf/appshelf.db")  # SQLite на CIFS портится — база остаётся локально
+
+
+def test_ipatool_broken_release_link_uses_legacy_binary(tmp_path, monkeypatch):
+    legacy = tmp_path / "ipatool"
+    release = tmp_path / "release"
+    monkeypatch.setattr(config, "DEFAULT_IPATOOL", legacy)
+    cfg = from_env({"PUB_TOKEN": TOKEN, "APPSHELF_PUBLIC_BASE": BASE, "APPSHELF_IPATOOL": str(legacy)})
+    # Creating symlinks requires an extra privilege on some Windows test hosts.
+    with patch.object(Path, "is_symlink", return_value=True), patch.object(Path, "resolve", autospec=True) as resolve:
+        resolve.return_value = release
+        assert cfg.ipatool_executable == release / "ipatool"
+        resolve.assert_called_once_with(tmp_path / "current", strict=True)
+        resolve.side_effect = FileNotFoundError
+        assert cfg.ipatool_executable == legacy
+        custom = tmp_path / "custom"
+        assert replace(cfg, ipatool_bin=custom).ipatool_executable == custom
 
 
 @pytest.mark.parametrize("token", ["", "abc", TOKEN.upper(), "g" * 32, TOKEN + "0", TOKEN + "\n"])

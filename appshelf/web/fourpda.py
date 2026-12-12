@@ -64,15 +64,16 @@ def register_routes(app, w, sessions, browser):
     def start(request: Request, uid: int):
         if owner(request, uid) is None:
             return missing()
-        if w.limiter.email_wait(f"4pda:{uid}"):
+        limit_key = f"4pda:{uid}"
+        if w.limiter.email_wait(limit_key):
             return connect_page(request, uid, "Слишком много попыток — попробуйте позже", 429)
-        w.limiter.email_fail(f"4pda:{uid}")
+        mobile = bool(re.search(r"Android|iPhone|Mobile", request.headers.get("user-agent", ""), re.I))
         try:
-            mobile = bool(re.search(r"Android|iPhone|Mobile", request.headers.get("user-agent", ""), re.I))
             token = browser.call(uid, "", "start", mobile=mobile)
-            return connect_page(request, uid, token=token)
         except SourceError as e:
+            w.limiter.email_fail(limit_key)
             return connect_page(request, uid, str(e), 503)
+        return connect_page(request, uid, token=token)
 
     @app.get("/fourpda/{uid}/screen")
     def screen(request: Request, uid: int):

@@ -1,7 +1,10 @@
 import io
 import json
 import re
+import tempfile
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -419,9 +422,16 @@ def test_fallback_upload_checks_disk_and_allows_one_request_per_person(web, conn
     assert r.status_code == 507 and "мало места" in r.text
     answers = iter([50 * GB, jobs.RESERVE + 99])  # спул прошёл, а на копию места уже нет
     env = web.app.state.w.env
-    env.disk_free = lambda path: next(answers)
+    checked = []
+
+    def disk_free(path):
+        checked.append(path)
+        return next(answers)
+
+    env.disk_free = disk_free
     r = web.client.post("/android/add/upload", data={"name": ""}, files=files)
     assert r.status_code == 507 and "мало места" in r.text
+    assert checked == [cfg.tmp_dir / "web"] * 2
     env.disk_free = lambda path: 50 * GB
     web.app.state.uploading.add(1)                # файл участника уже идёт этой формой
     for path in ("/android/add/upload", f"/android/apps/{PKG}/upload", "/android/public/add/upload"):
@@ -432,6 +442,28 @@ def test_fallback_upload_checks_disk_and_allows_one_request_per_person(web, conn
     assert web.app.state.uploading == set()
     assert conn.execute("SELECT COUNT(*) FROM android_jobs").fetchone()[0] == 1
     assert len(list((cfg.tmp_dir / "web").glob("up-*"))) == 1
+
+
+def test_fallback_upload_reserves_space_on_each_volume(web, cfg, tmp_path, monkeypatch):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    copy_dir = cfg.tmp_dir / "web"
+    monkeypatch.setattr(tempfile, "tempdir", str(spool))
+    original_stat = Path.stat
+
+    def stat_on_other_volume(path, **kwargs):
+        info = original_stat(path, **kwargs)
+        if path == spool:
+            return SimpleNamespace(st_dev=info.st_dev + 1, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(Path, "stat", stat_on_other_volume)
+    available = {spool: jobs.RESERVE + 1024, copy_dir: jobs.RESERVE + 100}
+    web.app.state.w.env.disk_free = lambda path: available.get(path, 50 * GB)
+    files = {"file": ("a.apk", b"x" * 100)}
+    assert web.client.post("/android/add/upload", files=files).status_code == 507
+    available[copy_dir] = jobs.RESERVE + 1024
+    assert web.client.post("/android/add/upload", files=files, follow_redirects=False).status_code == 303
 
 
 def test_other_person_package_is_404(web, conn, clock, tmp_path):

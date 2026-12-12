@@ -414,6 +414,25 @@ def test_login_window_endpoints_require_person_and_window_ticket(connected):
     assert (1, "window-ticket", "cancel") in seen
 
 
+def test_login_window_limit_counts_failed_starts(connected):
+    fail = False
+
+    def call(uid, token, action, **kw):
+        assert action == "start"
+        if fail:
+            raise SourceError("Окно входа не запустилось")
+        return "window-ticket"
+
+    connected.browser.call = call
+    client = connected.client
+    for _ in range(6):
+        assert client.post("/fourpda/1/login").status_code == 200
+    fail = True
+    for _ in range(5):
+        assert client.post("/fourpda/1/login").status_code == 503
+    assert client.post("/fourpda/1/login").status_code == 429
+
+
 def test_browser_context_isolation_expiry_and_input_limits(cfg, clock):
     closed = []
     page = SimpleNamespace(screenshot=lambda **kw: b"frame")

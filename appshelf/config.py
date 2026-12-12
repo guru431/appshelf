@@ -40,7 +40,10 @@ class Config:
         # Keep the legacy installation working until the first complete release is published.
         current = self.ipatool_bin.parent / "current"
         if self.ipatool_bin == DEFAULT_IPATOOL and current.is_symlink():
-            return current.resolve(strict=True) / "ipatool"
+            try:
+                return current.resolve(strict=True) / "ipatool"
+            except (OSError, RuntimeError):
+                pass  # The release link may be broken or replaced while resolving it.
         return self.ipatool_bin
 
     @property
