@@ -8,16 +8,22 @@
     <div class="act">
       {%- if s.source == 'fourpda' %}<a class="btn sm tint" href="{{ post_url('/android/4pda/topic') }}&amp;{{ {'url':s.ref} | urlencode }}">Выбрать APK</a>
       {%- elif s.source == 'link' %}<a class="btn sm tint" href="{{ post_url(prefix ~ '/add') }}&amp;{{ {'url': s.ref} | urlencode }}#add-link">Открыть на вкладке «Ссылка»</a>
+      {% elif s.package in not_ready|default({}) %}<a href="{{ post_url(prefix) }}&amp;q={{ s.package }}">
+        {{ 'Загружается' if not_ready[s.package] in ('queued','downloading') else 'Нет APK · повторить или сменить источник' }}</a>
+      {% elif s.source == 'play' and s.reason and google_available is defined and not google_available %}<span class="tag">Google Play на сервере недоступен. Выберите другой источник или свой файл.</span>
       {%- elif s.package in on_shelf and not s.builds %}<span class="tag">на полке</span>
       {%- elif s.reason %}<span class="tag">{{ s.reason }}</span>
       {%- else %}<form method="post" action="{{ post_url(prefix ~ '/add/source') }}" class="source-choice">
         <input type="hidden" name="source" value="{{ s.source }}"><input type="hidden" name="package" value="{{ s.package }}"><input type="hidden" name="name" value="{{ s.name }}"><input type="hidden" name="account" value="{{ s.account }}">
         {% if s.builds %}{% set available = s.builds | rejectattr('sha256', 'in', saved_hashes | default([])) | list %}
         {% if s.package in on_shelf %}<span class="tag">на полке</span>{% endif %}
-        <select name="ref" data-fdroid-builds{{ ' data-history' if s.package in on_shelf }} aria-label="Версия {{ s.name }} · {{ sources[s.source] }}">
-        {% if s.package not in on_shelf and s.versions %}<option value="{{ s.ref }}">Рекомендуемая{% if s.version %} · {{ s.version }}{% endif %} · автообновления</option>{% endif %}
+        {% set code = (requested|default({})).get(s.source) %}
+        {% set exact = available|selectattr('code','equalto',code)|list if code is not none else [] %}
+        <select name="ref" required data-fdroid-builds{{ ' data-exact' if code is not none }}{{ ' data-history' if s.package in on_shelf }} aria-label="Версия {{ s.name }} · {{ sources[s.source] }}">
+        {% if code is not none and exact|length != 1 %}<option selected disabled value="">Выберите сборку вручную</option>{% endif %}
+        {% if s.package not in on_shelf and s.versions %}<option data-recommended value="{{ s.ref }}">Рекомендуемая{% if s.version %} · {{ s.version }}{% endif %} · автообновления</option>{% endif %}
         {% for b in s.builds %}{% set saved = b.sha256 in (saved_hashes | default([])) %}
-        <option value="{{ s.package }}@{{ b.code }}@{{ b.sha256 }}" data-min="{{ b.min_sdk }}" data-target="{{ b.target_sdk }}" data-abis="{{ b.abis | join(',') }}"{{ ' disabled' if saved }}>{{ b.name }} ({{ b.code }}) · {{ b.abis | join(', ') or 'универсальная' }}{{ ' · уже сохранена' if saved }}</option>{% endfor %}</select><span class="meta" data-build-hint></span>
+        <option value="{{ s.package }}@{{ b.code }}@{{ b.sha256 }}" {{ 'selected' if exact|length == 1 and b == exact[0] }} data-min="{{ b.min_sdk }}" data-target="{{ b.target_sdk }}" data-abis="{{ b.abis | join(',') }}"{{ ' disabled' if saved }}>{{ b.name }} ({{ b.code }}) · {{ b.abis | join(', ') or 'универсальная' }}{{ ' · уже сохранена' if saved }}</option>{% endfor %}</select><span class="meta" data-build-hint></span>
         {% elif s.versions %}<select name="ref" aria-label="Версия {{ s.name }} · {{ sources[s.source] }}"><option value="{{ s.ref }}">Рекомендуемая · {{ s.version }}</option>{% for version, ref in s.versions %}<option value="{{ ref }}">{{ version }} · сохранить эту версию</option>{% endfor %}</select>
         {% else %}<input type="hidden" name="ref" value="{{ s.ref }}">{% endif %}
         {% if s.source == 'apkpure' %}<label><input type="checkbox" name="ack" value="1"> Понимаю риск APKPure: если пакета нет в RuStore, подпись не с чем сверить</label>{% endif %}

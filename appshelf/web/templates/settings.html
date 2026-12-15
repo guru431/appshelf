@@ -20,8 +20,8 @@
   письма нет. Владелец получает сводку по адресу рассылки сервера. Если адрес пуст, сводка владельцу не отправляется.</p>
 {% for u in users %}{% set on = digest.get(u.id, True) %}
 <form method="post" action="/settings/digest" class="bar"><input type="hidden" name="user" value="{{ u.id }}"><input type="hidden" name="on" value="{{ 0 if on else 1 }}">
-  <span>{% if users | length > 1 %}{{ u.name }}: {% endif %}{{ 'включено' if on else 'отключено' }}</span>
-  <button class="secondary">{{ 'Отключить' if on else 'Включить' }}</button></form>
+  <span>{% if users | length > 1 %}{{ labels[u.id] }}: {% endif %}{{ 'включено' if on else 'отключено' }}</span>
+  <button class="secondary" aria-label="{{ 'Отключить' if on else 'Включить' }} письма · {{ labels[u.id] }}">{{ 'Отключить' if on else 'Включить' }}</button></form>
   {% set last, result = delivery[u.id] %}
   {% if on %}<p class="meta">{% if last %}Последнее письмо передано {{ last[:16] | replace('T', ' ') }} UTC.
     Следующая возможная отправка с {{ next_digest(last) }} UTC.

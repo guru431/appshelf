@@ -475,10 +475,31 @@ def drop_account_files(cfg: Config, aid: int) -> None:
     _drop_lock(cfg.locks_dir / f"{aid}.lock")
 
 
-def remove_user(cfg: Config, c, uid: int) -> None:
+def user_removal(c, uid: int):
+    shelf = android_db.shelf_for_user(c, uid)
+    apple = [(a.id, a.shelf, a.shelf_next) for a in people.accounts_of(c, uid)]
+    google = sorted(g.id for g in people.google_of(c, uid))
+    apps, versions = [], []
+    for aid, *_ in apple:
+        apps.extend((aid, r[0]) for r in c.execute("SELECT app_id FROM apps WHERE account_id=?", (aid,)))
+        versions.extend(store.version_snapshot(r) for r in c.execute(
+            "SELECT * FROM versions WHERE account_id=?", (aid,)))
+    if shelf:
+        apps.extend((0, r[0]) for r in c.execute("SELECT package FROM android_apps WHERE shelf_id=?", (shelf.id,)))
+        versions.extend(store.version_snapshot(r) for r in c.execute(
+            "SELECT * FROM android_versions WHERE shelf_id=?", (shelf.id,)))
+    return store.snapshot([uid, sorted(apple), google, [shelf.id, shelf.shelf, shelf.shelf_next] if shelf else None,
+                           sorted(apps), sorted(versions)]), len(apps), len(versions)
+
+
+def remove_user(cfg: Config, c, uid: int, snapshot: str | None = None) -> None:
     """Человек со всеми Apple ID, Google-аккаунтами и Android-полкой — разом (_remove), и участник без Apple ID тоже:
     задание или вызов ipatool у любого его Apple ID — AccountBusy, и не удалено ничего."""
-    _remove(cfg, c, people.accounts_of(c, uid), user_id=uid)
+    def check():
+        if snapshot is not None and snapshot != user_removal(c, uid)[0]:
+            raise RemovalChanged()
+
+    _remove(cfg, c, people.accounts_of(c, uid), check, user_id=uid)
 
 
 class GoogleOwnershipChanged(Exception):
@@ -556,22 +577,33 @@ def _google_apps_gone(c, gid: int) -> None:
 
 
 def link_conflicts(c, keep_uid: int, gone_uid: int) -> tuple[list[dict], str]:
-    """The exact incoming versions discarded by the existing duplicate-package policy."""
+    """Подтверждение относится к обеим историям, включая закрепления и решения по подписи."""
     rows = []
-    for app in c.execute("SELECT a.* FROM android_apps a JOIN android_shelves s ON s.id=a.shelf_id "
-                         "WHERE s.user_id=? AND EXISTS (SELECT 1 FROM android_apps b JOIN android_shelves d "
-                         "ON d.id=b.shelf_id WHERE d.user_id=? AND b.package=a.package) ORDER BY a.package",
-                         (gone_uid, keep_uid)).fetchall():
-        versions = [dict(v) for v in c.execute("SELECT id,version_code,version_name,sha256,signer,pinned,role "
-                                               "FROM android_versions WHERE shelf_id=? AND package=? ORDER BY id",
-                                               (app["shelf_id"], app["package"]))]
-        rows.append({"package": app["package"], "name": app["name"], "versions": versions,
-                     "count": len(versions), "pinned": sum(v["pinned"] for v in versions)})
+    src, dst = android_db.shelf_for_user(c, gone_uid), android_db.shelf_for_user(c, keep_uid)
+    if src is None or dst is None:
+        return [], ""
+
+    def history(sid, pkg):
+        return [dict(v) for v in c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? ORDER BY id",
+                                           (sid, pkg))]
+
+    for app in c.execute("SELECT a.* FROM android_apps a JOIN android_apps b ON a.package=b.package "
+                         "WHERE a.shelf_id=? AND b.shelf_id=? ORDER BY a.package", (src.id, dst.id)):
+        pkg = app["package"]
+        versions, kept = history(src.id, pkg), history(dst.id, pkg)
+        current = next((v for v in kept if v["role"] == "current"), None)
+        known = {v["sha256"] for v in kept}
+        for v in versions:
+            v["eligible"] = bool(current and v["role"] not in ("pending", "candidate") and v["sha256"] not in known
+                                 and v["signer"] == current["signer"])
+            known.add(v["sha256"])
+        rows.append({"package": pkg, "name": app["name"], "versions": versions, "kept": kept,
+                     "current": current, "count": len(versions), "pinned": sum(v["pinned"] for v in versions)})
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() if rows else ""
     return rows, digest
 
 
-def link_space(cfg, c, keep_uid: int, gone_uid: int, *, disk_free=None) -> dict | None:
+def link_space(cfg, c, keep_uid: int, gone_uid: int, selected=(), *, disk_free=None) -> dict | None:
     src, dst = android_db.shelf_for_user(c, gone_uid), android_db.shelf_for_user(c, keep_uid)
     if src is None or dst is None:
         return None
@@ -581,6 +613,8 @@ def link_space(cfg, c, keep_uid: int, gone_uid: int, *, disk_free=None) -> dict 
         WHERE v.shelf_id=? AND NOT EXISTS (
             SELECT 1 FROM android_apps b WHERE b.shelf_id=? AND b.package=v.package)""",
                          (src.id, dst.id)).fetchall()
+    for vid in selected:
+        versions.append(c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND id=?", (src.id, vid)).fetchone())
     copied = reuse = required = 0
     for version in versions:
         source, _, existing = _link_destination(c, root / src.shelf, root / dst.shelf, dst.id, version)
@@ -594,12 +628,16 @@ def link_space(cfg, c, keep_uid: int, gone_uid: int, *, disk_free=None) -> dict 
             "fits": not required or available - required >= RESERVE}
 
 
+class LinkUploadBusy(AccountBusy):
+    pass
+
+
 class LinkConfirmationChanged(Exception):
     pass
 
 
 def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_conflicts: str | None = None,
-               disk_free=None) -> None:
+               selected=(), pins=(), disk_free=None) -> None:
     """«Связать» (spec 2026-10-28 §5): Google-аккаунты и Android-полка уходящего — остающемуся; уходящий удаляется
     вместе со своими запасными ссылками входа. Под замком скачивания — store_apk не пишет в полки посреди переноса
     (не дождались — AccountBusy); строки — одной транзакцией. Каталоги версий копируются до COMMIT,
@@ -613,12 +651,26 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
             copied: list[Path] = []
             try:
                 with store.tx(c):
-                    if confirmed_conflicts is not None and link_conflicts(c, keep_uid, gone_uid)[1] != confirmed_conflicts:
+                    conflicts, digest = link_conflicts(c, keep_uid, gone_uid)
+                    if confirmed_conflicts is not None and digest != confirmed_conflicts:
                         raise LinkConfirmationChanged()
+                    selected, pins = set(selected) | set(pins), set(pins)
+                    eligible = {v["id"] for app in conflicts for v in app["versions"] if v["eligible"]}
+                    if not selected <= eligible:
+                        raise LinkConfirmationChanged()
+                    dst = android_db.shelf_for_user(c, keep_uid)
+                    for app in conflicts:
+                        v = app["current"]
+                        if app["versions"] and (not v or not android_fetch._matches_version(
+                                cfg.archive / dst.shelf / v["dir"], v)):
+                            raise LinkRefused(f"{app['package']} — восстановите APK или снимите пустую карточку "
+                                              "с принимающей полки и повторите связку.")
+                        if sum(item["id"] in pins for item in app["versions"]) > 1:
+                            raise LinkRefused("Выберите одно закрепление для каждого приложения.")
                     if c.execute("SELECT 1 FROM android_uploads WHERE user_id IN (?,?) AND job_id IS NULL LIMIT 1",
                                  (keep_uid, gone_uid)).fetchone():
-                        raise AccountBusy("загрузка APK: завершите или отмените передачу перед связыванием")
-                    drop = _link(cfg, c, keep_uid, gone_uid, moved, copied, disk_free=disk_free)
+                        raise LinkUploadBusy("загрузка APK: завершите или отмените передачу перед связыванием")
+                    drop = _link(cfg, c, keep_uid, gone_uid, moved, copied, selected, pins, disk_free=disk_free)
             except BaseException:
                 for folder in copied:
                     store.rmtree_logged(folder, "копия APK при связывании")
@@ -635,7 +687,7 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
         raise AccountBusy(f"участник №{gone_uid}") from e
 
 
-def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: list[Path],
+def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: list[Path], selected, pins,
           *, disk_free=None) -> android_db.Shelf | None:
     """Строки связки — в транзакции link_users. → полка уходящего, если её каталоги надо удалить после COMMIT."""
     if people.get_user(c, keep_uid) is None or people.get_user(c, gone_uid) is None:
@@ -655,9 +707,17 @@ def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: lis
     if src is not None and dst is None:  # у остающегося полки нет — полка переходит целиком, каталог на месте
         c.execute("UPDATE android_shelves SET user_id=? WHERE id=?", (keep_uid, src.id))
     elif src is not None:
-        space = link_space(cfg, c, keep_uid, gone_uid, disk_free=disk_free)
+        space = link_space(cfg, c, keep_uid, gone_uid, selected, disk_free=disk_free)
         if space is not None and not space["fits"]:
             raise LinkRefused("На архивном томе не хватает места для копирования APK с учётом резерва")
+        for vid in selected:
+            v = c.execute("SELECT * FROM android_versions WHERE id=?", (vid,)).fetchone()
+            name = _copy_link_version(c, cfg.archive / src.shelf, cfg.archive / dst.shelf, dst.id, v, copied)
+            if vid in pins:
+                c.execute("UPDATE android_versions SET pinned=0 WHERE shelf_id=? AND package=?", (dst.id, v["package"]))
+            c.execute("UPDATE android_versions SET shelf_id=?, dir=?, role='kept', pinned=? WHERE id=?",
+                      (dst.id, name, int(vid in pins), vid))
+            android_db.copy_whats_new(c, src.id, dst.id, v["package"], v)
         _merge_shelves(cfg, c, src, dst, copied)
         android_db.delete_shelf(c, src.id)  # остались совпавшие пакеты и задания — их строки прочь
         drop = src
@@ -702,7 +762,7 @@ def _link_destination(c, src_root: Path, dst_root: Path, shelf_id: int, v):
     if name in taken or target.exists() or not source.is_dir():
         candidates = [target]
         base = f'{v["package"]}-{v["version_code"]}'
-        suffix = r"-p[0-9a-f]{32}" if v["role"] == "pending" else r"(?:-\d+)?"
+        suffix = r"-p[0-9a-f]{32}" if v["role"] in ("pending", "candidate") else r"(?:-\d+)?"
         candidates.extend(p for p in sorted(dst_root.glob(f"{base}*"))
                           if p != target and re.fullmatch(re.escape(base) + suffix, p.name))
         for candidate in candidates:
@@ -711,7 +771,7 @@ def _link_destination(c, src_root: Path, dst_root: Path, shelf_id: int, v):
         if not source.is_dir():
             raise ArchiveUnavailable("версия на исходной Android-полке отсутствует, проверенной копии нет")
         target = dst_root / android_db.version_dir(c, shelf_id, dst_root, v["package"], v["version_code"],
-                                                    pending=v["role"] == "pending")
+                                                    pending=v["role"] in ("pending", "candidate"))
     return source, target, False
 
 

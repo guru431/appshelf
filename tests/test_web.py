@@ -501,7 +501,7 @@ def test_settings_subpages_titles_and_shelf_menu(web, conn, clock):
     assert "<title>4PDA · appshelf</title>" in page
     page = web.client.get("/history").text
     assert "<title>Покупки · appshelf</title>" in page and "<h1>Покупки</h1>" in page
-    assert '<a href="/history" class="on" aria-current="page">' in page and 'class="back"' not in page
+    assert '<a href="/history?account=1" class="on" aria-current="page">' in page and 'class="back"' not in page
     assert current_shelf(page) == "owner@example"
     assert '<span class="who">Иван Петров · owner</span>' in page       # у участника два Apple ID — с адресом
     assert ('<i class="dot expired"></i><span class="shelf">work@example<span class="meta err">вход истёк</span>'
@@ -562,3 +562,24 @@ def test_pwa_scripts_revalidate(web):
     for path in ("/pwa/apk-transfers.js", "/pwa/device-profile.js"):
         r = web.client.get(path)
         assert r.status_code == 200 and r.headers.get("cache-control") == "no-cache", path
+
+
+def test_selected_purchases_commit_only_after_review(web, conn, clock):
+    store.upsert_purchases(conn, 1, [{"id": i, "name": f"App {i}"} for i in (12345, 12346, 12347)], clock.iso())
+    page = web.client.get("/history?q=id12345")
+    assert "App 12345" in page.text and "App 12346" not in page.text
+    data = {"ids": ["12345", "12346"]}
+    url = "/apps/batch?account=1"
+    result = web.client.post(url, data=data)
+    assert "App 12345" in result.text and "App 12347" not in result.text and not store.list_apps(conn, 1)
+    for _ in range(2):
+        web.client.post(url, data=dict(data, confirm="1"))
+    assert sorted(x[0] for x in conn.execute("SELECT app_id FROM jobs WHERE kind='publish'")) == [12345, 12346]
+
+
+def test_iphone_offers_compatible_saved_build_and_warns_about_ipad(web, conn, cfg, clock):
+    seed_app(conn, cfg, clock, versions=("1.0", "2.0"))
+    conn.execute("UPDATE versions SET device_family='ipad' WHERE role='current'")
+    page = web.client.get("/", headers={"User-Agent": "iPhone"}).text
+    assert "Только iPad" in page and "Для iPhone" in page
+    assert "Установить 2.0" not in page and "Установить 1.0" in page

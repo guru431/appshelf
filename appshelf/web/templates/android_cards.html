@@ -1,7 +1,7 @@
 {# Карточка Android-приложения: каталог участника, публичная полка, страница гостя. edit — действия «⋯», «Повторить»,
    «Принять новую подпись», «Скопировать ссылку»; prefix — адреса форм области. Из контекста: fresh, sources, notices,
    android_version, apk_name, app_url (постоянная ссылка на приложение; нужна при edit или qr). Метка сверки с
-   RuStore (notices) живёт в last_error — это не ошибка. #}
+   RuStore хранится у версии, для старых записей читается из last_error. #}
 {% from "help_parts.html" import android_steps, dialog, help_button %}
 {% macro version_meta(a, v) -%}
 {{ v['version_name'] }} · Android {{ android_version(v['min_sdk']) }}+ · {{ v['size'] | mb }} МБ
@@ -16,8 +16,11 @@
 
 {% macro card(a, url, edit, prefix, qr=False) %}
 {% set v = a.current %}
-{% set notice = a.last_error if a.last_error in notices else '' %}
-{% set err = '' if notice else a.last_error %}
+{% set notice = v.provenance if v and v.provenance else a.last_error if a.last_error in notices else '' %}
+{% set err = '' if a.last_error in notices else a.last_error %}
+{% set change = changes.get(a.package) if edit else none %}
+{% set failed = change and change.status == 'error' %}
+{% set choices = a.versions | rejectattr('id','in',missing) | list %}
 <div class="card app"{% if v %} data-package="{{ a.package }}" data-code="{{ v['version_code'] }}" data-version="{{ v['version_name'] }}" data-sha="{{ v['sha256'] }}"{% endif %}>
   {# Versioned URLs refresh repaired placeholders despite the archive's one-year image cache. #}
   {% if v %}<img src="{{ url(v['dir'], 'icon.png') }}?v=2" alt="">{% else %}<div class="noicon">{{ a.name[:1] | upper }}</div>{% endif %}
@@ -25,33 +28,47 @@
     <div class="app-info">
     <div><b>{{ a.name }}</b>
       {%- if can_publish and a.package in public_packages %} <span class="public-mark" role="img" aria-label="На публичной полке" title="На публичной полке">✓</span>{% endif %}
-      {%- if a.package in fresh %}{% set d = v['downloaded_at'] %} <span class="tag new">новая версия · {{ d[8:10] }}.{{ d[5:7] }}</span>{% endif %}
+      {% if can_publish and a.package in unpublished %}<a class="meta" href="/android/public?q={{ a.package }}">Не опубликовано</a>{% endif %}
+      {%- if a.package in fresh %}{% set d = v.available_at or v.downloaded_at %} <span class="tag new">новая версия · {{ d[8:10] }}.{{ d[5:7] }}</span>{% endif %}
       {%- if a.pending %} <span class="tag">подпись сменилась</span>{% endif %}
       {%- if a.paid %} <span class="tag">купленное</span>{% endif %}
-      {%- if notice %} <span class="tag">{{ notices[notice] }}</span>{% endif %}</div>
+      {%- if notice %} <span class="tag" data-notice-tag>{{ notices[notice] }}</span>{% endif %}</div>
     {% if a.paid %}<div class="meta">Купленное в Google Play: может потребовать Play Store для проверки лицензии.</div>{% endif %}
-    {% if notice %}<div class="meta">{{ notice }}</div>{% endif %}
+    <div class="meta" data-notice{% if not notice %} hidden{% endif %}>{{ notice }}</div>
+    {% if edit %}
+    {% for op in operations.get(a.package, []) %}<p class="meta">{{ op }}</p>{% endfor %}
+    {% if change and change.status in ('error','done') %}<p class="{{ 'err' if failed else 'meta' }}">
+      Запрошен {{ sources[change.source] }} · действует {{ sources[a.source] }}. {{ change.error }}</p>
+      {% if failed %}<button type="button" class="secondary sm" data-dialog="source-{{ a.package }}">Повторить смену</button>{% endif %}
+    {% endif %}
+    {% if a.package in reports %}<p>Итог копирования</p>
+    {% for label, ok in reports[a.package] %}<div class="meta">{{ label }} · {{ 'доступна гостям' if ok else 'не опубликована' }}</div>{% endfor %}
+    <a href="{{ post_url('/android/public/add/from-shelf') }}&amp;package={{ a.package }}">Сравнить и повторить</a>{% endif %}
+    {% endif %}
     {% if v %}
     <div class="meta" data-apk-meta>{{ version_meta(a, v) }}</div>
     <div class="meta" data-downloaded hidden><span></span> <button class="secondary sm" type="button" data-download-reset>Сбросить отметку</button></div>
     {% endif %}
     {# Текст источника — недоверенный: только экранированный текст, переводы строк — <br>; длина ограничена в db #}
-    {% if v and a.whats_new %}<details class="whats-new"><summary>Что нового в {{ v['version_name'] }}</summary>
-      <p class="meta">{% for line in a.whats_new.split('\n') %}{% if not loop.first %}<br>{% endif %}{{ line }}{% endfor %}</p></details>{% endif %}
+    {% if v and (a.whats_new or choices|length > 1) %}<details class="whats-new"><summary>Что нового в {{ v['version_name'] }}</summary>
+      <p class="meta">{% for line in (a.whats_new or 'Описания изменений нет').split('\n') %}{% if not loop.first %}<br>{% endif %}{{ line }}{% endfor %}</p></details>{% endif %}
     </div>
-    {% if v %}
-    {% if a.versions | length > 1 %}
+    {% if v and v.id in missing %}<p class="err">Файл APK отсутствует или повреждён. Повторите проверку или загрузите тот же APK.</p>
+    {% for x in choices %}<p><a href="{{ app_url(a.package) }}?version={{ x.id }}">Скачать {{ build_label(x) }}</a></p>{% endfor %}
+    {% elif v %}
+    {% if choices | length > 1 %}
     <label class="apk-version">Версия
       <select aria-label="Версия {{ a.name }}" data-apk-select>
-      {% for x in a.versions %}
+      {% for x in choices %}
         {% set link = app_url(a.package) ~ ('?version=' ~ x['id'] if x['id'] != v['id'] else '') %}
         <option value="{{ url(x['dir'], apk_name(a.package, x['version_name'])) }}"{% if x['id'] == v['id'] %} selected{% endif %}
+          data-note="{{ a.notes[x.id] }}" data-notice="{{ x.provenance }}"
           data-icon="{{ url(x['dir'], 'icon.png') }}?v=2" data-meta="{{ version_meta(a, x) }}"
           data-warning="{{ version_warning(a, x) }}" data-link="{{ link }}"
           data-min="{{ x['min_sdk'] }}" data-target="{{ x['target_sdk'] }}" data-abis="{{ x['abis'] }}" data-rotation="{{ x['rotation_min_sdk'] }}"
           data-code="{{ x['version_code'] }}" data-version="{{ x['version_name'] }}" data-sha="{{ x['sha256'] }}"
           data-qr="{{ app_url(a.package) }}/qr.png{{ '?version=' ~ x['id'] if x['id'] != v['id'] else '' }}">
-          {{ x['version_name'] }} · {{ sources.get(x['source'], x['source']) }}{{ ' · последняя' if x['id'] == v['id'] }}{{ ' · другая подпись' if x['signer'] != a.signer }}
+          {{ build_label(x) }} · {{ sources.get(x['source'], x['source']) }}{{ ' · последняя' if x['id'] == v['id'] }}{{ ' · другая подпись' if x['signer'] != a.signer }}
         </option>
       {% endfor %}
       </select>
@@ -60,13 +77,13 @@
       <summary>Сравнить две сборки</summary>
       <div class="bar">
       {% for index in (1, 2) %}<label>Сборка {{ index }}<select>
-        {% for x in a.versions %}<option{% if loop.index == index %} selected{% endif %}
+        {% for x in choices %}<option{% if loop.index == index %} selected{% endif %}
           data-code="{{ x.version_code }}" data-date="{{ x.downloaded_at[:16] | replace('T', ' ') }} UTC"
           data-size="{{ x.size | mb }} МБ" data-source="{{ sources.get(x.source, x.source) }}"
           data-signer="{{ x.signer }}" data-android="{{ android_version(x.min_sdk) }}"
           data-min="{{ x.min_sdk }}" data-target="{{ x.target_sdk }}" data-rotation="{{ x.rotation_min_sdk }}"
-          data-abis="{{ x.abis }}">{{ x.version_name }} ({{ x.version_code }})</option>{% endfor %}
-      </select></label>{% endfor %}
+          data-abis="{{ x.abis }}">{{ build_label(x) }}</option>{% endfor %}
+      </select><button type="button" data-choose-build class="sm secondary">Выбрать эту сборку</button></label>{% endfor %}
       </div>
       <table class="apk-comparison"><thead><tr><th scope="col">Свойство</th><th scope="col">Сборка 1</th><th scope="col">Сборка 2</th></tr></thead>
       <tbody>{% for field in ('Код версии', 'Дата загрузки', 'Размер', 'Источник', 'Ключ подписи', 'Минимальная Android', 'Архитектура', 'Совместимость') %}
@@ -90,24 +107,36 @@
       {{ help_button() }}
     </div></div>
     {% endif %}
-    {% if a.pending and edit %}{% set p = a.pending %}
+    {% if a.candidate and edit %}
+    <p>Оставьте один APK для сверки. Второй файл удалится.</p>
+    <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/choose-signer') }}">
+      <input type="hidden" name="pending" value="{{ a.pending.id }}"><input type="hidden" name="candidate" value="{{ a.candidate.id }}">
+      {% for x in (a.pending, a.candidate) %}
+      <p class="meta">{{ apk_name(a.package, x.version_name) }} · {{ build_label(x) }}</p>
+      <button class="secondary" name="choice" value="{{ 'keep' if loop.first else 'replace' }}">{{ 'Оставить' if loop.first else 'Заменить на' }} {{ x.version_name }} ({{ x.version_code }})</button>
+      {% endfor %}
+    </form>
+    {% elif a.pending and edit %}{% set p = a.pending %}
     {% if p['rotation_min_sdk'] %}<p class="meta">Ключ обновлён разработчиком. Обновление с сохранением данных поддерживается начиная с Android {{ android_version(p['rotation_min_sdk']) }}; на старых системах совместимость не подтверждена.</p>
     {% else %}<p class="err">Версия {{ p['version_name'] }} подписана другим ключом. Совместимость обновления не подтверждена: может потребоваться удаление приложения вместе с данными. Пока решение не принято, доступна прежняя версия.</p>{% endif %}
     {% if v and p['version_code'] <= v['version_code'] %}<p class="meta">После подтверждения эта сборка появится в списке версий. По умолчанию останется последняя.</p>{% endif %}
-    <p class="install"><button type="button" class="sm tint" data-dialog="signer-{{ a.package }}">Сравнить версии и решить</button></p>
+    <p class="install"><button type="button" class="sm tint" data-dialog="signer-{{ a.package }}">Сравнить версии и решить</button></p><p class="meta">После решения можно повторить проверку обновлений.</p>
     {% endif %}
     {% if a.status == 'queued' %}{% set r = (waiting.get(a.package, '') if waiting else '').replace('В очереди — ', '', 1) %}
     <div class="meta">в очереди{% if r %} · {{ r[:1] | lower }}{{ r[1:] }}{% endif %}</div>
     {% elif a.status == 'downloading' %}<div class="meta busy">скачивается…</div>
     {% elif a.status == 'error' %}<div class="err">ошибка: {{ a.last_error }}</div>
     {% if a.source != 'upload' and edit and not (a.source == 'fourpda' and prefix != '/android') %}<form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/retry') }}" class="install"><button class="sm tint">Повторить</button></form>{% endif %}
-    {% elif v and a.check_result %}{% set t = a.checked_at %}<div class="meta">проверено {{ t[8:10] }}.{{ t[5:7] }} {{ t[11:16] }} UTC —
+    {% elif a.check_result == 'error' and (failed or edit and a.package in reports) %}{% elif v and a.check_result %}{% set t = a.checked_at %}<div class="meta">проверено {{ t[8:10] }}.{{ t[5:7] }} {{ t[11:16] }} UTC —
       {%- if a.check_result == 'error' %} не удалось: {{ a.last_error }}{% elif a.check_result == 'updated' %} скачана новая версия
-      {%- elif a.check_result == 'pending' %} новая версия с другой подписью{% elif err %} {{ err }}
+      {% elif a.check_result == 'accepted' %} подпись принята
+      {% elif a.check_result == 'rejected' %} версия отклонена
+      {% elif a.check_result == 'restored' %} APK восстановлен
+      {% elif a.pending %} новая версия с другой подписью{% elif err %} {{ err }}
       {%- else %} новее нет{% endif %}</div>
     {% elif err %}<div class="meta">не удалось обновить: {{ err }}</div>
     {% endif %}
-    {% if v and qr %}{% set link = app_url(a.package) %}
+    {% if v and v.id not in missing and qr %}{% set link = app_url(a.package) %}
     <div class="app-qr" id="qr-{{ a.package }}" hidden>
       <a class="qr-code" href="{{ link }}" aria-label="Прямая ссылка на {{ a.name }}">
         <img src="{{ link }}/qr.png" alt="QR-код для скачивания {{ a.name }}" width="196" height="196" loading="lazy">
@@ -132,7 +161,7 @@
         {% if not a.paid %}<a class="btn secondary" href="{{ post_url('/android/public/add/from-shelf') }}&amp;package={{ a.package | urlencode }}">Сравнить и добавить версии</a>{% endif %}
         {% elif not a.paid %}<a class="btn secondary" href="{{ post_url('/android/public/add/from-shelf') }}&amp;package={{ a.package | urlencode }}">Сравнить и добавить в публичную</a>{% endif %}
       {%- endif %}
-      {%- if v %}{% set link = app_url(a.package) %}
+      {%- if v and v.id not in missing %}{% set link = app_url(a.package) %}
       <form method="get" action="{{ link }}"><button class="secondary" data-copy="{{ link }}">Скопировать ссылку</button></form>
       {%- endif %}
       {%- if v and a.status in ('ok', 'error') and a.source not in ('upload', 'fourpda') %}
@@ -150,11 +179,11 @@
     <button type="button" class="sm secondary close" data-close aria-label="Закрыть">Закрыть</button>
     <h2 id="versions-title-{{ a.package }}">Версии · {{ a.name }}</h2>
     {% for x in a.versions %}
-    <div class="bar version-row"><span class="body">{{ x['version_name'] }}{% if x['role'] == 'current' %} · текущая{% endif %}{% if x['pinned'] %} · закреплена{% endif %}</span>
+    <div class="bar version-row"><span class="body">{{ build_label(x) }}{{ ' · файл отсутствует' if x.id in missing }}{% if x['role'] == 'current' %} · текущая{% endif %}{% if x['pinned'] %} · закреплена{% endif %}</span>
       <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/versions/' ~ x['id'] ~ '/' ~ ('unpin' if x['pinned'] else 'pin')) }}">
         <input type="hidden" name="snapshot" value="{{ pin_snapshot(x, a.versions | selectattr('pinned') | list) }}">
-        <button class="secondary">{{ 'Снять закрепление' if x['pinned'] else 'Закрепить' }} {{ x['version_name'] }}</button></form>
-      {% if x['role'] != 'current' %}<a class="btn danger" href="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/versions/' ~ x['id'] ~ '/remove') }}">Удалить {{ x['version_name'] }}</a>{% endif %}
+        <button class="secondary">{{ 'Снять закрепление' if x['pinned'] else 'Закрепить' }} {{ build_label(x) }}</button></form>
+      {% if x['role'] != 'current' %}<a class="btn danger" href="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/versions/' ~ x['id'] ~ '/remove') }}">Удалить {{ build_label(x) }}</a>{% endif %}
     </div>
     {% endfor %}<p class="hint">После успешного обновления остаются текущая, предыдущая и одна закреплённая версия.
       Закрепление защищает от автоудаления и не мешает скачивать новые версии. После снятия закрепления старая версия
@@ -167,9 +196,13 @@
     <p class="meta">Текущий: {{ sources.get(a.source, a.source) }}. Закреплённая версия сохранится; другой ключ потребует отдельного решения.</p>
     <form method="post" action="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/source') }}">
       <label>Новый источник<select name="source" aria-label="Новый источник">
-      {% for s in ('rustore', 'appgallery', 'fdroid', 'fdroid_archive', 'izzy', 'apkpure', 'link') %}<option value="{{ s }}"{% if a.source == s %} selected{% endif %}>{{ sources[s] }}</option>{% endfor %}</select></label>
-      <label>Для сайта: страница магазина или ссылка на APK<input name="ref" type="url" placeholder="https://…" value="{{ a.source_ref if a.source == 'link' }}"></label>
-      <label class="check" data-source-warning{% if a.source != 'apkpure' %} hidden{% endif %}><input type="checkbox" name="ack" value="1">Понимаю риск APKPure: без сверки с RuStore подлинность источника не подтверждена</label>
+      {% set selected = 'link' if failed and change.link else change.source if failed and change.source in ('play','rustore','appgallery','fdroid','fdroid_archive','izzy','apkpure') else 'link' if failed else a.source %}
+      {% for s in ('rustore', 'appgallery', 'fdroid', 'fdroid_archive', 'izzy', 'apkpure', 'link', 'play') if s != 'play' or play_accounts %}<option value="{{ s }}"{% if selected == s %} selected{% endif %}>{{ sources[s] }}</option>{% endfor %}</select></label>
+      {% if play_accounts %}<label>Аккаунт для Google Play<select name="account">{% for g in play_accounts %}
+      <option value="{{ g.id }}"{{ ' selected' if failed and change.account == g.id }}>{{ g.email }}</option>{% endfor %}</select></label>{% endif %}
+      {% if a.package in paused %}<label><input name="cancel_wait" type="checkbox" required value="1">Отменить ожидание Google Play и проверить другой источник</label>{% endif %}
+      <label>Для сайта: страница магазина или ссылка на APK<input name="ref" type="url" placeholder="https://…" value="{{ change.link or change.ref if failed and selected == 'link' else a.source_ref if a.source == 'link' else '' }}"></label>
+      <label class="check" data-source-warning{% if selected != 'apkpure' %} hidden{% endif %}><input type="checkbox" name="ack" value="1"{{ ' checked' if failed and change.ack }}>Понимаю риск APKPure: без сверки с RuStore подлинность источника не подтверждена</label>
       <p class="install"><button>Сменить источник</button></p>
     </form>
     <h3>Добавить версию своим файлом</h3>
@@ -179,7 +212,7 @@
       {% include "apk_upload_progress.html" %}
     </form>
   </dialog>
-  {% if a.pending %}
+  {% if a.pending and not a.candidate %}
   <dialog id="signer-{{ a.package }}" aria-labelledby="signer-title-{{ a.package }}">
     <button type="button" class="sm secondary close" data-close aria-label="Закрыть">Закрыть</button>
     <h2 id="signer-title-{{ a.package }}">Сравнить версии · {{ a.name }}</h2>

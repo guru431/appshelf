@@ -241,8 +241,8 @@ def test_rejected_pending_deduplicates_exact_file_but_accepts_new_candidate(ctx,
     make_apk(candidate, version_code=6, cert=b"CERT-B", version_name="6-fixed")
     assert fetch.store_apk(ctx.env, conn, shelf, candidate, **args)[1] == "pending"
     make_apk(candidate, version_code=7, cert=b"CERT-B")
-    assert fetch.store_apk(ctx.env, conn, shelf, candidate, **args)[1] == "pending"
-    assert db.list_apps(conn, shelf.id)[0].pending["version_code"] == 7
+    assert fetch.store_apk(ctx.env, conn, shelf, candidate, **args)[1] == "same"
+    assert db.list_apps(conn, shelf.id)[0].pending["version_code"] == 6
     assert db.current_version(conn, shelf.id, PKG)["version_code"] == 5
     db.remove_app(conn, root, shelf.id, PKG)
     assert not conn.execute("SELECT 1 FROM state WHERE key LIKE 'android_rejected:%'").fetchone()
@@ -465,9 +465,9 @@ def test_other_signer_becomes_pending(ctx, cfg, conn, clock, tmp_path):
     assert versions(conn, shelf) == {"current": 1, "pending": 2}
     app = db.get_app(conn, shelf.id, PKG)
     assert (app["status"], app["check_result"], app["signer"]) == ("ok", "pending", cert_sha(b"CERT-A"))
-    ctx.sources._latest[url] = Latest(None, "e3||", True)          # та же pending снова — не новая
+    ctx.sources._latest[url] = Latest(None, "e3||", True)          # та же pending снова — решение ещё открыто
     run(ctx, conn, shelf, "check", clock, package=PKG)
-    assert db.get_app(conn, shelf.id, PKG)["check_result"] == "same"
+    assert db.get_app(conn, shelf.id, PKG)["check_result"] == "pending"
 
 
 def test_name_falls_back_to_hint_then_package(ctx, conn, clock, tmp_path):
@@ -921,3 +921,49 @@ def test_recover_marks_old_card_without_a_live_job(conn, clock):
     fetch.recover(conn, clock.iso())
     assert db.get_app(conn, shelf.id, PKG)["status"] == "error"
     assert db.get_app(conn, shelf.id, waiting)["status"] == "queued"
+
+
+def test_same_apk_repairs_file_without_rotation(ctx, cfg, conn, clock, tmp_path):
+    shelf, _ = add_rustore(ctx, conn, clock, make_apk(tmp_path / "a.apk", version_code=5))
+    row = db.current_version(conn, shelf.id, PKG)
+    root = fetch.shelf_root(cfg, shelf)
+    db.pin_version(conn, root, shelf.id, PKG, row["id"])
+    file = root / row["dir"] / db.apk_name(PKG, row["version_name"])
+    data = file.read_bytes()
+    file.unlink()
+    ctx.sources._latest[PKG] = Latest(5, "", False)
+    fetch.check_all(ctx.env, conn, tmp_path / "work")
+    assert file.read_bytes() == data
+    fresh = db.current_version(conn, shelf.id, PKG)
+    assert fresh["id"] == row["id"] and fresh["pinned"]
+
+
+def test_pending_mail_retries_at_night_then_digest_uses_acceptance(ctx, cfg, conn, clock, tmp_path):
+    from dataclasses import replace
+    from appshelf import nightly, notify
+    from test_nightly import digest_env
+    shelf, _ = add_rustore(ctx, conn, clock, make_apk(tmp_path / "a.apk", version_code=1))
+    calls = []
+
+    def send(*args):
+        calls.append(args[0])
+        if len(calls) == 1:
+            raise OSError("mail down")
+
+    ctx.env = replace(ctx.env, send=send)
+    path = make_apk(tmp_path / "b.apk", version_code=2, cert=b"CERT-B")
+    run(ctx, conn, shelf, "upload", clock, package=PKG, path=str(path))
+    ctx.sources._latest[PKG] = Latest(1, "", False)
+    assert len(calls) == 1
+    for _ in range(2):
+        fetch.check_all(ctx.env, conn, tmp_path / "work")
+    assert len(calls) == 2
+    clock.advance(10)
+    store.set_state(conn, notify.DIGEST_SENT + "1", clock.iso())
+    clock.advance(86400)
+    assert db.accept_pending(conn, cfg.archive / shelf.shelf, shelf.id, PKG, now=clock.iso())
+    clock.advance(6 * 86400)
+    env, mails = digest_env(ctx)
+    assert nightly.digests(env, conn) == 1 and f"/android?person=1&q={PKG}" in mails[0][1]
+    fetch.check_all(ctx.env, conn, tmp_path / "work")
+    assert len(calls) == 2

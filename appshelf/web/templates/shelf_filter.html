@@ -14,4 +14,5 @@
   </div>
 </form>
 </details>
+{% if q and not apps and filter_mode != 'all' %}<a href="{{ filter_action | default('/p') }}?{{ (filter_target | default({})) | urlencode }}&amp;q={{ q | urlencode }}">Найти во всех состояниях</a>{% endif %}
 {% if not apps and total %}<p class="empty">Нет совпадений. Измените запрос или <a href="{{ filter_action | default('/p') }}?{{ (filter_target | default({})) | urlencode }}">сбросьте фильтры</a>.</p>{% endif %}

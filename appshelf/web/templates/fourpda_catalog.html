@@ -6,8 +6,21 @@
 <p>Аккаунт <b>{{ connected }}</b> · <a href="/fourpda/{{ who.id }}/connect">Управлять подключением</a></p>
 {% if topic %}<h3>{{ title }}</h3>
 <p><a href="{{ topic }}" target="_blank" rel="noopener noreferrer">Открыть тему на 4PDA</a></p>
-{% for item in files %}<div class="card row"><div class="body"><b>{{ item.name }}</b>{% set tag = tags.get(item.url) %}{% if tag %} <span class="tag{{ ' new' if tag != 'на полке' }}">{{ tag }}</span>{% endif %}</div><div class="act"><form method="post" action="{{ post_url('/android/4pda/add') }}"><input type="hidden" name="url" value="{{ item.url }}"><input type="hidden" name="name" value="{{ title }}"><input type="hidden" name="topic" value="{{ topic }}"><button class="sm">Добавить на мою полку</button></form></div></div>
-{% else %}{% if not error %}<p>На этой странице нет отдельных APK. Если файл находится в другом сообщении, вставьте ссылку на это сообщение в <a href="/android/add">общий поиск</a>.</p>{% endif %}{% endfor %}
+{% if files %}
+<label>Имя файла<input type="search" id="attachment-name"></label>
+<label class="check"><input id="attachment-new" type="checkbox">Только новее выбранного</label>
+<script>
+function filterAttachments() {
+  var q = document.getElementById('attachment-name').value.trim().toLowerCase();
+  var recent = document.getElementById('attachment-new').checked;
+  document.querySelectorAll('[data-attachment]').forEach(function (row) {
+    row.hidden = !row.dataset.attachment.toLowerCase().includes(q) || recent && row.dataset.newer !== '1';
+  });
+}
+document.getElementById('attachment-name').oninput = document.getElementById('attachment-new').onchange = filterAttachments;
+</script>{% endif %}
+{% for item in files %}<div class="card row" data-attachment="{{ item.name }}" data-newer="{{ 1 if tags.get(item.url) == 'новее выбранного' else 0 }}"><div class="body"><b>{{ item.name }}</b>{% set tag = tags.get(item.url) %}{% if tag %} <span class="tag{{ ' new' if tag != 'на полке' }}">{{ tag }}</span>{% endif %}</div><div class="act"><form method="post" action="{{ post_url('/android/4pda/add') }}"><input type="hidden" name="url" value="{{ item.url }}"><input type="hidden" name="name" value="{{ title }}"><input type="hidden" name="topic" value="{{ topic }}"><button class="sm">Добавить на мою полку</button></form></div></div>
+{% else %}{% if not error %}<p>На этой странице нет отдельных APK. Если файл находится в другом сообщении, вставьте ссылку на это сообщение в <a href="{{ post_url('/android/add') }}">общий поиск</a>.</p>{% endif %}{% endfor %}
 {% endif %}
 <p class="hint">Выберите подходящую версию и архитектуру по описанию в теме. Модификации могут иметь другую подпись.
 Наборы APKS/XAPK не поддерживаются. Выбранный APK закрепляется; новую версию добавьте из темы вручную.</p>
@@ -15,5 +28,5 @@
 <p>Для поиска и скачивания войдите своим аккаунтом 4PDA. Подключение других участников вам не передаётся.</p>
 <p><a class="btn" href="/fourpda/{{ who.id }}/connect">Подключить 4PDA</a></p>
 {% endif %}
-<p><a href="/android/add">Общий поиск приложений</a> · <a href="/android">Моя полка</a></p>
+<p><a href="{{ post_url('/android/add') }}">Общий поиск приложений</a> · <a href="{{ post_url('/android') }}">Моя полка</a></p>
 {% endblock %}

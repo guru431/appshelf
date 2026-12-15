@@ -321,3 +321,19 @@ def test_full_version_refresh_raises_when_session_really_expired(ctx, conn, cloc
     ctx.tool.errors["list_purchases"] = SessionExpired("session_expired", "")
     with pytest.raises(SessionExpired):
         removed.check(ctx.env, conn, acct, CATALOG[:1], full=True)
+
+
+def test_nightly_failed_recheck_replaces_negative_and_retries(ctx, conn, clock, monkeypatch):
+    monkeypatch.setattr(removed, "load", lambda: CATALOG[:1])
+    acct = owner(conn, clock)
+    set_session(conn, 1, "ok")
+    store.mark_no_license(conn, acct.id, 1, clock.iso())
+    to_weekday(clock, acct.id % 7)
+    with monkeypatch.context() as m:
+        def fail(_):
+            raise IpatoolError("error", "сбой")
+        m.setattr(ctx.tool, "latest_version_id", fail)
+        assert "справочник удалённых: ошибок 1" in nightly.run(ctx.env, conn)
+    assert store.removed_progress(conn, acct.id)[1]["failed"] == [1]
+    ctx.tool.latest[1] = "900"
+    assert removed.check(ctx.env, conn, acct) == (1, 0, 0)

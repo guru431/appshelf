@@ -42,8 +42,11 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
     def confirm(request: Request, uid: int, error: str = "", status_code: int = 200, refused: bool = False):
         """Подтверждение удаления. Приглашение, по которому человек пришёл, бессрочное: не отключи его —
         удалённый зарегистрируется по той же ссылке снова. Пришёл им один — галочка «отключить» стоит сразу."""
-        with w.conn() as c:
+        with w.conn() as c, store.tx(c):
+            snapshot, apps, versions = jobs.user_removal(c, uid)
             user = people.get_user(c, uid)
+            if user is None:
+                return PlainTextResponse("not found", status_code=404)
             emails = ", ".join([a.email for a in people.accounts_of(c, uid)] +
                                [f"Google {g.email}" for g in people.google_of(c, uid)])
             invite = people.invite_of(c, uid)
@@ -57,7 +60,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
                       question=f"Удалить участника «{user.name}» ({emails})? Полки, история, вход этих аккаунтов "
                                "на сервере, Android-полка и доступ к панели удалятся.",
                       action=f"/admin/users/{uid}/delete", button="Удалить", cancel="/admin", error=error,
-                      refused=refused, option=option)
+                      refused=refused, option=option, hidden={"snapshot": snapshot},
+                      warning=f"Приложений к удалению — {apps}, версий — {versions}.")
 
     def exists(uid: int) -> bool:
         with w.conn() as c:
@@ -121,7 +125,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         return confirm(request, uid, SELF if me else "", refused=me)
 
     @router.post("/users/{uid}/delete", response_class=HTMLResponse)
-    def delete(request: Request, uid: int, disable_invite: str = Form("")):
+    def delete(request: Request, uid: int, disable_invite: str = Form(""), snapshot: str = Form("")):
         if not exists(uid):
             return PlainTextResponse("not found", status_code=404)
         if is_me(request, uid):
@@ -129,9 +133,11 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         try:
             with w.conn() as c:
                 invite = people.invite_of(c, uid)  # после удаления человека его приглашение уже не найти
-                jobs.remove_user(w.cfg, c, uid)
+                jobs.remove_user(w.cfg, c, uid, snapshot)
                 if disable_invite and invite is not None:
                     people.disable_invite(c, invite["id"], w.now())
+        except jobs.RemovalChanged:
+            return confirm(request, uid, "Состав аккаунтов или полок изменился. Проверьте и подтвердите заново.", 409)
         except jobs.ArchiveUnavailable:
             return confirm(request, uid, ARCHIVE_DOWN, 503)
         except jobs.AccountBusy:

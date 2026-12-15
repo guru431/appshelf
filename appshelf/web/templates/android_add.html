@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block main %}
 {% if error %}<div class="banner">{{ error }}</div>{% endif %}
-{% if public %}<p class="banner">Добавление на публичную полку: её видят все участники и гости по PIN. <a href="/android/add">На свою полку</a></p>{% endif %}
+{% if public %}<p class="banner">Добавление на публичную полку: её видят все участники и гости по PIN. <a href="{{ post_url('/android/add') }}">На свою полку</a></p>{% endif %}
 {# Способы добавления — сегментами: виден один раздел, выбор помнит браузер. Без скрипта видны все разделы подряд. #}
 <div data-add>
 <nav class="add-seg" aria-label="Способ добавления" data-add-seg hidden>
@@ -12,11 +12,16 @@
 <h2 id="add-own-title">Из моей полки</h2>
 <p class="hint">Уже скачанное приложение с вашей полки — вместе с сохранёнными версиями; у добавленного можно дополнить историю.</p>
 {% if own_apps %}
+<label class="check"><input type="checkbox" id="new-public">Есть новые версии для публичной</label>
 <div class="card list">
 {% for a in own_apps %}
-<div class="row">
+{% set pending_copy = a.current.sha256 in awaiting %}
+{% set new_copy = not a.paid and not pending_copy and a.current.sha256 not in saved %}
+<div class="row" data-public-new="{{ 1 if new_copy else 0 }}">
   <div class="body"><b>{{ a.name }}</b><div class="meta">{{ a.current['version_name'] }} · {{ a.package }} · {{ sources.get(a.source, a.source) }}</div></div>
-  {% if a.package in on_shelf %}<span class="meta">Уже на публичной</span>{% endif %}
+  {% if pending_copy %}<span class="meta">Ждёт решения по подписи</span>
+  {% elif new_copy %}<span class="meta">Текущей версии нет у гостей</span>
+  {% elif a.package in on_shelf %}<span class="meta">Уже на публичной</span>{% endif %}
   {% if a.paid %}<span class="meta">Купленное — только на своей полке</span>
   {% else %}<details class="pop more"><summary aria-label="Действия с {{ a.name }}">⋯</summary>
     <div class="sheet action-list"><a class="btn secondary" href="{{ post_url(prefix ~ '/add/from-shelf') }}&amp;package={{ a.package | urlencode }}">Сравнить и добавить в публичную</a></div>
@@ -24,7 +29,13 @@
 </div>
 {% endfor %}
 </div>
-{% else %}<p class="empty">На вашей Android-полке пока нет скачанных приложений. <a href="/android">Открыть мою полку</a></p>{% endif %}
+<script>
+document.getElementById('new-public').onchange = function () {
+  var checked = this.checked;
+  document.querySelectorAll('[data-public-new]').forEach(function (row) { row.hidden = checked && row.dataset.publicNew !== '1'; });
+};
+</script>
+{% else %}<p class="empty">На вашей Android-полке пока нет скачанных приложений. <a href="{{ post_url('/android') }}">Открыть мою полку</a></p>{% endif %}
 </section>
 {% endif %}
 <section id="add-search" data-add-part aria-labelledby="add-search-title">
@@ -85,8 +96,17 @@
     Array.prototype.slice.call(results.childNodes).forEach(function (node) { if (node !== list) node.remove(); });
     list.before.apply(list, before); list.after.apply(list, after);
   }
+  results.addEventListener('focusin', function () {
+    // Кнопка повтора и длинные сообщения источника тоже меняют положение строки под пальцем.
+    progress.style.height = progress.offsetHeight + 'px';
+    progress.style.overflowY = 'auto';
+  });
   results.addEventListener('focusout', function () {
-    setTimeout(function () { if (pending) render(pending); }, 0);   // фокус ушёл из результатов — показать отложенное
+    setTimeout(function () {
+      if (results.contains(document.activeElement)) return;
+      progress.style.height = progress.style.overflowY = '';
+      if (pending) render(pending);
+    }, 0);   // фокус ушёл из результатов — показать отложенное
   });
   function addRow(source) {
     var row = document.createElement('p'), title = document.createElement('b'), detail = document.createElement('span');
@@ -98,7 +118,7 @@
     row.append(title, detail, ' ', retry); statuses.append(row); rows[source] = {row: row, detail: detail, retry: retry};
     return rows[source];
   }
-  function renderSource(source, html) {
+  function renderSource(source, html, errors) {
     var fragment = document.createElement('template'); fragment.innerHTML = html;
     var incoming = Array.from(fragment.content.querySelectorAll('[data-result-source]')).filter(
       function (row) { return row.dataset.resultSource === source; });
@@ -106,11 +126,20 @@
     if (!list && incoming.length) {
       list = document.createElement('div'); list.className = 'card list source-results'; results.replaceChildren(list);
     }
+    results.querySelectorAll(':scope > p').forEach(function (node) { node.remove(); });
     if (!list) return;
     list.querySelectorAll('[data-result-source]').forEach(function (row) {
       if (row.dataset.resultSource !== source) return;
       var index = incoming.findIndex(function (next) { return next.dataset.resultKey === row.dataset.resultKey; });
-      if (index < 0) { row.remove(); return; }
+      if (index < 0) {
+        if (!errors) row.remove();
+        else if (!row.querySelector('[data-stale]')) {
+          var note = document.createElement('span');
+          note.dataset.stale = '1'; note.className = 'err'; note.textContent = 'Повтор не удался · прежний результат';
+          row.querySelector('.body').append(note);
+        }
+        return;
+      }
       var next = incoming.splice(index, 1)[0], old = row.querySelector('select'), fresh = next.querySelector('select');
       if (old && fresh && Array.from(fresh.options).some(function (option) { return option.value === old.value && !option.disabled; })) {
         fresh.value = old.value;
@@ -141,6 +170,7 @@
     searchUrl.searchParams.set('q', query);
     if (includeArchitecture) searchUrl.searchParams.set('all_architectures', 'true');
     if (only) {
+      rows[only].error = '';
       searchUrl.searchParams.set('only', only);
       var packages = new Set(Array.from(results.querySelectorAll('[data-result-package]')).map(
         function (row) { return row.dataset.resultPackage; }).filter(Boolean));
@@ -154,23 +184,39 @@
       if (only && data.source !== only) return;
       target.row.className = data.state === 'error' ? 'err' : data.state === 'running' ? 'meta busy' : 'meta';
       target.detail.textContent = (data.state === 'running' ? 'ищем · ' : '') + data.detail;
-      if (data.state === 'error') target.retry.hidden = false;
+      if (data.state === 'error') {
+        target.error = data.detail;
+        target.retry.hidden = false;
+      }
     });
     active.addEventListener('results', function (event) { if (stream === active && !only) render(JSON.parse(event.data)); });
     active.addEventListener('done', function (event) {
       if (stream !== active) return;
       var data = JSON.parse(event.data);
       if (only) {
+        if (pending) render(pending);
+        renderSource(only, data.html, data.errors);
+        var target = rows[only];
+        if (data.errors && !target.error) target.error = 'Часть вариантов проверить не удалось';
         if (!data.errors) {
-          renderSource(only, data.html);
-          if (rows[only].retry !== document.activeElement) rows[only].retry.hidden = true;
+          target.error = '';
+          target.row.className = 'meta';
+          target.detail.textContent = data.count ? 'проверено' : 'не найдено';
+          target.detail.tabIndex = -1;
+          if (target.retry === document.activeElement) target.detail.focus();
+          target.retry.hidden = true;
         }
-      }
-      else render(data);
+      } else render(data);
+      var errors = !!data.errors;
       Object.values(rows).forEach(function (target) {
-        if (target.detail.textContent === 'ожидает') target.detail.textContent = 'не потребовался';
+        if (target.error) {
+          errors = true;
+          target.row.className = 'err';
+          target.detail.textContent = target.error;
+        } else if (target.detail.textContent === 'ожидает') target.detail.textContent = 'не потребовался';
       });
-      finish((data.errors ? 'Поиск завершён с ошибками' : 'Поиск завершён') + ' · найдено вариантов: ' + data.count);
+      var count = only ? results.querySelectorAll('[data-result-key]').length : data.count;
+      finish((errors ? 'Поиск завершён с ошибками' : 'Поиск завершён') + ' · найдено вариантов: ' + count);
     });
     active.addEventListener('failed', function (event) { if (stream === active) finish(JSON.parse(event.data).message); });
     active.onerror = function () { if (stream === active) finish('Соединение с поиском прервалось. Найденные варианты сохранены — повторите запрос.'); };
@@ -189,10 +235,10 @@
 <h2 id="add-play-title">Google Play</h2>
 {% if play_accounts %}
 <form method="post" action="{{ post_url(prefix ~ '/add/play') }}" class="card">
-  <label>Ссылка Google Play или имя пакета<input name="package" placeholder="Ссылка или имя пакета" required>
+  <label>Ссылка Google Play или имя пакета<input name="package" value="{{ input_package }}" placeholder="Ссылка или имя пакета" required>
     <span class="field-hint">Например, https://play.google.com/store/apps/details?id=… или com.example.app</span></label>
   {% if play_accounts | length > 1 %}<label>Каким аккаунтом<select name="account">
-    {%- for g in play_accounts %}<option value="{{ g.id }}">{{ g.email }}</option>{% endfor %}</select></label>
+    {%- for g in play_accounts %}<option value="{{ g.id }}"{{ ' selected' if input_account == g.id }}>{{ g.email }}</option>{% endfor %}</select></label>
   {%- else %}<input type="hidden" name="account" value="{{ play_accounts[0].id }}">{% endif %}
   <button>Проверить и добавить</button></form>
 <p class="hint">До добавления проверяется доставка одним APK: набор файлов (split APK) или некупленное платное не
@@ -202,6 +248,8 @@
 <p class="hint">Google-аккаунт добавлен, но к Google Play ещё не подключён: «Подключить к Google Play» на странице
   <a href="/apple">«Аккаунты»</a>{% if public %} (для публичной полки — аккаунт владельца){% endif %}. Понадобится
   компьютер: ключ для Play берётся со страницы входа Google.</p>
+{% elif not cfg.google_enabled %}
+<p class="hint">Google Play на этом сервере недоступен. Используйте поиск по другим источникам или загрузите свой APK.</p>
 {% else %}
 <p class="hint">Чтобы брать приложения из Google Play, добавьте Google-аккаунт и подключите его к Google Play на
   странице <a href="/apple">«Аккаунты»</a>{% if public %} (для публичной полки — аккаунт владельца){% endif %}.</p>
@@ -213,7 +261,10 @@
   <label>Ссылка на приложение или APK<input name="url" inputmode="url" value="{{ link_url }}" placeholder="https://…" required>
     <span class="field-hint">Страница в Google Play, AppGallery, F-Droid, IzzyOnDroid, APKPure, RuStore, репозиторий
       GitHub, Codeberg или GitLab{% if not public %}, APK на 4PDA{% endif %} или прямая ссылка на файл .apk</span></label>
-  <label>Название (необязательно)<input name="name"></label>
+  <label>Название (необязательно)<input name="name" value="{{ input_name }}"></label>
+  {% if play_accounts|length > 1 %}<label>Аккаунт для ссылки Google Play<select name="account">
+  {% for g in play_accounts %}<option value="{{ g.id }}"{{ ' selected' if input_account == g.id }}>{{ g.email }}</option>{% endfor %}
+  </select></label>{% endif %}
   <label class="check" data-link-apkpure{% if 'apkpure' not in link_url | lower %} hidden{% endif %}><input type="checkbox" name="ack" value="1">Понимаю риск
     APKPure: он распространял подменённые APK; если пакета нет в RuStore, подпись не с чем сверить</label>
   <button>Добавить</button></form>
@@ -266,6 +317,11 @@
     e.preventDefault(); pick(a.hash.slice(1), true);
   });
   try { saved = localStorage.getItem(KEY); } catch (e) {}
+  {% if error %}history.replaceState(null, '', {{ page_url|tojson }} + '#' + {{ ('add-play' if input_package or request.url.path.endswith('/play') else 'add-file' if request.url.path.endswith('/upload') else 'add-link' if request.url.path.endswith('/link') else 'add-search') | tojson }});{% endif %}
+  window.addEventListener('hashchange', function () {
+    var id = location.hash.slice(1);
+    if (ids.includes(id)) pick(id, false);
+  });
   var asked = location.hash.slice(1), form = {{ ('add-search' if q else 'add-link' if link_url else '') | tojson }};
   root.classList.add('segmented'); nav.hidden = false;
   pick(ids.indexOf(asked) >= 0 ? asked : form || (ids.indexOf(saved) >= 0 ? saved : ids[0]), false);

@@ -22,7 +22,7 @@ from ..android.sources import Sources
 from ..config import GB, Config, from_env
 from ..nightly import result_for
 from . import accounts, admin, android, google_signin, pwa, signin
-from .common import ACCT_COOKIE, THEMES, WebCtx, back, back_to, filter_shelf, mutation_kind, qr_png, safe_next
+from .common import ACCT_COOKIE, THEMES, WebCtx, back, back_to, filter_shelf, mutation_kind, parse_app_id, qr_png, safe_next
 from .login import Limiter, LoginFlow
 
 PUBLIC = ("/healthz", "/login", "/login/code", "/login/cancel", "/p", "/p/forget", "/theme",
@@ -64,15 +64,6 @@ def progress_text(p: dict) -> str:
 
 def counts_text(p: dict) -> str:
     return f"найдено {p['added']}, нет лицензии {p['missing']}, ошибок {p['errors']}"
-
-
-APP_ID_RE = re.compile(r"^\s*(?:id)?(\d{5,12})\s*$|/id(\d{5,12})(?:[/?#]|$)")
-
-
-def parse_app_id(ref: str) -> int | None:
-    """ID App Store из ввода: 492224193, id492224193 или ссылка apps.apple.com/…/id492224193."""
-    m = APP_ID_RE.search(ref.strip())
-    return int(m.group(1) or m.group(2)) if m else None
 
 
 def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=time.monotonic, send=notify.send_mail,
@@ -248,6 +239,12 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         return Response((Path(__file__).parent / "templates" / "device-profile.js").read_text(encoding="utf-8"),
                         media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/pwa/public.webmanifest")
+    def guest_manifest():
+        return JSONResponse({**pwa.MANIFEST, "id": "/p", "start_url": "/p", "scope": "/p",
+                             "name": "Публичная полка", "short_name": "Публичная полка"},
+                            media_type="application/manifest+json")
+
     @app.get("/pwa/manifest.webmanifest")
     def pwa_manifest():
         return JSONResponse(pwa.MANIFEST, media_type="application/manifest+json")
@@ -275,6 +272,8 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             nightly = (store.get_state(c, "nightly_last"), result_for(store.get_state(c, "nightly_result"), a.email))
             busy = store.has_active_jobs(c, a.id)
             waiting = {x.app_id: store.waiting_reason(c, a.id, x.app_id) for x in apps if x.status == "queued"}
+            refreshing, refresh_error, _ = store.refresh_status(c, a.id)
+            checking, last = store.removed_progress(c, a.id)
             updated = store.updated_ids(c, a.id)
         banners = [error] if error else []
         try:
@@ -296,6 +295,8 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         checkable = any(x.current is not None and x.status in ("ok", "error") for x in apps)
         apps, filters = filter_shelf(apps, request, fresh)
         return w.page(request, "catalog.html", "catalog", status_code, apps=apps, banners=banners, nightly=nightly,
+                      refreshing=refreshing, refresh_error=refresh_error, last=last,
+                      progress=progress_text(checking) if checking else "",
                       busy=busy, statuses=statuses, fresh=fresh, waiting=waiting, status_url=f"/api/status?account={a.id}", **filters,
                       public_url=lambda d, f: cfg.shelf_url(a, d, f), state_links=state_links, checkable=checkable,
                       pin_snapshot=store.pin_snapshot, filter_action="/", filter_target={"os": "apple", "account": a.id},
@@ -308,9 +309,9 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         if android.default_section(request.headers.get("user-agent", ""), request.cookies.get(android.OS_COOKIE),
                                    explicit or None) == "android":
             return back("/android")
-        if request.state.acct is None:
-            return back("/apple")
-        resp = catalog_page(request)
+        if request.state.acct is None and not explicit and not request.cookies.get(android.OS_COOKIE):
+            return back("/android")
+        resp = catalog_page(request) if request.state.acct else back("/apple")
         if explicit == "apple":
             android.set_section(w, resp, "apple")
         return resp
@@ -339,6 +340,8 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         return Response(qr_png(url), media_type="image/png", headers={"Cache-Control": "private, no-store"})
 
     def matches(needle: str, alias: dict, app_id: int, *texts: str) -> bool:
+        if exact := parse_app_id(needle):
+            return app_id == exact
         return any(needle in t.casefold() for t in texts) or needle in alias.get(app_id, "")
 
     @app.get("/history", response_class=HTMLResponse)
@@ -346,6 +349,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         aid = request.state.acct.id
         with w.conn() as c:
             rows = store.list_purchases(c, aid)
+            published = {x.app_id: x for x in store.list_apps(c, aid)}
             refreshed = store.history_refreshed_at(c, aid)
             refreshing, refresh_error, refresh_error_at = store.refresh_status(c, aid)
             busy = store.has_active_jobs(c, aid)
@@ -364,7 +368,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             ndir = ("asc" if dir == "desc" else "desc") if k == sort else kdir
             links.append((lbl, "/history?" + urlencode({"q": q, "sort": k, "dir": ndir, "account": aid}),
                           ("↓" if dir == "desc" else "↑") if k == sort else ""))
-        return w.page(request, "history.html", "history", rows=rows, q=q, refreshed=refreshed, busy=busy,
+        return w.page(request, "history.html", "history", published=published, rows=rows, q=q, refreshed=refreshed, busy=busy,
                       refreshing=refreshing, refresh_error=refresh_error, refresh_error_at=refresh_error_at,
                       progress=progress_text(checking) if checking else "", sort=sort, dir=dir, sort_links=links,
                       status_url=f"/api/status?account={aid}",
@@ -377,7 +381,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         with w.conn() as c:
             rows = {r["app_id"]: r for r in store.list_purchases(c, aid)}
             no_license = store.no_license_ids(c, aid)
-            published = {x.app_id for x in store.list_apps(c, aid)}
+            published = {x.app_id: x for x in store.list_apps(c, aid)}
             refreshing, _, _ = store.refresh_status(c, aid)
             busy = store.has_active_jobs(c, aid)
             progress, last = store.removed_progress(c, aid)
@@ -406,7 +410,9 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         if shown != "all":
             items = [i for i in items if i["status"] == shown]
         needle = q.strip().casefold()
-        if needle:
+        if exact := parse_app_id(needle):
+            items = [i for i in items if i["id"] == exact]
+        elif needle:
             items = [i for i in items if needle in i["name"].casefold() or needle in i["catalog_name"].casefold()
                      or needle in i["aliases"]]
         order = {"owned": 0, "failed": 1, "unknown": 1, "missing": 2}
@@ -414,7 +420,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         filters = [(s, label, counts[s] if s != "all" else sum(counts.values()))
                    for s, label in BLOCKED_FILTERS.items() if s != "failed" or counts[s] or shown == s]
         return w.page(request, "blocked.html", "blocked", status_code, items=items, counts=counts, q=q,
-                      shown=shown, filters=filters,
+                      shown=shown, filters=filters, published=published,
                       checking=refreshing == "check_removed", busy=busy, add_error=add_error, add_ref=add_ref,
                       progress=progress_text(progress) if progress else "",
                       last=last and {"at": last["at"], "text": counts_text(last)},
@@ -432,10 +438,10 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         return done(request, f"/blocked?account={request.state.acct.id}")
 
     @app.post("/blocked/add", response_class=HTMLResponse)
-    def add_by_link(request: Request, ref: str = Form("")):
+    def add_by_link(request: Request, ref: str = Form(""), q: str = Form(""), status: str = Form("")):
         app_id = parse_app_id(ref)
         if app_id is None:
-            return blocked_page(request, "", 400, add_ref=ref,
+            return blocked_page(request, q, 400, shown=status, add_ref=ref,
                                 add_error="Не похоже на ссылку App Store или ID — пример: apps.apple.com/ru/app/…/id492224193")
         with w.conn() as c:
             store.add_manual(c, request.state.acct.id, app_id, now())
@@ -448,6 +454,23 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             store.enqueue_once(c, aid, "refresh_history", None, now())
             store.enqueue_once(c, aid, "check_removed", None, now())  # удалённые из App Store — по справочнику
         return done(request, f"/history?account={aid}")
+
+    @app.post("/apps/batch")
+    def publish_selected(request: Request, ids: list[int] = Form([]), confirm: str = Form(""),
+                         target: str = Form("", alias="back")):
+        a = request.state.acct
+        target = safe_next(target)
+        with w.conn() as c:
+            wanted = set(ids)
+            rows = [r for r in store.list_purchases(c, a.id) if r["app_id"] in wanted and not r["published"]]
+            if confirm == "1":
+                for row in rows:
+                    store.publish(c, a.id, row["app_id"], now())
+                return done(request, target)
+        return w.page(request, "confirm.html", "history", question=f"Публикация для {a.email}",
+                      batch=rows, action="/apps/batch", button=f"Опубликовать {len(rows)}", cancel=target,
+                      hidden={"back": target, "confirm": 1}, refused=not rows,
+                      error="" if rows else "Нет выбранных покупок, которые ещё можно опубликовать.")
 
     @app.post("/apps/{app_id}/publish")
     def publish(request: Request, app_id: int, back_url: str = Form("", alias="back")):

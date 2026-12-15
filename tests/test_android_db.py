@@ -157,13 +157,16 @@ def test_failed_rotation_keeps_rows_and_files(conn, tmp_path, accept):
     assert all((root / r["dir"]).is_dir() for r in before)
 
 
-def test_new_pending_replaces_old_pending(conn, tmp_path):
+def test_new_pending_requires_explicit_choice(conn, tmp_path):
     root, sid = shelf_with_app(conn, tmp_path)
     add(conn, root, sid, v(1))
     assert add(conn, root, sid, v(2, signer=B)) == "pending"
-    assert add(conn, root, sid, v(3, signer=B)) == "pending"
+    assert add(conn, root, sid, v(3, signer=B)) == "candidate"
     view = db.list_apps(conn, sid)[0]
-    assert (view.current["version_code"], view.pending["version_code"]) == (1, 3)
+    assert (view.current["version_code"], view.pending["version_code"]) == (1, 2)
+    assert len(view.versions) == 1 and not db.downloadable_version(conn, sid, "ru.x", view.candidate["id"])
+    assert db.choose_pending(conn, root, sid, "ru.x", view.pending["id"], view.candidate["id"], True)
+    assert db.list_apps(conn, sid)[0].pending["version_code"] == 3
     assert not (root / "ru.x-2").exists() and (root / "ru.x-3").exists()
 
 

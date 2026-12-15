@@ -13,7 +13,7 @@
   {% if error %}<p class="err">{{ error }}</p>{% endif %}
   {% if closed %}<p>Ввод PIN временно закрыт, попробуйте позже.</p>
   {% else %}
-  <form method="post" action="{{ post_url('/p') }}">
+  <form method="post" action="{{ guest_target }}">
     <label>PIN-код полки<input class="code" name="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required autofocus></label>
     <button>Открыть</button>
   </form>

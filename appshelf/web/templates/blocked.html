@@ -2,6 +2,7 @@
 {% block main %}
 <p>Удалённые из App Store приложения (банки и их клоны, VK, МАКС…): Apple их не показывает в истории покупок,
 но то, что есть у вашего Apple ID, скачивается. Не удавшуюся проверку повторит следующая.</p>
+<a href="#add-ref">Добавить по ссылке или ID</a>
 <nav class="sortbar" aria-label="Состояние в аккаунте">
   {%- for value, label, n in filters %}<a href="/blocked?{{ {'status': value, 'q': q, 'account': acct.id} | urlencode }}"
     {%- if shown == value %} class="on" aria-current="true"{% endif %}>{{ label }} · {{ n }}</a>{% endfor %}
@@ -16,6 +17,8 @@
 <form method="get" action="/blocked" class="search"><input type="hidden" name="status" value="{{ shown }}">
   <input type="hidden" name="account" value="{{ acct.id }}">
   <input type="search" name="q" value="{{ q }}" placeholder="Поиск: сбер, vk, max, тинькофф…" aria-label="Поиск по справочнику"></form>
+{% from "publish.html" import selection, publication with context %}
+{{ selection() }}
 <div class="card list">
 {% for i in items %}
 <div class="row">
@@ -24,8 +27,7 @@
     {%- if i.version %}{{ i.version }}{% if i.version_at %} · проверено {{ i.version_at[8:10] }}.{{ i.version_at[5:7] }}{% endif %} · {% endif -%}
     {%- if i.name != i.catalog_name %}{{ i.catalog_name }} · {% endif -%}
     ID {{ i.id }}{% if i.deferred %} · {{ i.deferred }}{% endif %}</div></div>
-  {% if i.status == 'owned' %}<div class="act">{% if i.published %}<span class="meta done">в каталоге</span>{% else %}
-    <form method="post" action="{{ post_url('/apps/' ~ i.id ~ '/publish') }}"><input type="hidden" name="back" value="{{ here }}"><button class="sm tint">Опубликовать</button></form>{% endif %}</div>{% endif %}
+  {{ publication(i.id, i.name, i.status == 'owned') }}
 </div>
 {% else %}
 <div class="row hint">{% if q %}Ничего не найдено{% elif shown == 'owned' %}В аккаунте пока ничего не найдено{% else %}Здесь пусто{% endif %}
@@ -33,9 +35,10 @@
 {% endfor %}
 </div>
 <form method="post" action="{{ post_url('/blocked/add') }}">
+  <input type="hidden" name="q" value="{{ q }}"><input type="hidden" name="status" value="{{ shown }}">
   <p class="hint">Нет в справочнике — вставьте ссылку App Store или ID приложения.</p>
-  <div class="field"><input name="ref" value="{{ add_ref }}" placeholder="Ссылка или ID" aria-describedby="add-ref-hint"><button>Добавить</button></div>
+  <div class="field"><input id="add-ref" {% if add_error %}autofocus aria-invalid="true" {% endif %}name="ref" value="{{ add_ref }}" placeholder="Ссылка или ID" aria-describedby="add-ref-hint"><button>Добавить</button></div>
   <p class="hint" id="add-ref-hint">Например, apps.apple.com/ru/app/…/id492224193 или 492224193</p>
-  {% if add_error %}<p class="err">{{ add_error }}</p>{% endif %}
+  {% if add_error %}<p role="alert" class="err">{{ add_error }}</p>{% endif %}
 </form>
 {% endblock %}

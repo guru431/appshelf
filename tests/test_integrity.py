@@ -671,3 +671,26 @@ def test_android_deep_sha_mismatch(ctx, cfg, conn, clock, tmp_path):
     with open(f, "ab") as out:
         out.write(b"x")
     assert kinds(integrity.check(cfg, conn)) == ["apk_size"]
+
+
+def test_compare_legacy_snapshot_is_read_only(tmp_path):
+    from test_migrate import v1
+    old = tmp_path / "old.db"
+    v1(old)
+    original = old.read_bytes()
+    with pytest.raises(integrity.DbError, match="before.*верси"):
+        integrity.compare_snapshots(old, old)
+    assert old.read_bytes() == original
+
+
+def test_snapshot_comparison_reports_last_accepted_and_manual_file(conn, cfg, clock, tmp_path):
+    from test_link import put_version
+    acct = owner(conn, clock)
+    shelf = put_version(cfg, conn, clock, acct.user_id, "ru.pkg", 1)
+    conn.execute("UPDATE android_versions SET pinned=1, source='upload' WHERE shelf_id=?", (shelf.id,))
+    first = integrity.backup(cfg.db, tmp_path / "first")
+    conn.execute("UPDATE android_versions SET role='pending', pinned=0 WHERE shelf_id=?", (shelf.id,))
+    second = integrity.backup(cfg.db, tmp_path / "second")
+    [app] = integrity.compare_snapshots(first, second)["applications"]
+    assert app["lost_last_accepted"] and app["pending"] == ["1"] and app["current"] is None
+    assert app["lost_pinned"] == ["1"] and app["lost_uploads"] == ["1"]

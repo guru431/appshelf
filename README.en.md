@@ -323,7 +323,10 @@ signed-in people; the choice is in the section's Shelf menu: "Личные" (Per
 "Accounts" page offers "Link": the second person's Google accounts and Android shelf move to the first, the second
 person is deleted, and signing in with any of their accounts opens all of the first person's shelves. The server
 decides who stays: the person with an Apple ID; if neither has one — the owner, otherwise whoever signed in to this
-browser first. An app present on both Android shelves stays with the one who stays. A link cannot be undone. Two
+browser first. For matching packages, the receiving shelf keeps its history by default. You can import unique
+accepted builds with the same signer and choose one pin per app. The server checks both histories, available space
+and the copied files. Restore the APK or remove the empty receiving card before linking. Changed versions require
+fresh confirmation. A link cannot be undone. Two
 people who each have an Apple ID cannot be linked, and an Apple ID never moves to another person: a shared Apple ID
 would open someone else's personal shelves. Do not link an account several people use.
 
@@ -332,6 +335,17 @@ deleted together with their Android shelf. A deleted Google account can be added
 
 An iPhone Home Screen web app keeps its cookies apart from Safari, and the return from Google may land in Safari
 instead of the web app; then sign in there with an Apple ID or open the page in Safari.
+
+A first Google-only sign-in opens Android unless a section or return address was selected. People with the
+same name are distinguished by number in the shelf menu and mail preferences.
+
+### Apple catalog
+
+Search purchases, removed apps or the catalog by numeric ID or App Store link. Select several apps and use
+"Проверить выбранные" to review the Apple ID and list before publishing. The rows show queue status, errors
+and available versions. An empty catalog shows the initial import progress. The versions dialog lists requirements,
+build, size and date for every IPA. On iPhone, check the iPad-only warning before offloading an app and save
+your data before rolling back.
 
 ## Removed apps
 
@@ -399,6 +413,14 @@ Design (Russian): [docs/superpowers/specs/2026-10-28-android-design.md](docs/sup
 (stages 1–5 are done: RuStore, direct link, uploaded file, public shelf by PIN, Google sign-in and linking, Google
 Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
 
+- **Check the shelf.** "Проверить обновления всех" queues checks and counts existing jobs, manual choices
+  and disconnected stores. Only the owner can check the public shelf. Select a connected account to switch to
+  Google Play. The server verifies the APK before changing the source. When switching stores you can cancel
+  a Play check waiting for reconnection.
+- **Build selection.** Exact F-Droid and IzzyOnDroid links take precedence over device preferences.
+  For a newer build, review the list of files to be removed and pin a version if needed. Filter 4PDA attachments
+  by name or show only those newer than your selection. In the comparison, "Выбрать эту сборку" changes the download,
+  QR code, warnings and release notes together.
 - **Sources.** "Add" has the segments "Поиск · Ссылка · Google Play · Файл" (Search · Link · Google Play · File).
   The combined search by name, package or link covers RuStore, F-Droid, the F-Droid archive, IzzyOnDroid, GitHub,
   Codeberg, GitLab, Google Play, AppGallery, APKPure and your connected 4PDA account. Choose a source and, for F-Droid, a version
@@ -460,7 +482,10 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   moved under one when `appshelf-web` starts. The night does not download a pending or rejected version
   again (same source and versionCode). The owner gets a mail about a version with a new key on their own and the
   public shelf (one per decision); the night's result adds "ждут решения по подписи: K" (awaiting a signature
-  decision).
+  decision). Failed notifications are retried nightly while a decision is open. Automatic checks keep the pending APK.
+  If you manually add another differently signed APK, choose which one to review. Only then is the other file removed.
+  After the first such conflict the database requires schema 14 or newer because earlier code cannot distinguish
+  the second unaccepted build.
 - **What's new.** Each version has a collapsed "Что нового" (What's new) text, for guests too: from a GitHub,
   Codeberg or GitLab release, F-Droid and IzzyOnDroid `whatsNew` (Russian, else English) and RuStore. Plain text
   only, up to 2000 characters, the last three versions are kept.
@@ -473,7 +498,8 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   failed update or a pending signature decision does not trigger cleanup. In "Версии и закрепления" (Versions and
   pins) an old APK can be deleted manually after confirmation, pinned ones included; the current version and a build
   awaiting a signature decision cannot be deleted this way. Its person can do this on a personal shelf, the owner on
-  the public one. Identical APKs are not added twice. A different signature requires confirmation;
+  the public one. Identical APKs are not added twice. If a file is missing or has the wrong size,
+  a verified copy with the same SHA-256 restores it while retaining its links, history and pin. A different signature requires confirmation;
   accepting an older build adds it to the list while keeping the latest as the default. Selecting a version updates
   the download, details, shared link and QR code; reloading selects the latest again. Android may require removing
   the newer app and its data before installing an older build. "⋯" manages pins and sources; unpinning removes
@@ -600,6 +626,8 @@ hints, search and filters; guests cannot manage the shelf.
   automatically published. Guests and people pick an older version in the card's "Версия" (Version) list; download
   and QR follow the choice. 4PDA and uploaded files get no nightly updates on the public shelf either; a 4PDA copy
   never contacts 4PDA (it has no "Повторить" (Retry)), new versions arrive by copying again.
+  In "Из моей полки", filter by current APK hashes missing from accepted public builds. Repeat the comparison
+  after a partial copy. Guests can install a separate "Публичная полка" shortcut to `/p`. Link filters survive PIN entry.
 - **QR code** — the QR icon button to the right of "Скачать APK" reveals it on each public app, including on the
   guest page after entering the PIN. It links directly to the current APK; updates keep the link, while changing
   the PIN or shelf token invalidates old codes.
@@ -637,6 +665,9 @@ Sent through the local `sendmail`; recurring ones once per episode. To the owner
 sign-in expired, low disk space, their account's Google Play connection expired, a new person, a sign-in as the owner
 in a browser without the owner's entry, public shelf PIN entry closed, an Android version with another key (own and
 public shelves), the nightly integrity check found problems.
+
+The digest counts a newly accepted APK from the date it became current. Each version links to the corresponding
+shelf and app after sign-in.
 
 The weekly digest "что обновилось на полках" (what was updated on the shelves) goes to every person at most once in
 7 days and is not sent when empty: new versions on the shelves of their Apple IDs and their Android shelf, for the
@@ -729,7 +760,10 @@ A file restore set is a database snapshot and an IPA/APK archive copy. Checking 
 Sign-ins and automatic updates need a separate check.
 
 `appshelf restore-compare --before <snapshot> --after <snapshot>` compares snapshots read-only and reports shelf and
-version changes, file sizes, personal APK uploads and changes to pins.
+version changes, file sizes, personal APK uploads and changes to pins. The `applications` section lists each app's
+current and accepted versions after restore, pending decisions and losses of the last accepted version, pins
+and uploaded files. Use `check` to verify the files themselves. For incompatible snapshots the error identifies
+the side of the comparison, schema number and missing fields.
 
 `appshelf restore-set --out /backup/appshelf/2026-11-18` prepares both components. Use a new directory in private
 storage outside the served archive. The command moves `appshelf.db` and `pub/` into that directory after checking

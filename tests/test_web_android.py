@@ -111,7 +111,7 @@ def test_explicit_apple_on_android_phone_shows_apple(web):
     r = web.client.get("/?os=apple", headers={"User-Agent": UA_ANDROID}, follow_redirects=False)
     assert r.status_code == 200 and "Каталог пуст" in r.text
     assert r.cookies.get("appshelf_os") == "apple"
-    assert 'href="/android"' in r.text and 'href="/?os=apple"' in r.text      # переключатель Apple/Android
+    assert 'href="/android?person=1"' in r.text and 'href="/?os=apple&amp;account=1"' in r.text      # переключатель Apple/Android
 
 
 def test_add_from_rustore_search_and_install_link(web, conn, tmp_path):
@@ -647,3 +647,79 @@ def test_app_starts_with_broken_sources_ca(cfg, conn, tmp_path):
 def test_android_pages_need_login(make_web, cfg, conn, path):
     r = make_web(cfg, conn).client.get(path, follow_redirects=False)
     assert r.status_code in (303, 401)
+
+
+def test_fdroid_newer_build_reconfirms_after_pin(web, conn, tmp_path, cfg):
+    from helpers import confirmation_form
+    add_link(web, conn, tmp_path, version_code=2)
+    sid = shelf(conn).id
+    old = make_apk(tmp_path / "old.apk", version_code=1, version_name="1.0")
+    web.client.post(f"/android/apps/{PKG}/upload", files={"file": ("old.apk", old.read_bytes())})
+    work(web, conn)
+    old = db.list_apps(conn, sid)[0].kept
+    web.sources.apks[PKG + "@3"] = make_apk(tmp_path / "new.apk", version_code=3)
+    url = "/android/add/source"
+    data = {"source": "fdroid_archive", "package": PKG, "ref": PKG + "@3"}
+    page = web.client.post(url, data=data)
+    assert db.build_label(old) in page.text and db.take_job(conn) is None
+    action, data = confirmation_form(page.text, url)
+    db.pin_version(conn, cfg.archive / shelf(conn).shelf, sid, PKG, old["id"])
+    stale = web.client.post(action, data=data)
+    assert stale.status_code == 409 and db.take_job(conn) is None
+    web.client.approve(url, page=stale.text)
+    work(web, conn)
+    app = db.list_apps(conn, sid)[0]
+    assert app.source == "link" and [v["version_code"] for v in app.versions] == [3, 2, 1]
+
+
+def test_play_switch_and_explicit_cancel_of_paused_check(web, conn, clock, tmp_path):
+    add_link(web, conn, tmp_path, version_code=2)
+    gid = people.create_google(conn, 1, "sub-1", "g@example", "G", clock.iso())
+    people.set_play(conn, gid, "ok", clock.iso())
+    url = f"/android/apps/{PKG}/source"
+    web.sources.apks[PKG] = make_apk(tmp_path / "store.apk", version_code=3)
+    response = web.client.post(url, data={"source": "play", "account": gid}, follow_redirects=False)
+    assert response.status_code == 303
+    work(web, conn)
+    sid = shelf(conn).id
+    app = db.get_app(conn, sid, PKG)
+    assert (app["source"], app["google_account_id"]) == ("play", gid)
+    checked = db.enqueue(conn, sid, "check", clock.iso(), package=PKG)
+    people.set_play(conn, gid, "expired", clock.iso())
+    assert web.client.post(url, data={"source": "rustore"}).status_code == 409
+    assert web.client.post(url, data={"source": "rustore", "cancel_wait": "1"}, follow_redirects=False).status_code == 303
+    assert conn.execute("SELECT status FROM android_jobs WHERE id=?", (checked,)).fetchone()[0] == "cancelled"
+    work(web, conn)
+    assert db.get_app(conn, sid, PKG)["source"] == "rustore"
+
+
+def test_bulk_check_and_active_filter_keep_current_download(web, conn, tmp_path):
+    add_link(web, conn, tmp_path, version_code=2)
+    for count in (1, 0):
+        response = web.client.post("/android/check-all")
+        assert f"В очередь добавлено {count}" in response.text
+    page = web.client.get("/android?filter=active").text
+    assert "проверка · в очереди" in page and "Скачать APK" in page
+    assert conn.execute("SELECT count(*) FROM android_jobs WHERE status='queued'").fetchone()[0] == 1
+
+
+def test_exact_fdroid_link_preselects_code(web):
+    builds = tuple(fdroid_index.Build(str(i), i, f"{i}.apk", str(i) * 64, "", ()) for i in (2, 1))
+    web.sources.found = [Option("fdroid_archive", PKG, PKG, "Пример", builds=builds)]
+    page = search_results(web, f"https://f-droid.org/archive/{PKG}_1.apk")
+    assert "data-exact" in page and f'value="{PKG}@1@{"1" * 64}" selected' in page
+
+
+def test_split_warning_keeps_provenance_after_repeat(web, conn, tmp_path, monkeypatch):
+    web.sources.apks[PKG] = make_apk(tmp_path / "v1.apk", version_code=1)
+    web.client.post("/android/add/link", data={"url": f"https://apkpure.com/x/{PKG}", "ack": "1"})
+    work(web, conn)
+    web.sources._latest[PKG] = Latest(2, "", True)
+    def split(*args, **kwargs):
+        raise fetch.SplitOnly("только XAPK")
+
+    monkeypatch.setattr(web.sources, "fetch", split)
+    for _ in range(2):
+        fetch.check_all(web.app.state.w.env, conn, tmp_path / "work")
+        page = web.client.get("/android").text
+        assert fetch.SPLIT_UPDATE in page and fetch.NOT_VERIFIED in page

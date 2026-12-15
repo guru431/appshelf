@@ -4,13 +4,13 @@
 {% block main %}
 {% for b in banners %}<div class="banner">{{ b }}</div>{% endfor %}
 {% if guest %}
-<p><a class="btn pill" href="{{ prefix }}/add">Добавить в публичную</a></p>
+<p><a class="btn pill" href="{{ post_url(prefix ~ '/add') }}">Добавить в публичную</a></p>
 {% endif %}
 {% for j in jobs %}
 <div class="card row">
   <div class="body"><b>{{ j.title }}</b>
     {% if j.status == 'error' %}<div class="err">не добавлено: {{ j.error }}</div>
-    {% if edit and j.query %}<a href="{{ prefix }}/add?q={{ j.query | urlencode }}">Найти в других источниках</a>{% endif %}
+    {% if edit and j.query %}<a href="{{ post_url(prefix ~ '/add') }}&amp;q={{ j.query | urlencode }}">Найти в других источниках</a>{% endif %}
     {% if edit and j.split_only %}
       {% for a in j.alternatives %}
       <form method="post" action="{{ post_url(prefix ~ '/jobs/' ~ j.id ~ '/alternative') }}" class="install">
@@ -24,6 +24,7 @@
   {% if j.status == 'error' and edit %}<form method="post" action="{{ post_url(prefix ~ '/jobs/' ~ j.id ~ '/dismiss') }}" class="act"><button class="sm secondary">Скрыть</button></form>{% endif %}
 </div>
 {% endfor %}
+{% if edit and total %}<form method="post" action="{{ post_url(prefix ~ '/check-all') }}"><button class="sm secondary">Проверить обновления всех</button></form>{% endif %}
 {% include 'shelf_filter.html' %}
 {% if space %}
 <details class="card"><summary>Место на полке</summary><p class="meta">
@@ -33,7 +34,7 @@
 {% endif %}
 {% if apps or total %}{% include 'device_profile.html' %}{% endif %}
 {% if not apps and not total and not jobs %}<p class="empty">{% if public %}На публичной полке пусто.{% else %}На полке пусто.{% endif %}
-  {%- if edit %} <a href="{{ prefix }}/add">Добавьте приложение</a> — из RuStore, по ссылке с сайта или своим файлом.{% endif %}</p>{% endif %}
+  {%- if edit %} <a href="{{ post_url(prefix ~ '/add') }}">Добавьте приложение</a> — из RuStore, по ссылке с сайта или своим файлом. {% if not public %}<a href="/android/public">Публичная полка</a>{% endif %}{% endif %}</p>{% endif %}
 {% if apps or total %}{% call tip('android', 'Как ставить с полки') %}
   <ol>
     <li>«Скачать APK» → «Открыть» в уведомлении загрузки → «Установить».</li>

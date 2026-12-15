@@ -1,6 +1,11 @@
 {% extends "base.html" %}
 {% from "help_parts.html" import ios_steps, dialog, help_button, tip %}
 {% block main %}
+{% macro devices(v) %}{{ {'iphone':'iPhone', 'ipad':'только iPad', 'iphone,ipad':'iPhone и iPad'}.get(v.device_family, 'устройства не указаны') }}{% endmacro %}
+{% macro install(v, label) -%}
+{% if iphone and v.device_family == 'ipad' %}<strong class="err">Только iPad · на iPhone не установится</strong>
+{% else %}<a href="itms-services://?action=download-manifest&amp;url={{ public_url(v.dir, 'manifest.plist') }}">{{ label }}</a>{% endif -%}
+{% endmacro %}
 {% macro version_qr(a, v) %}
 <button type="button" class="sm secondary qr-toggle" data-qr-toggle aria-controls="qr-{{ a.app_id }}-{{ v['id'] }}"
   aria-expanded="false" aria-label="Показать QR-код для {{ a.name }} {{ v['version'] }}" title="QR-код для iPhone">
@@ -15,10 +20,15 @@
 {% for b in banners %}<div class="banner">{{ b }}</div>{% endfor %}
 {% include 'shelf_filter.html' %}
 {% if state_links or checkable %}<div class="sortbar">
-  {%- for value, label, n in state_links %}<a href="/?os=apple&amp;filter={{ value }}"{% if filter_mode == value %} class="on" aria-current="true"{% endif %}>{{ label }} · {{ n }}</a>{% endfor %}
+  {%- for value, label, n in state_links %}<a href="/?os=apple&amp;filter={{ value }}&amp;account={{ acct.id }}&amp;q={{ q | urlencode }}"{% if filter_mode == value %} class="on" aria-current="true"{% endif %}>{{ label }} · {{ n }}</a>{% endfor %}
   {%- if checkable %}<form method="post" action="{{ post_url('/apps/check') }}"><button class="sm secondary">Проверить обновления всех</button></form>{% endif %}
 </div>{% endif %}
-{% if not apps and not total %}<p class="empty">Каталог пуст. Опубликуйте приложение на странице <a href="/history">«Покупки»</a>.</p>
+{% if not apps and not total %}<div class="card">Каталог пуст.
+{% if refreshing %}<p data-history-progress {% if refreshing != 'check_removed' %}hidden{% endif %}>Проверяю справочник удалённых… <span id="progress">{{ progress }}</span></p>
+{% if refreshing == 'refresh_history' %}<p data-history-stage>Загружаю покупки…</p>{% endif %}{% endif %}
+{% if refresh_error %}<p class="err">{{ refresh_error }}</p><form method="post" action="{{ post_url('/history/refresh') }}"><button>Обновить историю</button></form>{% endif %}
+{% if last and last.errors %}<p class="err">Ошибок проверки удалённых — {{ last.errors }}. Повторите проверку в «Удалённых».</p>{% endif %}
+Опубликуйте приложение на странице <a href="{{ post_url('/history') }}">«Покупки»</a> или <a href="{{ post_url('/blocked') }}">«Удалённые»</a>.</div>
 {% else %}{% call tip('apple', 'Как ставить с полки') %}
   <ol>
     <li>На iPhone открывайте полку в Safari; «Поделиться» → «На экран „Домой“» — она откроется как приложение.</li>
@@ -35,7 +45,7 @@
     <div><b>{{ a.name }}</b>
       {%- if a.app_id in fresh %}{% set d = a.current['downloaded_at'] %} <span class="tag new">новая версия · {{ d[8:10] }}.{{ d[5:7] }}</span>{% endif %}</div>
     {% if a.current %}
-    <div class="meta">{{ a.current['version'] }} · iOS {{ a.current['min_ios'] }}+ · {{ a.current['size'] | mb }} МБ
+    <div class="meta">{{ a.current['version'] }} · {{ devices(a.current) }} · iOS {{ a.current['min_ios'] }}+ · {{ a.current['size'] | mb }} МБ
       {%- set b = a.current['built'] %}{% if b %} · сборка {{ b[8:10] }}.{{ b[5:7] }}.{{ b[:4] }}{% endif %}
       {%- if a.current['pinned'] %} <span class="tag">закреплена</span>{% endif %}</div>
     {% endif %}
@@ -43,7 +53,10 @@
     {% if a.current %}
     {# как у Android-карточки: QR — значком у основной кнопки (с компьютера), «Скопировать ссылку» — в «⋯» #}
     <div class="install"><div class="download-actions{{ ' with-qr' if device == 'desktop' }}">
-      <a class="btn pill" href="itms-services://?action=download-manifest&amp;url={{ public_url(a.current['dir'], 'manifest.plist') }}">Установить</a>
+      {% if iphone and a.current.device_family == 'ipad' %}
+      <div class="err">Только iPad. Не сгружайте приложение на iPhone.
+      {% for v in (a.previous, a.kept) if v and 'iphone' in v.device_family %}Для iPhone · {{ install(v, v.version) }} · iOS {{ v.min_ios }}+{% endfor %}</div>
+      {% else %}<a class="btn pill" href="itms-services://?action=download-manifest&amp;url={{ public_url(a.current['dir'], 'manifest.plist') }}">Установить</a>{% endif %}
       {% if device == 'desktop' %}<button type="button" class="sm secondary qr-toggle" data-qr-toggle aria-controls="qr-{{ a.app_id }}"
         aria-expanded="false" aria-label="Показать QR-код для {{ a.name }}" title="QR-код для iPhone">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
@@ -53,12 +66,12 @@
       </button>{% endif %}
       {{ help_button() }}
     </div>
-      {% if a.previous %}<span class="meta">предыдущая: <a href="itms-services://?action=download-manifest&amp;url={{ public_url(a.previous['dir'], 'manifest.plist') }}">{{ a.previous['version'] }}</a>
+      {% if a.previous %}<span class="meta">предыдущая: {{ install(a.previous, a.previous.version) }}
         {%- if a.previous['pinned'] %} <span class="tag">закреплена</span>{% endif %}
         {% if device == 'desktop' %}{{ version_qr(a, a.previous) }}{% endif %}</span>{% endif %}</div>
     {% if device == 'desktop' %}<div class="app-qr" id="qr-{{ a.app_id }}" hidden><img src="/apps/{{ a.app_id }}/qr.png?account={{ acct.id }}&amp;version={{ a.current['id'] }}" alt="QR-код установки {{ a.name }} на iPhone" width="196" height="196" loading="lazy"></div>{% endif %}
     {% endif %}
-    {% if a.kept %}<div class="meta">сохранённая: <a href="itms-services://?action=download-manifest&amp;url={{ public_url(a.kept['dir'], 'manifest.plist') }}">{{ a.kept['version'] }}</a> · {{ a.kept['size'] | mb }} МБ
+    {% if a.kept %}<div class="meta">сохранённая: {{ install(a.kept, a.kept.version) }} · {{ a.kept['size'] | mb }} МБ
       {% if device == 'desktop' %}{{ version_qr(a, a.kept) }}{% endif %}</div>{% endif %}
     {% if device == 'desktop' %}{% for v in [a.previous, a.kept] if v %}
     <div class="app-qr" id="qr-{{ a.app_id }}-{{ v['id'] }}" hidden><img src="/apps/{{ a.app_id }}/qr.png?account={{ acct.id }}&amp;version={{ v['id'] }}" alt="QR-код установки {{ a.name }} {{ v['version'] }} на iPhone" width="196" height="196" loading="lazy"></div>
@@ -90,7 +103,10 @@
     <button type="button" class="sm secondary close" data-close aria-label="Закрыть">Закрыть</button>
     <h2 id="versions-title-{{ a.app_id }}">Версии · {{ a.name }}</h2>
     {% for v in (a.current, a.previous, a.kept) if v %}
-    <div class="bar version-row"><span class="body">{{ v['version'] }}{% if v['role'] == 'current' %} · текущая{% endif %}{% if v['pinned'] %} · закреплена{% endif %}</span>
+    <div class="bar version-row"><span class="body">{{ v['version'] }}{% if v['role'] == 'current' %} · текущая{% endif %}{% if v['pinned'] %} · закреплена{% endif %}<br>
+        iOS {{ v.min_ios }}+ · {{ devices(v) }} · сборка {{ v.build }} · {{ v.size | mb }} МБ · получена {{ v.downloaded_at[8:10] }}.{{ v.downloaded_at[5:7] }}.{{ v.downloaded_at[:4] }}<br>
+        {{ install(v, 'Установить ' ~ v.version) }}
+        {% if device == 'desktop' %}<details><summary>QR-код</summary><img width="160" height="160" loading="lazy" src="/apps/{{ a.app_id }}/qr.png?account={{ acct.id }}&amp;version={{ v.id }}" alt="Установка {{ v.version }}"></details>{% endif %}</span>
       <form method="post" action="{{ post_url('/apps/' ~ a.app_id ~ '/versions/' ~ v['id'] ~ '/' ~ ('unpin' if v['pinned'] else 'pin')) }}">
         <input type="hidden" name="snapshot" value="{{ pin_snapshot(v, (a.current, a.previous, a.kept) | select | selectattr('pinned') | list) }}">
         <button class="secondary">{{ 'Снять закрепление' if v['pinned'] else 'Закрепить' }} {{ v['version'] }}</button></form>

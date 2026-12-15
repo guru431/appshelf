@@ -26,6 +26,7 @@ def saved_versions(request, web, conn, cfg, clock, acct):
         for n in (1, 2):
             name = f"ru.example.app-{n}"
             (root / name).mkdir(parents=True)
+            (root / name / db.apk_name("ru.example.app", f"{n}.0")).write_bytes(bytes(10))
             db.add_version(conn, root, shelf.id, "ru.example.app", db.NewApk(
                 f"{n}.0", n, 26, 34, "", "a" * 64, "upload", 10, str(n) * 64, name), clock.iso())
         table = "android_versions"

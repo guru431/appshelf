@@ -201,3 +201,18 @@ def test_platform_and_public_theme_work_without_apple_selection(web):
     response = web.client.get("/theme?set=dark&back=/login", follow_redirects=False)
     assert response.status_code == 303 and response.headers["location"] == "/login"
     assert web.client.get("/login").context["theme"] == "dark"
+
+
+def test_shelf_navigation_keeps_explicit_target_and_name(web, conn, cfg, clock, acct):
+    other = make_account(conn, clock, email="other@example.org", role="member", legacy=False, name="Иван Петров")
+    sign_in(web.client, cfg, conn, clock, other.user_id)
+    web.client.get(f"/who/{other.user_id}", follow_redirects=False)
+    page = web.client.get(f"/android?person={acct.user_id}").text
+    assert f"/android/add?person={acct.user_id}" in page
+    assert f"№{acct.user_id} · Иван Петров" in page and f"№{other.user_id} · Иван Петров" in page
+    settings = web.client.get("/settings").text
+    assert f"№{acct.user_id} · Иван Петров" in settings and f"№{other.user_id} · Иван Петров" in settings
+    seed_app(conn, cfg, clock)
+    page = web.client.get(f"/?os=apple&account={acct.id}&q=test").text
+    assert f"/history?account={acct.id}" in page
+    assert f"filter=active&amp;account={acct.id}&amp;q=test" in page

@@ -676,8 +676,12 @@ def test_code_step_can_be_abandoned(make_web, cfg, conn, acct, clock):
     t = FakeTool()
     t.errors["login"] = AuthCodeRequired("auth_code_required", "")
     wb.queue.append(t)
-    r = wb.client.post("/login", data={"email": "petr@example", "password": "pw"})
+    r = wb.client.post("/login", data={"email": "petr@example", "password": "pw", "next": "/history?q=vk"})
     assert "Начать заново" in r.text and "Получить код проверки" in r.text
+    target = r.context["here"]
+    assert target == "/login?next=%2Fhistory%3Fq%3Dvk"
+    returned = wb.client.get("/theme", params={"set": "dark", "back": target})
+    assert 'name="code"' in returned.text and returned.context["next"] == "/history?q=vk"
     assert 'name="code"' in wb.client.get("/login", params={"email": "other@example"}).text   # шаг держится
     r = wb.client.post("/login/cancel", data={"next": "/history"}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/login?email=petr%40example&next=%2Fhistory"

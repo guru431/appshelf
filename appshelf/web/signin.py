@@ -82,7 +82,8 @@ def login_page(w: WebCtx, request: Request, *, step: int = 1, email: str = "", n
     with w.conn() as c:
         public_pin = not add and pin.is_set(c) and android_db.public_shelf(c) is not None
     return w.page(request, "login.html", "apple" if add else "login", status_code, step=step, email=email,
-                  next=safe_next(next_), error=error, action=action, add=add, link=link,
+                  next=safe_next(next_), page_url="/login?" + urlencode({"next": safe_next(next_)}),
+                  error=error, action=action, add=add, link=link,
                   invited=bool(w.cookie(request, INVITE_COOKIE)), public_pin=public_pin, google_retry=google_retry)
 
 

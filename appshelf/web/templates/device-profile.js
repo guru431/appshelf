@@ -86,9 +86,11 @@
       var fits = profile && Array.from(select.options).filter(function (o) {
         return !o.disabled && o.dataset.abis !== undefined && !assess(o.dataset, profile).limited;
       }) || [];
-      var choice = fits[0], defaults = Array.from(select.options).find(function (o) { return !o.disabled; });
-      if (!select.dataset.userSelected && (choice || defaults)) select.selectedIndex = (choice || defaults).index;
-      hint.textContent = !profile ? '' : choice ? 'Для профиля подходит: ' + choice.textContent.trim() + '. Выбор можно изменить.' :
+      var choice = fits.find(function (o) { return !assess(o.dataset, profile).reasons.length; });
+      var defaults = Array.from(select.options).find(function (o) { return !o.disabled; });
+      if (!select.dataset.userSelected && !select.hasAttribute('data-exact') && defaults)
+        select.selectedIndex = (choice || fits[0] || defaults).index;
+      hint.textContent = select.hasAttribute('data-exact') ? select.value ? 'Сборка по ссылке.' : 'Сборка недоступна или неоднозначна. Выберите вручную.' : !profile ? '' : choice ? 'Для профиля подходит: ' + choice.textContent.trim() + '. Выбор можно изменить.' :
         'Подходящая сборка по известным требованиям не найдена. Проверьте архитектуру и Android.';
       if (select.dataset.userSelected) hint.textContent += ' Сохранён ваш выбор.';
       var selected = select.selectedOptions[0];
@@ -96,8 +98,9 @@
         var result = profile && assess(selected.dataset, profile);
         if (result && (result.limited || result.label === 'Неизвестно')) hint.textContent += ' Выбранная сборка: ' + result.label + '. ' + result.reasons.join('. ');
         hint.textContent += select.hasAttribute('data-history') ?
-          ' Эта сборка добавится в историю. Источник обновлений сохранится.' :
-          ' Конкретная сборка не обновляется автоматически. Для автообновлений выберите «Рекомендуемая».';
+          ' Источник обновлений сохранится. Для более новой сборки потребуется подтверждение замены.' :
+          ' Конкретная сборка не обновляется автоматически.' +
+          (select.querySelector('[data-recommended]') ? ' Для автообновлений выберите «Рекомендуемая».' : '');
       }
     });
     document.querySelectorAll('[data-apk-comparison]').forEach(function (box) {
@@ -122,13 +125,16 @@
       if (!valid(next)) return;
       next.name = form.elements.profile_name.value.trim() || activeName || 'Моё устройство';
       try {
+        if (profiles.some(function (p) { return p.name !== activeName && p.name.toLowerCase() === next.name.toLowerCase(); })) {
+          form.querySelector('[data-device-saved]').textContent = 'Такое имя уже есть. Выберите сохранённое устройство или другое имя.';
+          return;
+        }
         if (!next.sdk && !next.abi) {
-          persist(profiles.filter(function (p) { return p.name !== next.name; }), '');
-          form.querySelector('[data-device-saved]').textContent = 'Профиль сброшен';
+          form.querySelector('[data-device-saved]').textContent = 'Укажите Android или архитектуру устройства.';
           return;
         }
         localStorage.removeItem(invite);
-        persist(profiles.filter(function (p) { return p.name !== next.name; }).concat(next), next.name);
+        persist(profiles.filter(function (p) { return p.name !== activeName; }).concat(next), next.name);
         form.querySelector('[data-device-saved]').textContent = 'Профиль сохранён в этом браузере';
       } catch (_) { form.querySelector('[data-device-saved]').textContent = 'Браузер не разрешил сохранить профиль'; }
     });

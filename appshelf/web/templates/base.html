@@ -11,7 +11,7 @@
    'a_public_add': 'Добавить', 'settings': 'Настройки',
    'login': 'Вход', 'guest': 'Публичная полка'}.get(nav, '') %}
 <title>{{ heading ~ ' · ' if heading }}appshelf</title>
-<link rel="manifest" href="/pwa/manifest.webmanifest">
+<link rel="manifest" href="/pwa/{{ 'public' if nav == 'guest' else 'manifest' }}.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="/pwa/icon-32.png">
 <link rel="apple-touch-icon" href="/pwa/icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -359,7 +359,7 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 {# подстраницы «Настроек» (Аккаунты, Участники, подключения, подтверждения): вкладка «Настройки» и путь назад #}
 {% macro tab(href, key, label, icon) -%}
   {%- set current = nav == key or (key == 'settings' and nav in ('apple', 'admin')) -%}
-  <a href="{{ href }}" class="{{ 'on' if current }}"{% if current %} aria-current="{{ 'page' if nav == key else 'true' }}"{% endif %}><svg viewBox="0 0 24 24" aria-hidden="true">{{ icon | safe }}</svg><span>{{ label }}</span></a>
+  <a href="{{ post_url(href) if (users or []) | length > 1 or (accounts or []) | length > 1 or request.query_params.get('account') or request.query_params.get('person') else href }}" class="{{ 'on' if current }}"{% if current %} aria-current="{{ 'page' if nav == key else 'true' }}"{% endif %}><svg viewBox="0 0 24 24" aria-hidden="true">{{ icon | safe }}</svg><span>{{ label }}</span></a>
 {%- endmacro %}
 {% if nav not in ('login', 'guest') %}
 {% set android = section == 'android' %}
@@ -368,14 +368,14 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 <header{% if nav in ('apple', 'admin') %} class="with-back"{% endif %}>
   {% if nav in ('apple', 'admin') %}<div class="back-row"><a class="back" href="/settings" aria-label="Назад в Настройки">Настройки</a></div>{% endif %}
   <h1>{{ heading }}</h1>
-  <nav class="os" aria-label="Раздел"><a href="/?os=apple"{% if not android %} class="on" aria-current="true"{% endif %}>Apple</a><a href="/android"{% if android %} class="on" aria-current="true"{% endif %}>Android</a></nav>
+  <nav class="os" aria-label="Раздел"><a href="{{ post_url('/?os=apple') }}"{% if not android %} class="on" aria-current="true"{% endif %}>Apple</a><a href="{{ post_url('/android') }}"{% if android %} class="on" aria-current="true"{% endif %}>Android</a></nav>
   <details class="pop acct">
     {%- if android %}
     {# Android-раздел: полка одного из вошедших (/who/<id>) или публичная #}
-    <summary aria-label="Выбрать полку"><span class="chip"><span class="who">{{ 'Публичная' if public else who.name if who else 'Меню' }}</span></span></summary>
+    <summary aria-label="Выбрать полку"><span class="chip"><span class="who">{{ 'Публичная' if public else labels[who.id] if who else 'Меню' }}</span></span></summary>
     <div class="sheet">
       <div class="menu-heading">Личные</div><div class="shelves">
-        {%- for u in users or [] %}{% if who and u.id == who.id and not public %}<span class="on" aria-current="true">{{ u.name }}</span>{% else %}<a href="/who/{{ u.id }}?back=/android">{{ u.name }}</a>{% endif %}{% endfor -%}
+        {%- for u in users or [] %}{% if who and u.id == who.id and not public %}<span class="on" aria-current="true">{{ labels[u.id] }}</span>{% else %}<a href="/who/{{ u.id }}?back=/android">{{ labels[u.id] }}</a>{% endif %}{% endfor -%}
       </div>
       <div class="menu-heading">Общие</div><div class="shelves">
         {%- set label %}<span class="shelf">Публичная<span class="meta">все участники и гости по PIN</span></span>{% endset -%}
@@ -385,8 +385,8 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
     {# на чипе — участник; адрес — только если Apple ID у него несколько #}
     {%- set own = accounts | selectattr('user_id', 'equalto', acct.user_id) | list if acct else [] %}
     <summary aria-label="Выбрать полку"><span class="chip">{% if acct %}<i class="dot {{ acct.session }}"></i>{% endif %}<span class="who">
-      {%- if acct %}{{ user.name if user else acct.email }}{% if user and own | length > 1 %} · {{ acct.email.split('@')[0] }}{% endif %}
-      {%- else %}{{ who.name if who else 'Меню' }}{% endif %}</span></span></summary>
+      {%- if acct %}{{ labels[user.id] if user else acct.email }}{% if user and own | length > 1 %} · {{ acct.email.split('@')[0] }}{% endif %}
+      {%- else %}{{ labels[who.id] if who else 'Меню' }}{% endif %}</span></span></summary>
     <div class="sheet">
       {%- if accounts %}
       <div class="menu-heading">Полка</div><div class="shelves">
@@ -459,6 +459,16 @@ addEventListener('change', function (e) {
   card.querySelector('[data-apk-download]').href = option.value;
   card.querySelector('[data-apk-meta]').textContent = option.dataset.meta;
   card.querySelector(':scope > img').src = option.dataset.icon;
+  var notes = card.querySelector('.whats-new');
+  if (notes) {
+    notes.querySelector('summary').textContent = 'Что нового в ' + option.dataset.version;
+    notes.querySelector('p').textContent = option.dataset.note || 'Описания изменений нет';
+  }
+  var notice = card.querySelector('[data-notice]');
+  notice.textContent = option.dataset.notice;
+  notice.hidden = !notice.textContent;
+  var tag = card.querySelector('[data-notice-tag]');
+  if (tag) tag.hidden = true;
   var warning = card.querySelector('[data-apk-warning]');
   warning.textContent = option.dataset.warning;
   warning.hidden = !option.dataset.warning;
@@ -475,6 +485,12 @@ addEventListener('change', function (e) {
   if (qr) { qr.querySelector('a').href = option.dataset.link; qr.querySelector('img').src = option.dataset.qr; }
 });
 addEventListener('click', function (e) {
+  if (e.target.matches('[data-choose-build]')) {
+    var select = e.target.closest('.app').querySelector('[data-apk-select]');
+    select.selectedIndex = e.target.previousElementSibling.selectedIndex;
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+    select.focus();
+  }
   var button = e.target.closest && e.target.closest('[data-qr-toggle]');
   if (!button) return;
   var panel = document.getElementById(button.getAttribute('aria-controls'));

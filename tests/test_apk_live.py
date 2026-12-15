@@ -3,6 +3,7 @@ RuStore. Сеть — машины, где идут тесты (нужен ро�
 APPSHELF_SOURCES_CA из окружения или .env."""
 from pathlib import Path
 
+import certifi
 import pytest
 
 from appshelf import apk
@@ -15,7 +16,9 @@ pytestmark = pytest.mark.integration
 
 def test_rustore_sber_apk_live(tmp_path):
     ca = deploy_env().get("APPSHELF_SOURCES_CA")
-    src = Sources(net.Http(Path(ca) if ca else None), pause=0.5)
+    http = net.Http(Path(ca).expanduser() if ca else None)
+    http.ctx.load_verify_locations(cafile=certifi.where())
+    src = Sources(http, pause=0.5)
     store_app = rustore.info(src.http, "ru.sberbankmobile")
     got = src.fetch("rustore", "ru.sberbankmobile", tmp_path / "sber.apk")
     info = apk.read_apk(tmp_path / "sber.apk")

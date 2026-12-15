@@ -1,0 +1,19 @@
+{% macro selection() %}
+<form id="selection" class="bar" method="post" action="{{ post_url('/apps/batch') }}">
+  <input type="hidden" name="back" value="{{ page_url }}">
+  <button class="secondary">Проверить выбранные · {{ acct.email }}</button>
+</form>
+{% endmacro %}
+{% macro publication(id, name, eligible=true) %}
+{% set a = published.get(id) %}
+{% if a %}<div class="act meta">
+<a href="/?os=apple&amp;account={{ acct.id }}&amp;q={{ id }}">в каталоге</a>
+{% if a.status == 'queued' %} · в очереди{% elif a.status == 'downloading' %} · скачивается{% endif %}
+{% if a.last_error %}<div class="err">{{ a.last_error }}</div>{% endif %}
+{% if a.current %} · доступна {{ a.current.version }}{% endif %}
+</div>
+{% elif eligible %}
+<div class="act"><label><input type="checkbox" form="selection" name="ids" value="{{ id }}" aria-label="Выбрать {{ name }}"> Выбрать</label>
+<form method="post" action="{{ post_url('/apps/' ~ id ~ '/publish') }}"><input type="hidden" name="back" value="{{ here }}"><button class="sm tint">Опубликовать</button></form></div>
+{% endif %}
+{% endmacro %}

@@ -131,7 +131,8 @@ def test_admin_lists_google_and_deletes_google_only_person(gweb, conn, cfg, cloc
     page = gweb.client.get("/admin").text
     assert "g1@gmail.example" in page and f"/admin/users/{uid}/delete" in page
     assert "g1@gmail.example" in gweb.client.get(f"/admin/users/{uid}/delete").text
-    r = gweb.client.post(f"/admin/users/{uid}/delete", follow_redirects=False)
+    from test_admin import deletion
+    r = gweb.client.post(f"/admin/users/{uid}/delete", data=deletion(gweb.client, uid), follow_redirects=False)
     assert r.status_code == 303 and people.get_user(conn, uid) is None and people.google_of(conn, uid) == []
 
 

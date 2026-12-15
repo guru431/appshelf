@@ -6,6 +6,11 @@ from helpers import HOST, current_shelf, make_account, seed_app, set_session, si
 BASE = f"https://{HOST}"
 
 
+def deletion(client, uid):
+    page = client.get(f"/admin/users/{uid}/delete").text
+    return {"snapshot": re.search(r'name="snapshot" value="([a-f0-9]+)"', page)[1]}
+
+
 def petr(conn, clock):
     return make_account(conn, clock, email="petr@example", role="member", legacy=False, name="Пётр")
 
@@ -120,7 +125,7 @@ def test_delete_member_with_shelves(web, conn, cfg, clock):
     seed_app(conn, cfg, clock, app_id=7, acct=p, versions=("1.0",), make_dirs=True)
     (cfg.accounts_dir / str(p.id)).mkdir(parents=True)
     assert "Удалить участника «Пётр» (petr@example)?" in web.client.get(f"/admin/users/{p.user_id}/delete").text
-    assert web.client.post(f"/admin/users/{p.user_id}/delete", follow_redirects=False).status_code == 303
+    assert web.client.post(f"/admin/users/{p.user_id}/delete", data=deletion(web.client, p.user_id), follow_redirects=False).status_code == 303
     assert people.get_user(conn, p.user_id) is None and people.get_account(conn, p.id) is None
     assert not cfg.shelf_root(p).exists() and not (cfg.accounts_dir / str(p.id)).exists()
 
@@ -133,7 +138,7 @@ def test_delete_member_can_disable_their_invite(web, conn, cfg, clock):
     conn.execute("UPDATE users SET invite_id=? WHERE id=?", (invite["id"], p.user_id))
     page = web.client.get(f"/admin/users/{p.user_id}/delete").text
     assert "Отключить приглашение «Пете»" in page and " checked>" in page   # пришёл им один — галочка сразу
-    web.client.post(f"/admin/users/{p.user_id}/delete", data={"disable_invite": "1"})
+    web.client.post(f"/admin/users/{p.user_id}/delete", data={**deletion(web.client, p.user_id), "disable_invite": "1"})
     assert people.get_user(conn, p.user_id) is None and people.active_invite(conn, token) is None
     assert web.new_browser().get(f"/join/{token}").status_code == 400
 
@@ -146,7 +151,7 @@ def test_shared_invite_is_not_disabled_silently(web, conn, cfg, clock):
     conn.execute("UPDATE users SET invite_id=? WHERE id=?", (invite_id, p.user_id))
     page = web.client.get(f"/admin/users/{p.user_id}/delete").text
     assert "им пришли ещё 1" in page and " checked>" not in page           # ссылкой пользуются другие
-    web.client.post(f"/admin/users/{p.user_id}/delete")
+    web.client.post(f"/admin/users/{p.user_id}/delete", data=deletion(web.client, p.user_id))
     assert people.active_invite(conn, token) is not None and people.get_user(conn, other)
 
 
@@ -183,7 +188,20 @@ def test_admin_follows_the_owner_not_the_active_shelf(web, conn, cfg, clock):
     assert f"/admin/users/{p.user_id}/delete" in admin.text and "/admin/users/1/delete" not in admin.text
     assert "Себя удалить нельзя" in web.client.get("/admin/users/1/delete").text
     assert web.client.post("/admin/users/1/delete").status_code == 400 and people.get_user(conn, 1)
-    r = web.client.post(f"/admin/users/{p.user_id}/delete", follow_redirects=False)   # вошедшего рядом — можно
+    r = web.client.post(f"/admin/users/{p.user_id}/delete", data=deletion(web.client, p.user_id), follow_redirects=False)   # вошедшего рядом — можно
     assert r.status_code == 303 and people.get_user(conn, p.user_id) is None
     r = web.client.get("/", follow_redirects=False)                   # запись Петра погасла, владелец на месте
     assert r.status_code == 200 and "petr@example" not in r.text
+
+
+def test_delete_checks_new_shelf_contents(web, conn, cfg, clock):
+    from test_link import put_version
+    uid = petr(conn, clock).user_id
+    data = deletion(web.client, uid)
+    people.create_google(conn, uid, "g", "g@example", "G", clock.iso())
+    shelf = put_version(cfg, conn, clock, uid, "ru.x", 1)
+    for stale in (data, {}):
+        response = web.client.post(f"/admin/users/{uid}/delete", data=stale)
+        assert response.status_code == 409 and "g@example" in response.text
+        assert list((cfg.archive / shelf.shelf).glob("*/*.apk"))
+        assert people.google_of(conn, uid)

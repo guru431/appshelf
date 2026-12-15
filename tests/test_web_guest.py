@@ -271,3 +271,14 @@ def test_cross_site_post_to_p_rejected(shelf, anon, conn):
     r = anon.post("/p", data={"pin": PIN}, headers={"Origin": "https://evil.example"})
     assert r.status_code == 403 and GUEST not in anon.cookies
     assert conn.execute("SELECT COUNT(*) FROM pin_attempts").fetchone()[0] == 0
+
+
+def test_guest_manifest_and_filtered_link_survive_pin(anon, shelf):
+    target = "/p?q=no-match&filter=all&source=link"
+    assert "/pwa/public.webmanifest" in anon.get(target).text
+    manifest = anon.get("/pwa/public.webmanifest").json()
+    assert manifest["id"] == manifest["start_url"] == "/p"
+    assert anon.get("/pwa/manifest.webmanifest").json()["start_url"] == "/"
+    result = anon.post(target, data={"pin": PIN}, follow_redirects=False)
+    assert result.headers["location"] == target
+    assert "Нет совпадений" in anon.get(target).text

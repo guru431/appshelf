@@ -34,15 +34,15 @@ DIGEST_DAYS = 7       # письмо участнику — не чаще раз
 DIGEST_BACK_DAYS = 14  # прошлое письмо давно (ночи не было, писать было нечего) — новые версии не старше этого
 # новые версии полки: текущая скачана позже since и не первая с публикации — как метка «новая версия» в каталоге
 # (есть предыдущая или, если её удалили вручную, до текущей уже было скачивание — store.updated_ids)
-APPLE_NEW = """SELECT a.name, v.version FROM versions v JOIN apps a ON a.account_id = v.account_id
+APPLE_NEW = """SELECT a.name, v.app_id, v.version FROM versions v JOIN apps a ON a.account_id = v.account_id
                    AND a.app_id = v.app_id WHERE v.account_id = ? AND v.role = 'current' AND v.downloaded_at > ?
                    AND (EXISTS (SELECT 1 FROM versions p WHERE p.account_id = v.account_id AND p.app_id = v.app_id
                        AND p.role = 'previous') OR EXISTS (SELECT 1 FROM jobs j WHERE j.account_id = v.account_id
                        AND j.app_id = v.app_id AND j.kind IN ('publish', 'update') AND j.status = 'done'
                        AND j.created_at >= a.published_at AND j.finished_at < v.downloaded_at))"""
-ANDROID_NEW = """SELECT a.name, v.version_name AS version FROM android_versions v JOIN android_apps a
+ANDROID_NEW = """SELECT a.name, v.package, v.version_name AS version FROM android_versions v JOIN android_apps a
                      ON a.shelf_id = v.shelf_id AND a.package = v.package WHERE v.shelf_id = ? AND v.role = 'current'
-                     AND v.downloaded_at > ? AND (EXISTS (SELECT 1 FROM android_versions p
+                     AND COALESCE(NULLIF(v.available_at, ''), v.downloaded_at) > ? AND (EXISTS (SELECT 1 FROM android_versions p
                          WHERE p.shelf_id = v.shelf_id AND p.package = v.package AND p.role = 'previous')
                      OR EXISTS (SELECT 1 FROM state s WHERE s.key = 'android_updated:' || v.shelf_id || ':' || v.package
                          AND s.value = CAST(v.version_code AS TEXT)))"""
@@ -100,7 +100,19 @@ def _run_account(env: Env, c, acct, work, full: bool) -> str:
     except Exception as e:  # история не обновилась — версии всё равно проверяем
         notes.append(f"история: {describe(e)}")
     try:
-        added, _, _ = removed.check(env, c, acct, full=full)
+        started = env.now()
+        report = {}
+        added, _, failures = removed.check(env, c, acct, full=full, progress=report.update)
+        if report:
+            report.pop("cursor", None)
+            with store.tx(c):
+                if people.get_account(c, acct.id) is None:
+                    raise store.AccountGone(acct.id)
+                job = c.execute("INSERT INTO jobs(account_id, kind, status, created_at, finished_at) "
+                                "VALUES (?, 'check_removed', 'done', ?, ?)", (acct.id, started, env.now()))
+                store.set_progress(c, job.lastrowid, report)
+        if failures:
+            notes.append(f"справочник удалённых: ошибок {failures}")
         if added:
             notes.append(f"удалённых из App Store добавлено в историю: {added}")
     except SessionExpired:
@@ -226,7 +238,14 @@ def digests(env: Env, c) -> int:
         for title, query, shelf_id in shelves:
             rows = sorted(c.execute(query, (shelf_id, since)).fetchall(), key=lambda r: r["name"].casefold())
             if rows:
-                parts.append(title + ":\n" + "".join(f"  {r['name']} {r['version']}\n" for r in rows))
+                if query == APPLE_NEW:
+                    url, field = f"/?os=apple&account={shelf_id}", "app_id"
+                else:
+                    url = "/android/public?" if public and shelf_id == public.id else f"/android?person={user.id}"
+                    field = "package"
+                link = env.cfg.public_base + url + ("q=" if url.endswith("?") else "&q=")
+                parts.append(title + ":\n" + "".join(
+                    f"  {r['name']} {r['version']}\n  {link}{r[field]}\n" for r in rows))
         expired = [] if user.role == people.OWNER else (
             [f"  Apple ID {a.email} — вход истёк\n" for a in accounts if a.session == "expired"] +
             [f"  Google Play {g.email} — подключение истекло\n" for g in people.google_of(c, user.id)

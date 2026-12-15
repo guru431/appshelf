@@ -505,3 +505,23 @@ def test_direct_source_and_job_details_are_private(web, member, conn, tmp_path, 
     assert member.get(download, follow_redirects=False).status_code == 404
     response = web.client.get(download, follow_redirects=False)
     assert response.status_code == 302 and response.headers["Location"] == url
+
+
+def test_partial_copy_report_and_retry(web, conn, tmp_path, cfg):
+    mine = add_personal(web, conn, tmp_path)
+    old = db.current_version(conn, mine.id, PKG)
+    newer = make_apk(tmp_path / "new.apk", version_code=2, version_name="2.0")
+    web.client.post("/android/add/upload", files={"file": ("new.apk", newer.read_bytes())})
+    work(web, conn)
+    web.client.post(COPY, data=copy_data(web))
+    path = fetch.shelf_root(cfg, mine) / old["dir"] / "icon.png"
+    icon = path.read_bytes()
+    path.unlink()
+    work(web, conn)
+    page = web.client.get("/android/public").text
+    assert "доступна гостям" in page and "не опубликована" in page and "Сравнить и повторить" in page
+    path.write_bytes(icon)
+    web.client.post(COPY, data=copy_data(web))
+    work(web, conn)
+    assert len(db.list_apps(conn, db.public_shelf(conn).id)[0].versions) == 2
+    assert "Сравнить и повторить" not in web.client.get("/android/public").text

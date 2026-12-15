@@ -19,6 +19,8 @@
 <div class="sortbar"><span class="meta">Сортировка:</span>
   {% for label, url, arrow in sort_links %}<a href="{{ url }}"{% if arrow %} class="on"{% endif %}>{{ label }}{{ arrow }}</a>{% endfor %}
 </div>
+{% from "publish.html" import selection, publication with context %}
+{{ selection() }}
 <div class="card list">
 {% for r in rows %}
 <div class="row">
@@ -27,8 +29,7 @@
     {%- if r['source'] != 'daap' %}<span class="tag">{{ 'по ссылке, не подтверждено' if r['source'] == 'manual' else 'удалено из App Store' }}</span> {% endif -%}
     {%- if r['bundle_id'] %}{{ r['bundle_id'] }}{% if r['purchase_date'] %} · <span class="date">{{ r['purchase_date'][:10] }}</span>{% endif %}
     {%- else %}ID {{ r['app_id'] }}{% endif %}</div></div>
-  <div class="act">{% if r['published'] %}<span class="meta done">в каталоге</span>{% else %}
-    <form method="post" action="{{ post_url('/apps/' ~ r['app_id'] ~ '/publish') }}"><input type="hidden" name="back" value="{{ here }}"><button class="sm tint">Опубликовать</button></form>{% endif %}</div>
+  {{ publication(r.app_id, r.name) }}
 </div>
 {% else %}
 <div class="row hint">{% if q %}Ничего не найдено{% elif refreshing %}Загружаю историю…{% elif refreshed %}История загружена — покупок в ней нет.{% else %}История ещё не загружалась — нажмите «Обновить историю» (нужен вход в Apple ID).{% endif %}</div>

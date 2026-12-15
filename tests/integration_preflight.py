@@ -87,6 +87,16 @@ def main(argv=None):
             print(f"{label} — {error}")
         else:
             print(f"{label} — OK")
+    from test_live import deploy_env
+    env = deploy_env()
+    for key in ("APPSHELF_SSH_KEY", "APPSHELF_SOURCES_CA"):
+        if env.get(key):
+            try:
+                available = Path(env[key]).expanduser().is_file()
+            except (OSError, RuntimeError):
+                available = False
+            print(f"{key} — {'OK' if available else 'file unavailable'}")
+            failed |= not available
     if args.apksigner:
         print(f"APPSHELF_APKSIGNER={args.apksigner.resolve()} (set for the pytest command as well)")
     return int(failed)

@@ -354,7 +354,7 @@
       if (!item) {
         item = {title: document.createElement('b'), box: document.createElement('div'), link: document.createElement('a')};
         item.box.className = 'upload-feedback';
-        item.box.innerHTML = '<progress data-upload-progress max="100" aria-label="Отправка APK на сервер"></progress>' +
+        item.box.innerHTML = '<div class="meta" data-destination></div><progress data-upload-progress max="100" aria-label="Отправка APK на сервер"></progress>' +
           '<p data-upload-status role="status" aria-live="polite" aria-atomic="true"></p>' +
           '<div class="upload-controls" data-upload-controls><button type="button" class="secondary sm" data-upload-pause></button>' +
           '<button type="button" class="secondary sm" data-upload-cancel>Отменить</button></div>' +
@@ -363,12 +363,15 @@
         tray.append(item.title, item.box, item.link); trayItems.set(record.key, item);
       }
       item.title.textContent = record.filename;
-      item.box.querySelector('[data-upload-background]').textContent = uploadDestination(record.target === '/android/public',
+      item.box.querySelector('[data-destination]').textContent = uploadDestination(record.target === '/android/public',
         record.package) + (record.expiresAt ? ' · части до ' + transferTime(record.expiresAt) : '') +
         (record.blob ? ' · APK сохранён в браузере' : localFiles.has(record.key) ?
           ' · APK открыт в этой вкладке' : ' · потребуется снова выбрать файл');
       var focused = item.box.contains(document.activeElement);
       display(item.box, record); controls(item.box, record.key, record);
+      var destination = record.filename + ' · ' + item.box.querySelector('[data-destination]').textContent;
+      item.box.querySelectorAll('button').forEach(function (b) { b.setAttribute('aria-label', b.textContent + ' · ' + destination); });
+      item.link.setAttribute('aria-description', destination);
       if (record.state === 'done') {
         item.link.textContent = location.pathname === record.target ? 'Обновить страницу' : 'Открыть полку';
         item.link.href = record.target + '?person=' + currentUser; item.link.hidden = false;
@@ -456,11 +459,24 @@
     });
     section.hidden = !pendingRows.size;
   }
-  var chosen = null;
-  try {
-    if (/^#source-/.test(location.hash)) chosen = document.getElementById(decodeURIComponent(location.hash.slice(1)));
-  } catch (error) { /* Ignore malformed URL fragments. */ }
-  if (chosen && chosen.tagName === 'DIALOG' && chosen.querySelector('form[data-apk-upload]') && !chosen.open) chosen.showModal();
+  function revealPicker() {
+    var chosen;
+    try { chosen = document.getElementById(decodeURIComponent(location.hash.slice(1))); } catch (_) { return; }
+    if (!chosen) return;
+    if (location.hash === '#add-file') {
+      if (chosen.hidden) document.querySelector('[data-add-seg] a[href="#add-file"]').click();
+    } else if (location.hash.startsWith('#source-') && chosen.tagName === 'DIALOG') {
+      if (!chosen.open) chosen.showModal();
+    } else return;
+    var file = chosen.querySelector('input[type=file]');
+    if (file) file.focus();
+  }
+  window.addEventListener('hashchange', revealPicker);
+  document.addEventListener('click', function (event) {
+    var link = event.target.closest('a');
+    if (link && link.href === location.href) setTimeout(revealPicker, 0);
+  });
+  revealPicker();
   document.querySelectorAll('form[data-apk-upload]').forEach(function (form) {
     form.addEventListener('submit', async function (event) {
       event.preventDefault(); if (form.getAttribute('aria-busy') === 'true') return;

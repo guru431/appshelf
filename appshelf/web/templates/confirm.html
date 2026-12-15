@@ -3,23 +3,34 @@
 <div class="card">
 <p>{{ question }}</p>
 {% if versions %}<ul>{% for v in versions %}<li>{{ v.name }} · {{ v.size | mb }} МБ{% for note in v.notes %} · {{ note }}{% endfor %}</li>{% endfor %}</ul>{% endif %}
+{% for v in rotation_files %}<p>{{ build_label(v) }}</p>{% endfor %}
+{% if rotation_files %}<p><a href="{{ post_url(prefix) }}&amp;q={{ package }}" target="_blank">Закрепить в «Версии и закрепления»</a></p>{% endif %}
 {% if warning %}<div class="banner"><p>{{ warning }}</p></div>{% endif %}
 {% if conflicts %}
-<div class="banner"><p>У совпадающих приложений останется версия принимающей полки. Вся история уходящей полки,
-включая закреплённые APK, будет удалена:</p>
-<ul>{% for app in conflicts %}<li>{{ app.name }} ({{ app.package }}): версий — {{ app.count }}, закреплённых — {{ app.pinned }}.
-{% for v in app.versions %}{{ v.version_name }} ({{ v.version_code }}){{ ', ' if not loop.last }}{% endfor %}</li>{% endfor %}</ul>
-<p>Чтобы сохранить нужные APK, отмените связку и сначала скачайте их с уходящей полки.</p></div>
+<div class="banner"><p>По умолчанию останутся версии принимающей полки. Вся история уходящей полки,
+кроме отмеченных APK, будет удалена. Можно перенести уникальные принятые сборки с подписью текущей версии.</p>
+{% for app in conflicts %}
+<p>{{ app.name }} ({{ app.package }}): версий — {{ app.count }}, закреплённых — {{ app.pinned }}.
+{% if app.current %}Останется {{ app.current.version_name }}.
+{% else %}Восстановите APK или снимите пустую карточку с принимающей полки до связывания.{% endif %}</p>
+{% for v in app.versions %}
+<p>{{ v.version_name }} ({{ v.version_code }}) · {{ v.sha256[:10] }} · {{ v.size | mb }} МБ
+{% if v.eligible %}<label><input form="confirm" type="checkbox" name="selected" value="{{ v.id }}">Перенести в историю</label>
+<label><input form="confirm" type="checkbox" name="pins" value="{{ v.id }}">Перенести и заменить закрепление</label>
+{% else %}· перенос недоступен{% endif %}</p>{% endfor %}{% endfor %}
+<p>Если нужна другая подпись, сначала скачайте APK. Место для выбранных файлов проверим при подтверждении.</p></div>
 {% endif %}
+{% for u in upload_people %}<a href="/android/add?person={{ u.id }}#add-file">Передачи · {{ u.name }} №{{ u.id }}</a>{% endfor %}
 {% if link_space %}
 <p>Нужно скопировать APK: {{ link_space.copied }} ({{ link_space.required | mb }} МБ).
   Уже проверенных копий: {{ link_space.reused }}. Свободно {{ link_space.free | gb }} ГБ.
   {% if not link_space.fits %}<strong>Места с учётом резерва сейчас недостаточно.</strong>{% endif %}</p>
 {% endif %}
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
-{% if refused %}<div class="bar"><a class="btn secondary" href="{{ cancel }}">Назад</a></div>
-{% else %}<form method="post" action="{{ post_url(action) }}">
+{% if refused %}<div class="bar"><a class="btn secondary" href="{{ cancel }}">{{ back_label or 'Назад' }}</a></div>
+{% else %}<form{% if conflicts %} id="confirm"{% endif %} method="post" action="{{ post_url(action) }}">
   {% for name, value in (hidden or {}).items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+  {% if batch %}<ul>{% for r in batch %}<li>{{ r.name }} · ID {{ r.app_id }}<input type="hidden" name="ids" value="{{ r.app_id }}"></li>{% endfor %}</ul>{% endif %}
   {% if option %}<p><label class="check"><input type="checkbox" name="{{ option.name }}" value="1"
     {%- if option.checked %} checked{% endif %}>{{ option.text }}</label></p>{% endif %}
   <div class="bar"><button class="danger">{{ button }}</button><a class="btn secondary" href="{{ cancel }}">Отмена</a></div></form>{% endif %}

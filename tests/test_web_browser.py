@@ -51,11 +51,11 @@ def test_old_version_removal_confirmation_and_cancel(web, conn, cfg, saved_versi
                 page.locator(".more > summary").first.click()
                 page.get_by_role("button", name="Версии и закрепления", exact=True).click()
                 dialog = page.locator("dialog[open]")
-                assert dialog.get_by_role("link", name="Удалить 2.0", exact=True).count() == 0
-                delete = dialog.get_by_role("link", name="Удалить 1.0", exact=True)
+                assert dialog.get_by_role("link", name=re.compile(r"^Удалить 2.0")).count() == 0
+                delete = dialog.get_by_role("link", name=re.compile(r"^Удалить 1.0"))
                 assert delete.is_visible()
                 assert dialog.locator(".version-row > .body").first.evaluate(
-                    "e => e.clientHeight < 48 && e.clientWidth > 150")
+                    "e => e.clientWidth > 150 && e.scrollWidth <= e.clientWidth")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 screenshots = Path(__file__).resolve().parents[1] / ".work"
                 screenshots.mkdir(exist_ok=True)
@@ -140,6 +140,11 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 page.get_by_label('Android устройства').select_option('35')
                 page.get_by_label('Архитектура устройства').select_option('arm64-v8a')
                 page.get_by_role('button', name='Сохранить профиль', exact=True).click()
+                page.locator('[data-device-profiles]').select_option('')
+                page.locator('[name=profile_name]').fill('Моё устройство')
+                page.get_by_role('button', name='Сохранить профиль', exact=True).click()
+                assert 'Такое имя уже есть' in page.locator('[data-device-saved]').inner_text()
+                page.locator('[data-device-profiles]').select_option('Моё устройство')
                 page.goto('https://apps.example/android')
                 # на Android-странице профиль — одна строка, форма в раскрывашке
                 assert page.locator('[data-device-summary]').inner_text() == 'Устройство: Моё устройство · Android 15 · ARM64 (только 64 бит)'
@@ -195,6 +200,9 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             personal = db.shelf_for_user(conn, 1)
             db.put_app(conn, personal.id, package, "Device choice", "fdroid", package, clock.iso())
+            folder = fetch.shelf_root(cfg, personal) / f"{package}-9"
+            folder.mkdir()
+            (folder / db.apk_name(package, "9")).write_bytes(bytes(10))
             db.add_version(conn, fetch.shelf_root(cfg, personal), personal.id, package,
                            db.NewApk("9", 9, 36, 35, "arm64-v8a", "0" * 64,
                                      "fdroid", 10, "a" * 64, f"{package}-9"), clock.iso())
@@ -369,7 +377,7 @@ def test_pending_uploads_tray_link_and_plain_errors(web, conn, cfg, clock, acct,
     from helpers import make_account
     android_app(conn, cfg, clock, acct.user_id)
     member = make_account(conn, clock, email="member@example.org", role="member", legacy=False, name="Мария")
-    left = uploads.Uploads(cfg).create(conn, member.user_id, db.ensure_shelf(conn, member.user_id, clock.iso()).id,
+    left = uploads.Uploads(cfg, disk_free=lambda _: 10 * 1024**3).create(conn, member.user_id, db.ensure_shelf(conn, member.user_id, clock.iso()).id,
                                        {"client_id": "c" * 32, "size": 5, "fingerprint": "0" * 64,
                                         "filename": "member.apk"}, clock.iso())
     refuse = []
@@ -441,6 +449,10 @@ def test_pending_uploads_tray_link_and_plain_errors(web, conn, cfg, clock, acct,
             # новое приложение продолжается из сегмента «Файл» страницы «Добавить», версия карточки — из её диалога
             assert sorted(links.evaluate_all("ls => ls.map(l => l.getAttribute('href'))")) == [
                 f"/android/add?person={acct.user_id}#add-file", f"/android?person={acct.user_id}#source-{PKG}"]
+            assert PKG in tray.inner_text() and "Личная полка" in tray.inner_text()
+            page.goto(f"https://apps.example/android/add?person={acct.user_id}#add-search")
+            tray.locator('a[href$="#add-file"]').click()
+            playwright.expect(page.locator('#add-file')).to_be_visible(timeout=3000)
             link = tray.locator(f'a[href$="#source-{PKG}"]')
             page.evaluate("window.trayButton = document.querySelector('[aria-label=\"Загрузки APK\"] [data-upload-cancel]')")
             page.evaluate("dispatchEvent(new Event('online'))")
@@ -448,6 +460,10 @@ def test_pending_uploads_tray_link_and_plain_errors(web, conn, cfg, clock, acct,
             assert page.evaluate("window.trayButton.isConnected")
             link.click()
             page.wait_for_url(f"**/android?person={acct.user_id}#source-{PKG}")
+            page.locator(f'dialog[id="source-{PKG}"][open]').wait_for()
+            page.keyboard.press("Escape")
+            tray.locator(f'a[href$="#source-{PKG}"]').click()
+            page.locator(f'dialog[id="source-{PKG}"][open]').wait_for()
             assert page.locator(f'dialog[id="source-{PKG}"][open]').is_visible()
             assert not errors
         finally:
@@ -510,7 +526,7 @@ def test_shelf_layout_dialog_keyboard_and_primary_contrast(web, conn, cfg, clock
                     link = menu.get_by_role("link", name=label, exact=True)
                     assert link.is_visible() and link.bounding_box()["height"] >= 44
                     assert link.get_attribute("target") == "_blank"
-                sync = menu.get_by_role("link", name="Сравнить и добавить версии", exact=True)
+                sync = menu.get_by_role("link", name="Сравнить и добавить в публичную", exact=True)
                 assert sync.is_visible() and sync.bounding_box()["height"] >= 44
                 assert "/android/public/add/from-shelf" in sync.get_attribute("href")
                 assert menu.get_by_role("link", name="Тема на 4PDA").get_attribute("href") == topic
@@ -574,12 +590,10 @@ def test_android_version_picker_updates_download_details_and_qr(web, make_web, c
             folder = root / f"{pkg}-{code}"
             folder.mkdir(parents=True)
             (folder / "icon.png").write_bytes(png_bytes(40))
-            digest = str(code) * 64
-            if code == 1:
-                apk_path = folder / db.apk_name(pkg, "1.0")
-                with apk_path.open("wb") as output:
-                    output.truncate(10485760)
-                digest = ipa.sha256(apk_path)
+            apk_path = folder / db.apk_name(pkg, f"{code}.0")
+            with apk_path.open("wb") as output:
+                output.truncate(10485760)
+            digest = ipa.sha256(apk_path)
             db.add_version(conn, root, shelf.id, pkg, db.NewApk(f"{code}.0", code, 23 if code == 1 else 28,
                            22 if code == 1 else 35, "", signer, "link", 10485760, digest,
                            folder.name, True), clock.iso())
@@ -618,7 +632,12 @@ def test_android_version_picker_updates_download_details_and_qr(web, make_web, c
                 assert "3.0" in select.locator("option:checked").inner_text()
                 choices = select.locator("option").evaluate_all("options => options.map(o => o.value)")
                 assert len(choices) == 3
-                select.select_option(choices[-1])
+                compare = page.locator('[data-apk-comparison]')
+                compare.locator("summary").click()
+                compare.locator("select").last.select_option(index=2)
+                compare.locator("[data-choose-build]").last.click()
+                assert select.input_value() == choices[-1]
+                assert "Что нового в 1.0" in page.locator(".whats-new summary").inner_text()
                 card = select.locator("xpath=ancestor::div[contains(@class, 'card')]")
                 assert card.get_by_role("link", name="Скачать APK", exact=True).get_attribute("href") == choices[-1]
                 assert "1.0 · Android 6+" in card.locator("[data-apk-meta]").inner_text()
@@ -694,7 +713,7 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
 
     def rows(*names):
         return ('<div class="card list source-results">' + ''.join(
-            f'<div class="row" data-result-key="rustore:{n}:"><div class="body"><b>{n}</b></div>'
+            f'<div class="row" data-result-source="rustore" data-result-key="rustore:{n}:"><div class="body"><b>{n}</b></div>'
             f'<div class="act"><form class="source-choice"><button class="sm tint">Добавить · {n}</button></form></div></div>'
             for n in names) + '</div>')
 
@@ -716,7 +735,7 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
             page.wait_for_function("window.streams.length === 1")
 
             def send(kind, data):
-                page.evaluate("([k, d]) => streams[0].dispatchEvent(new MessageEvent(k, {data: d}))", [kind, json.dumps(data)])
+                page.evaluate("([k, d]) => streams.at(-1).dispatchEvent(new MessageEvent(k, {data: d}))", [kind, json.dumps(data)])
 
             def keys():
                 return page.evaluate("[...document.querySelectorAll('#search-results [data-result-key]')].map(r => r.dataset.resultKey)")
@@ -729,7 +748,8 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
             send("results", {"html": rows("Beta", "Alpha")})
             assert page.evaluate("document.activeElement.textContent") == "Добавить · Alpha"
             assert button.bounding_box()["y"] == top and keys() == ["rustore:Alpha:"]
-            send("done", {"html": rows("Beta", "Alpha", "Gamma"), "count": 3, "errors": 0})
+            send("status", {"source": "appgallery", "state": "error", "detail": "timeout"})
+            send("done", {"html": rows("Beta", "Alpha", "Gamma"), "count": 3, "errors": 1})
             assert page.evaluate("document.activeElement.textContent") == "Добавить · Alpha"
             assert button.bounding_box()["y"] == top   # «Остановить» скрыта, но её место осталось: строки не поднялись
             assert keys() == ["rustore:Alpha:"]
@@ -738,6 +758,14 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
             page.wait_for_function("document.querySelectorAll('#search-results [data-result-key]').length === 3")
             assert keys() == ["rustore:Beta:", "rustore:Alpha:", "rustore:Gamma:"]
             assert page.evaluate("window.alpha.isConnected")
+            retry = page.get_by_role("button", name="Повторить поиск в AppGallery")
+            retry.click()
+            send("done", {"html": rows("Delta").replace("rustore", "appgallery"), "count": 1, "errors": 1})
+            assert "appgallery:Delta:" in keys() and retry.is_visible()
+            retry.click()
+            send("done", {"html": rows("New").replace("rustore", "appgallery"), "count": 1, "errors": 0})
+            assert retry.is_hidden() and "appgallery:New:" in keys() and "appgallery:Delta:" not in keys()
+            assert "найдено вариантов: 4" in page.locator("#search-summary").inner_text()
             assert not errors
         finally:
             browser.close()
@@ -753,11 +781,13 @@ def test_download_mark_remembers_version_in_this_browser(web, make_web, conn, cf
     root = fetch.shelf_root(cfg, shelf)
     for code in (1, 2):
         (root / f"{pkg}-{code}").mkdir(parents=True)
+        (root / f"{pkg}-{code}" / db.apk_name(pkg, f"{code}.0")).write_bytes(bytes(1))
         db.add_version(conn, root, shelf.id, pkg, db.NewApk(f"{code}.0", code, 28, 35, "", "a" * 64, "link", 1,
                        str(code) * 64, f"{pkg}-{code}", True), clock.iso())
     other = "ru.example.other"   # не скачивали — фильтр «Есть обновление для меня» её прячет
     db.put_app(conn, shelf.id, other, "Other app", "link", "https://example.org/other.apk", clock.iso())
     (root / f"{other}-1").mkdir(parents=True)
+    (root / f"{other}-1" / db.apk_name(other, "1.0")).write_bytes(bytes(1))
     db.add_version(conn, root, shelf.id, other, db.NewApk("1.0", 1, 28, 35, "", "a" * 64, "link", 1, "9" * 64,
                    f"{other}-1", True), clock.iso())
     client = web.client
@@ -1117,5 +1147,29 @@ def test_guest_access_qr_and_messenger_advice(web, make_web, conn, cfg, clock, w
                 ratio, text = guest.locator("main").evaluate(MIN_TEXT_CONTRAST)
                 assert ratio >= 4.5, (theme, text, ratio)
                 assert guest.evaluate("document.documentElement.scrollWidth <= innerWidth"), theme
+        finally:
+            browser.close()
+
+
+@pytest.mark.integration
+def test_bad_add_link_refresh_and_switch_segment(web, local_chromium):
+    playwright, executable = local_chromium
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=executable, headless=True, args=["--disable-gpu"])
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.set_default_timeout(5000)
+            page.route("https://apps.example/**", _route_to(web.client))
+            for prefix in ("/android", "/android/public"):
+                page.goto(f"https://apps.example{prefix}/add?person=1#add-link")
+                form = page.locator("#add-link form")
+                form.locator("[name=url]").fill("http://bad")
+                form.locator("[name=name]").fill("Example")
+                form.locator("button").click()
+                page.locator(".banner").filter(has_text="http://bad").wait_for()
+                assert form.locator("[name=name]").input_value() == "Example"
+                page.locator('[data-add-seg] a[href="#add-search"]').click()
+                assert page.reload().status == 200 and page.locator("#add-search").is_visible()
+                assert f"{prefix}/add?person=1#add-search" in page.url
         finally:
             browser.close()

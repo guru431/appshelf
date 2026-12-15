@@ -39,7 +39,6 @@ PIN_FORMAT = "PIN — 6 цифр, только цифры 0–9"
 PIN_BUSY = "Идёт скачивание — попробуйте через минуту: PIN не изменён"
 NEED_PLAY = "Сначала подключите Google-аккаунт к Google Play на странице «Аккаунты»"
 PLAY_PACKAGE = "Не похоже на ссылку Google Play или имя пакета"
-NO_PLAY_SOURCE = "Источником карточки Google Play не ставится — снимите её и добавьте приложение из Google Play"
 BY_PACKAGE = ("rustore", "appgallery", "fdroid", "fdroid_archive", "izzy", "apkpure")
 NOTICES = {fetch.SIGNER_DIFFERS: "подпись не как в RuStore", fetch.NOT_VERIFIED: "подпись не сверена"}
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")   # токен каталога полки (db.ensure_shelf)
@@ -115,7 +114,7 @@ def _fresh(apps, now: str, updated: set[str]) -> set[str]:
     (её удалили вручную) метка ротации db.updated_packages."""
     since = datetime.fromisoformat(now) - timedelta(days=NEW_VERSION_DAYS)
     return {a.package for a in apps if (a.previous is not None or a.package in updated)
-            and datetime.fromisoformat(a.current["downloaded_at"]) >= since}
+            and datetime.fromisoformat(a.current["available_at"] or a.current["downloaded_at"]) >= since}
 
 
 def _lock_mail(until: str, base: str) -> str:
@@ -172,7 +171,7 @@ def register_routes(app, w) -> None:
             else:
                 target = db.ensure_public_shelf(c, w.now())
                 payload = {"from_shelf": source.id, "snapshot": snapshot, "digests": sorted(set(digest)),
-                           "name": original["name"]}
+                           "name": original["name"], "labels": {v["sha256"]: db.build_label(v) for v in selected}}
                 active = c.execute("SELECT kind, payload FROM android_jobs WHERE shelf_id=? AND package=? "
                                    "AND status IN ('queued','running')", (target.id, package)).fetchall()
                 if not active:
@@ -209,6 +208,11 @@ def register_routes(app, w) -> None:
             pin.reopen(c)
         return back(PUBLIC.prefix)
 
+    def guest_target(request):
+        query = urllib.parse.urlencode({k: request.query_params[k] for k in ("q", "filter", "source")
+                                        if k in request.query_params})
+        return "/p?" + query if query else "/p"
+
     def guest_page(request: Request, status_code: int = 200, error: str = ""):
         """Страница гостя (spec §8): вне входа в панель — middleware её пропускает, request.state пуст. Список видят
         гость с действующей cookie и вошедший участник; остальным — форма PIN, пока ввод не закрыт всем."""
@@ -222,15 +226,16 @@ def register_routes(app, w) -> None:
             closed = pin.closed_until(c, w.now())
             if not guest and w.person(request) is None:
                 return w.page(request, "guest.html", "guest", status_code, configured=True, allowed=False,
-                              closed=closed, error=error)
-            apps = [a for a in db.list_apps(c, shelf.id) if a.current is not None]
+                              closed=closed, error=error, guest_target=guest_target(request))
+            apps = [a for a in db.list_apps(c, shelf.id) if fetch.available(cfg, shelf, a.current)]
             updated = db.updated_packages(c, shelf.id)
         fresh = _fresh(apps, w.now(), updated)
         apps, filters = filter_shelf(apps, request, fresh, android=True)
         return w.page(request, "guest.html", "guest", status_code, configured=True, allowed=True, guest=guest, **filters,
                       closed=closed, error=error, apps=apps, fresh=fresh,
                       sources=SOURCES, notices=NOTICES, android_version=apk.android_version,
-                      apk_name=fetch.apk_name,
+                      apk_name=fetch.apk_name, build_label=db.build_label,
+                      missing={v["id"] for a in apps for v in a.versions if not fetch.available(cfg, shelf, v)},
                       app_url=lambda package: fetch.app_url(cfg, shelf, package),
                       url=lambda d, f: fetch.file_url(cfg, shelf, d, f))
 
@@ -257,7 +262,7 @@ def register_routes(app, w) -> None:
                 notify.once(c, pin.MAIL_KEY, "appshelf: ввод PIN публичной полки закрыт",
                             _lock_mail(a.until, cfg.public_base), w.env.send, cfg.mail_to, w.now())
         if a.result == "ok":
-            resp = back("/p")
+            resp = back(guest_target(request))
             w.set_cookie(resp, pin.COOKIE, pin.guest_cookie(w.key, epoch, w.now()), pin.GUEST_DAYS * 86400)
             return resp
         if a.result == "wrong":
@@ -282,6 +287,8 @@ def register_routes(app, w) -> None:
             v = db.downloadable_version(c, shelf.id, package, version) if shelf is not None and not shelf.shelf_next else None
         if v is None:
             return PlainTextResponse("not found", status_code=404)
+        if not fetch.available(cfg, shelf, v):
+            return PlainTextResponse("Файл APK отсутствует или повреждён", status_code=503)
         return RedirectResponse(fetch.file_url(cfg, shelf, v["dir"], fetch.apk_name(package, v["version_name"])),
                                 status_code=302)
 
@@ -293,7 +300,7 @@ def register_routes(app, w) -> None:
         with w.conn() as c:
             shelf = db.shelf_by_token(c, token)
             if (shelf is None or shelf.shelf_next
-                    or db.downloadable_version(c, shelf.id, package, version) is None):
+                    or not fetch.available(cfg, shelf, db.downloadable_version(c, shelf.id, package, version))):
                 return PlainTextResponse("not found", status_code=404)
         link = fetch.app_url(cfg, shelf, package) + (f"?version={version}" if version else "")
         return Response(qr_png(link), media_type="image/png",
@@ -379,7 +386,34 @@ def _register_scope(app, w, scope: Scope):
                        if g.play == "expired" and (not scope.public or g.id in used)] if edit else []
             can_publish = not scope.public and request.state.who.role == people.OWNER
             public_shelf = db.public_shelf(c) if can_publish else None
-            public_packages = {a.package for a in db.list_apps(c, public_shelf.id)} if public_shelf else set()
+            public_apps = db.list_apps(c, public_shelf.id) if public_shelf else []
+            public_packages = {a.package for a in public_apps if fetch.available(cfg, public_shelf, a.current)}
+            unpublished = {a.package for a in public_apps} - public_packages
+            missing = {v["id"] for a in apps for v in a.versions if not fetch.available(cfg, shelf, v)}
+            play_accounts = [g for g in google_accounts(c, request) if g.play == "ok"] if edit else []
+            operations, changes, copies, paused = {}, {}, {}, set()
+            if shelf:
+                for job in db.card_jobs(c, shelf.id):
+                    pkg = job["package"]
+                    payload = db.job_payload(job)
+                    switch = payload.get("source_change")
+                    if job["status"] in ("queued", "running"):
+                        title = "смена источника" if switch else {"upload": "загрузка файла", "check": "проверка",
+                                "copy": "копирование", "add": "добавление сборки"}.get(job["kind"], job["kind"])
+                        operations.setdefault(pkg, []).append(title + (" · в очереди" if job["status"] == "queued"
+                                                                      else " · выполняется"))
+                    if edit and switch:
+                        changes[pkg] = {**switch, "error": job["error"], "status": job["status"]}
+                    if edit and job["kind"] == "copy":
+                        copies[pkg] = (job, payload)
+                paused = {pkg for pkg in operations if db.paused_checks(c, shelf.id, pkg)}
+            reports = {}
+            for pkg, (job, payload) in copies.items():
+                if job["status"] != "error":
+                    continue
+                accepted = {v["sha256"] for a in apps if a.package == pkg for v in a.versions if v["id"] not in missing}
+                reports[pkg] = [(payload.get("labels", {}).get(h, h[:12]), h in accepted)
+                                for h in payload.get("digests", [])]
         banners = [error] if error else []
         banners += [f"Подключение Google Play {email} истекло — подключите заново на странице «Аккаунты»"
                     for email in expired]
@@ -397,10 +431,12 @@ def _register_scope(app, w, scope: Scope):
                       busy=busy, nightly=nightly, fresh=fresh, statuses=statuses, waiting=waiting,
                       status_url=f"/api/android/status?person={request.state.who.id}" + ("&public=1" if scope.public else ""), sources=SOURCES,
                       notices=NOTICES, source_page=links.page_url,
-                      android_version=apk.android_version, apk_name=fetch.apk_name,
+                      android_version=apk.android_version, apk_name=fetch.apk_name, build_label=db.build_label,
                       url=lambda d, f: fetch.file_url(cfg, shelf, d, f),
                       app_url=lambda package: fetch.app_url(cfg, shelf, package), prefix=p, public=scope.public,
-                      edit=edit, guest=guest, can_publish=can_publish, public_packages=public_packages,
+                      edit=edit, guest=guest, operations=operations, changes=changes, reports=reports,
+                      paused=paused, play_accounts=play_accounts, missing=missing, unpublished=unpublished,
+                      can_publish=can_publish, public_packages=public_packages,
                       pin_snapshot=store.pin_snapshot, filter_action=p, filter_target={"person": request.state.who.id},
                       space=space,
                       page_url=p + "?" + urllib.parse.urlencode({**dict(request.query_params), "person": request.state.who.id}))
@@ -412,7 +448,10 @@ def _register_scope(app, w, scope: Scope):
         q = q.strip()[:200]
         with w.conn() as c:
             shelf = shelf_of(c, request)
-            on_shelf = {a.package for a in db.list_apps(c, shelf.id)} if shelf is not None else set()
+            existing = db.list_apps(c, shelf.id) if shelf else []
+            on_shelf = {a.package for a in existing if fetch.available(cfg, shelf, a.current)}
+            saved = {v["sha256"] for a in existing for v in a.versions if fetch.available(cfg, shelf, v)}
+            awaiting = {a.pending["sha256"] for a in existing if a.pending}
             accounts = google_accounts(c, request)
             mine = _owner_shelf(c, request) if scope.public else None
             own_apps = [a for a in db.list_apps(c, mine.id) if a.current is not None] if mine else []
@@ -421,7 +460,11 @@ def _register_scope(app, w, scope: Scope):
                       found=found, search_errors=search_errors, sources=SOURCES,
                       on_shelf=on_shelf, error=error, link_url=link_url,
                       prefix=p, public=scope.public, play_accounts=play_accounts, has_google=bool(accounts),
-                      own_apps=own_apps)
+                      own_apps=own_apps, saved=saved, awaiting=awaiting,
+                      page_url=mutation_url(p + "/add", request.state.acct, request.state.who),
+                      input_name=getattr(request.state, "input_name", ""),
+                      input_package=getattr(request.state, "input_package", ""),
+                      input_account=getattr(request.state, "input_account", 0))
 
     @app.get(f"{p}/search", dependencies=deps)
     def search_stream(request: Request, q: str = "", only: str = "", all_architectures: bool = False):
@@ -435,16 +478,26 @@ def _register_scope(app, w, scope: Scope):
         with w.conn() as c:
             shelf = shelf_of(c, request)
             apps = db.list_apps(c, shelf.id) if shelf else []
-            on_shelf = {a.package for a in apps}
+            on_shelf = {a.package for a in apps if fetch.available(cfg, shelf, a.current)}
+            not_ready = {a.package: a.status for a in apps if a.package not in on_shelf}
             saved_hashes = {v["sha256"] for v in c.execute(
                 "SELECT sha256 FROM android_versions WHERE shelf_id=?", (shelf.id,))} if shelf else set()
-            accounts = [g for g in google_accounts(c, request) if g.play == "ok"]
+            google = google_accounts(c, request)
+            accounts = [g for g in google if g.play == "ok"]
             split_packages = {a.package for a in apps if "набором файлов" in a.last_error}
             if shelf:
                 for job in db.open_jobs(c, shelf.id):
                     ref = db.job_payload(job).get("ref", "")
                     if "набором файлов" in job["error"] and apk.PACKAGE_RE.fullmatch(ref):
                         split_packages.add(ref)
+
+        requested = {}
+        try:
+            src, ref = links.parse(q)
+            if src in fdroid_index.REPOSITORIES:
+                requested[src] = fdroid_index.split_ref(ref)[1]
+        except (net.FetchError, net.SourceError):
+            pass
 
         def message(kind, data):
             return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -462,6 +515,7 @@ def _register_scope(app, w, scope: Scope):
                         result = update.result
                         html = TEMPLATES.get_template("android_search_results.html").render(
                             found=result.options, search_errors=result.errors, on_shelf=on_shelf, saved_hashes=saved_hashes,
+                            not_ready=not_ready, requested=requested, google_available=w.cfg.google_enabled or bool(google),
                             sources=SOURCES, prefix=p, complete=update.kind == "done",
                             play_labels={g.id: g.email for g in accounts} if len(accounts) > 1 else {},
                             post_url=lambda path: mutation_url(path, request.state.acct, request.state.who))
@@ -500,6 +554,26 @@ def _register_scope(app, w, scope: Scope):
             dest.unlink(missing_ok=True)
             return None, (413, TOO_BIG) if n else (400, "Файл пустой")
         return dest, None
+
+    @app.post(p + "/check-all", dependencies=deps)
+    def check_all(request: Request):
+        queued = active = manual = offline = 0
+        with w.conn() as c, store.tx(c):
+            shelf = shelf_of(c, request)
+            connected = {g.id for g in google_accounts(c, request) if g.play == "ok"}
+            for a in db.list_apps(c, shelf.id) if shelf else ():
+                row = db.get_app(c, shelf.id, a.package)
+                if db.active_for(c, shelf.id, a.package):
+                    active += 1
+                elif a.source in ("upload", "fourpda") or a.source in fdroid_index.REPOSITORIES and "@" in a.source_ref:
+                    manual += 1
+                elif a.source == "play" and row["google_account_id"] not in connected:
+                    offline += 1
+                else:
+                    requeue(c, shelf, row)
+                    queued += 1
+        return catalog_page(request, error=f"В очередь добавлено {queued}, уже проверяется {active}, "
+                            f"ручной выбор {manual}, требуется подключение {offline}.")
 
     def requeue(c, shelf, app) -> None:
         """«Повторить» и «Проверить обновление»: есть текущая — проверка, нет — добавление заново (APKPure — с
@@ -557,7 +631,7 @@ def _register_scope(app, w, scope: Scope):
         return add_page(request, q, link_url=url[:MAX_URL])
 
     def add_package(request: Request, source: str, package: str, name: str, payload: dict,
-                    account: int | None = None, ref: str | None = None, paid: bool = False):
+                    account: int | None = None, ref: str | None = None, paid: bool = False, rotation: str = ""):
         """Карточка пакета и задание add (payload — к source и ref); пакет уже на полке — второго не ставим."""
         with w.conn() as c:
             with store.tx(c):
@@ -572,16 +646,44 @@ def _register_scope(app, w, scope: Scope):
                 elif historical:
                     if db.active_for(c, shelf.id, package):
                         return add_page(request, status_code=409, error="Сначала дождитесь завершения задания по приложению")
+                    _, code = fdroid_index.split_ref(ref)
+                    current = db.current_version(c, shelf.id, package)
+                    if current and code > current["version_code"]:
+                        app, rows = db.app_removal(c, shelf.id, package)
+                        snapshot = store.removal_snapshot(shelf.id, package, app, rows)
+                        if snapshot != rotation:
+                            lost = [v for v in rows if v["role"] in ("previous", "kept") and not v["pinned"]]
+                            return w.page(request, "confirm.html", scope.nav, 409 if rotation else 200,
+                                          question=f"{app['name']} · сборка {code} станет текущей при совпадении "
+                                                   "подписи. Источник обновлений сохранится.",
+                                          warning="Будут удалены перечисленные файлы. Нужный APK можно закрепить "
+                                                  "до подтверждения." if lost else "Файлы не удалятся.",
+                                          rotation_files=lost, package=package, prefix=p, build_label=db.build_label,
+                                          error="Состав версий изменился. Проверьте заново." if rotation else "",
+                                          action=p + "/add/source", cancel=p, button="Подтвердить замену",
+                                          hidden={"rotation": snapshot, "package": package, "source": source,
+                                                  "name": name, "ref": ref})
+                        payload["rotation"] = snapshot
                     db.enqueue(c, shelf.id, "add", w.now(), package=package,
                                payload={"source": source, "ref": ref, **payload, "keep_current": True})
+                elif not db.has_current(c, shelf.id, package):
+                    return incomplete(request, package, existing)
         return shelf_back(request)
+
+    def incomplete(request, package, existing):
+        state = ("Загрузка уже идёт" if existing["status"] in ("queued", "downloading") else
+                 "APK не загружен. Повторите загрузку или смените источник")
+        return w.page(request, "confirm.html", scope.nav, 409, refused=True, question=f"{package} · {state}",
+                      cancel=f"{p}?person={request.state.who.id}&q={package}", back_label="Открыть карточку")
 
     def add_checked_play(request: Request, package: str, acct, link_url: str = ""):
         """Все способы добавления из Play проверяют доступ и состав APK до записи карточки и задания."""
         with w.conn() as c:
             _, existing = own(c, request, package)
-        if existing is not None:
-            return shelf_back(request)
+            if existing is not None:
+                if not db.has_current(c, existing["shelf_id"], package):
+                    return incomplete(request, package, existing)
+                return shelf_back(request)
         try:
             checked = w.env.sources.play_app(package, account=acct,
                                              allow_paid=not scope.public and acct.user_id == request.state.who.id)
@@ -597,7 +699,7 @@ def _register_scope(app, w, scope: Scope):
 
     @app.post(f"{p}/add/source", response_class=HTMLResponse, dependencies=deps)
     def add_source(request: Request, source: str = Form(""), ref: str = Form(""), package: str = Form(""),
-                   name: str = Form(""), ack: str = Form(""), account: int = Form(0)):
+                   name: str = Form(""), ack: str = Form(""), account: int = Form(0), rotation: str = Form("")):
         """Выбранный результат поиска: поля проверяются независимо от формы."""
         ref, name = ref.strip(), name.strip()[:200]
         try:
@@ -626,7 +728,7 @@ def _register_scope(app, w, scope: Scope):
         if source == "apkpure":
             payload["ack"] = ack == "1"
         if package and source != "apkpure":
-            return add_package(request, source, package, name, payload, ref=ref)
+            return add_package(request, source, package, name, payload, ref=ref, rotation=rotation)
         with w.conn() as c, store.tx(c):
             db.enqueue(c, ensure(c, request).id, "add", w.now(), payload=payload)
         return shelf_back(request)
@@ -641,6 +743,7 @@ def _register_scope(app, w, scope: Scope):
     @app.post(f"{p}/add/play", response_class=HTMLResponse, dependencies=deps)
     def add_play(request: Request, package: str = Form(""), account: int = Form(0)):
         """Из Google Play подключённым аккаунтом области, после проверки доступности и доставки."""
+        request.state.input_package, request.state.input_account = package[:MAX_URL], account
         package = play_package(package)
         if not package:
             return add_page(request, status_code=400, error=PLAY_PACKAGE)
@@ -659,10 +762,12 @@ def _register_scope(app, w, scope: Scope):
         sessions.client(request.state.who.id).who()
 
     @app.post(f"{p}/add/link", response_class=HTMLResponse, dependencies=deps)
-    def add_link(request: Request, url: str = Form(""), name: str = Form(""), ack: str = Form("")):
-        """Страница приложения в магазине (links.parse) или прямая ссылка на APK. Google Play — первым подключённым
+    def add_link(request: Request, url: str = Form(""), name: str = Form(""), ack: str = Form(""),
+                 account: int = Form(0)):
+        """Страница приложения в магазине (links.parse) или прямая ссылка на APK. Google Play — выбранным
         аккаунтом области; ссылка и ID AppGallery — без карточки, пока обработчик не узнает пакет; APKPure — тоже без
         карточки (до сверки подписи), с галочкой ack."""
+        request.state.input_name, request.state.input_account = name[:200], account
         url, name = url.strip(), name.strip()[:200]
         try:
             if len(url) > MAX_URL:
@@ -674,7 +779,8 @@ def _register_scope(app, w, scope: Scope):
             return add_page(request, status_code=400, error=f"{url[:200]}: {e}", link_url=url[:MAX_URL])
         if source == "play":
             with w.conn() as c:
-                acct = next((g for g in google_accounts(c, request) if g.play == "ok"), None)
+                choices = [g for g in google_accounts(c, request) if g.play == "ok"]
+                acct = next((g for g in choices if g.id == account or not account and len(choices) == 1), None)
             if acct is None:
                 return add_page(request, status_code=400, error=NEED_PLAY, link_url=url)
             return add_checked_play(request, ref, acct, link_url=url)
@@ -764,7 +870,7 @@ def _register_scope(app, w, scope: Scope):
         if app_row is None:
             return w.page(request, "confirm.html", scope.nav, 404, refused=True, cancel=cancel,
                           question="Этого приложения уже нет на полке: его сняли в другой вкладке.")
-        roles = {"current": "текущая", "previous": "предыдущая", "kept": "сохранённая", "pending": "ждёт решения"}
+        roles = {"current": "текущая", "previous": "предыдущая", "kept": "сохранённая", "pending": "ждёт решения", "candidate": "вторая на рассмотрении"}
         versions = [{"name": r["version_name"], "size": r["size"],
                      "notes": [roles.get(r["role"], r["role"])] + (["закреплена"] if r["pinned"] else [])
                      + (["свой файл: единственная копия на этой полке"] if r["source"] == "upload" else [])}
@@ -792,13 +898,28 @@ def _register_scope(app, w, scope: Scope):
         return change(request, package, lambda c, root, sid: db.remove_app(c, root, sid, package, snapshot),
                       lambda: remove_page(request, package, changed=True))
 
+    @app.post(p + "/apps/{package}/choose-signer", dependencies=deps)
+    def choose_signer(request: Request, package: str, pending: int = Form(...), candidate: int = Form(...),
+                      choice: str = Form(...)):
+        if choice not in ("keep", "replace"):
+            return not_found()
+
+        def choose(c, root, sid):
+            if not db.choose_pending(c, root, sid, package, pending, candidate, choice == "replace"):
+                return False
+            if choice == "replace":
+                fetch._pending_mail(w.env, c, db.get_shelf(c, sid), package)
+            return True
+
+        return change(request, package, choose, missing=lambda: signer_changed(request))
+
     @app.post(p + "/apps/{package}/accept-signer", response_class=HTMLResponse, dependencies=deps)
     def accept_signer(request: Request, package: str, version_id: int = Form(0), digest: str = Form(""),
                       confirm: str = Form("")):
         def accept(c, root, sid):
             if confirm != "1":
                 raise HTTPException(400, "Подтвердите смену подписи")
-            return db.accept_pending(c, root, sid, package, (version_id, digest))
+            return db.accept_pending(c, root, sid, package, (version_id, digest), now=w.now())
         try:
             return change(request, package, accept, lambda: signer_changed(request))
         except (db.PendingUnavailable, OSError):
@@ -835,7 +956,7 @@ def _register_scope(app, w, scope: Scope):
         pinned = " Закрепление будет снято." if row["pinned"] else ""
         return w.page(request, "confirm.html", scope.nav, status_code, error=error,
                       question=f"Удалить версию {row['version_name']} приложения «{row['app_name']}»? "
-                               f"Файл APK и ссылка установки этой версии удалятся.{pinned}",
+                               f"{db.build_label(row)}. Файл APK и ссылка установки этой версии удалятся.{pinned}",
                       action=f"{p}/apps/{package}/versions/{version_id}/remove", button="Удалить версию",
                       cancel=cancel, hidden={"snapshot": store.version_snapshot(row)})
 
@@ -856,7 +977,7 @@ def _register_scope(app, w, scope: Scope):
 
     @app.post(p + "/apps/{package}/source", response_class=HTMLResponse, dependencies=deps)
     def change_source(request: Request, package: str, source: str = Form(""), ref: str = Form(""),
-                      ack: str = Form("")):
+                      ack: str = Form(""), account: int = Form(0), cancel_wait: str = Form("")):
         """Сменить источник: закрепление остаётся, первая версия из нового источника — по правилу подписи и ротации.
         Ссылка — страница магазина (links.parse) или прямая на APK; страница другого пакета — отказ. Новый источник
         записывается только после проверки скачиванием."""
@@ -865,7 +986,8 @@ def _register_scope(app, w, scope: Scope):
         if app_row is None:
             return not_found()
         ref = ref.strip()
-        if source in BY_PACKAGE:
+        original_link = ref if source == "link" else ""
+        if source in (*BY_PACKAGE, "play"):
             ref = package
         elif source == "link":
             try:
@@ -876,22 +998,33 @@ def _register_scope(app, w, scope: Scope):
                     check_fourpda(request)
             except (net.FetchError, net.SourceError) as e:
                 return catalog_page(request, 400, f"{ref[:200]}: {e}")
-            if source == "play":
-                return catalog_page(request, 400, NO_PLAY_SOURCE)
             want = fdroid_index.split_ref(ref)[0] if source in fdroid_index.REPOSITORIES else ref
             if source not in ("link", "appgallery", "github", "fourpda", *forge.SOURCES) and want != package:
                 return catalog_page(request, 400, f"На странице — приложение {ref}, а на карточке — {package}")
         else:
             return catalog_page(request, 400, "Источник — магазин, его страница или ссылка на APK")
+        change_data = {"source": source, "ref": ref, "ack": ack == "1"}
+        if original_link:
+            change_data["link"] = original_link
+        if source == "play":
+            with w.conn() as c:
+                acct = next((g for g in google_accounts(c, request) if g.id == account and g.play == "ok"), None)
+            if acct is None:
+                return catalog_page(request, 400, NEED_PLAY)
+            change_data["account"] = acct.id
         with w.conn() as c, store.tx(c):
             old = db.get_app(c, shelf.id, package)
             if old is None:
                 return not_found()
+            paused = db.paused_checks(c, shelf.id, package)
+            if paused and cancel_wait == "1":
+                for jid in paused:
+                    db.finish_job(c, jid, "cancelled", w.now(), "Отменено при смене источника")
             if db.active_for(c, shelf.id, package):
                 return catalog_page(request, 409, "Идёт проверка или скачивание — смените источник после завершения")
             db.set_status(c, shelf.id, package, "queued")
             db.enqueue(c, shelf.id, "check", w.now(), package=package,
-                       payload={"source_change": {"source": source, "ref": ref, "ack": ack == "1"}})
+                       payload={"source_change": change_data})
         return shelf_back(request)
 
     @app.post(p + "/jobs/{job_id}/dismiss", dependencies=deps)

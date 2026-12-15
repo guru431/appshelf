@@ -92,7 +92,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
                                f"перейдут к {keep_label}. Вход любым из этих аккаунтов откроет полки {keep_label}. "
                                "Связку не отменить; аккаунт, которым пользуются несколько человек, не связывайте.",
                       action="/apple/link", button="Связать", cancel="/apple", error=error, refused=refused,
-                      hidden={"a": keep.id, "b": gone.id, "conflicts": digest}, conflicts=conflicts, link_space=space)
+                      hidden={"a": keep.id, "b": gone.id, "conflicts": digest}, conflicts=conflicts, link_space=space,
+                      upload_people=(keep, gone) if status_code == 409 and "передачу" in error else ())
 
     def link_pair(request: Request, a: int, b: int):
         """Оба — среди вошедших в этом браузере: так человек доказал, что владеет обоими. → (A, B, роли) или None."""
@@ -114,7 +115,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         return link_page(request, keep, gone)
 
     @app.post("/apple/link", response_class=HTMLResponse)
-    def link(request: Request, a: int = Form(0), b: int = Form(0), conflicts: str = Form("")):
+    def link(request: Request, a: int = Form(0), b: int = Form(0), conflicts: str = Form(""),
+             selected: list[int] = Form([]), pins: list[int] = Form([])):
         found = link_pair(request, a, b)
         if found is None:
             return PlainTextResponse("not found", status_code=404)
@@ -124,13 +126,16 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         keep, gone = (ua, ub) if roles[0] == a else (ub, ua)
         try:
             with w.conn() as c:
-                jobs.link_users(w.cfg, c, keep.id, gone.id, confirmed_conflicts=conflicts, disk_free=w.env.disk_free)
+                jobs.link_users(w.cfg, c, keep.id, gone.id, confirmed_conflicts=conflicts,
+                                selected=selected, pins=pins, disk_free=w.env.disk_free)
         except jobs.LinkConfirmationChanged:
             return link_page(request, keep, gone, "Список удаляемых версий изменился. Проверьте его и подтвердите заново", 409)
         except jobs.LinkRefused as e:  # у уходящего появился Apple ID, пока шёл запрос
-            return link_page(request, keep, gone, str(e) if "4PDA" in str(e) else BOTH_APPLE, 400, refused=True)
+            return link_page(request, keep, gone, str(e), 400, refused=True)
         except (jobs.ArchiveUnavailable, OSError):
             return link_page(request, keep, gone, LINK_ARCHIVE_DOWN, 503)
+        except jobs.LinkUploadBusy as e:
+            return link_page(request, keep, gone, str(e), 409)
         except jobs.AccountBusy:
             return link_page(request, keep, gone, ANDROID_BUSY, 409)
         resp = without(request, gone.id, back("/apple"))

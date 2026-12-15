@@ -94,6 +94,7 @@ def check(env, c, acct, catalog: list[dict] | None = None, full: bool = False,
             state = "отдаётся" if alive else "тоже нет" if alive is False else "не удалось проверить"
             print(f"appshelf: Apple ID #{acct.id}: list-versions {app['id']} — {e.message}; "
                   f"список покупок {state}", file=sys.stderr)
+            c.execute("DELETE FROM removed_checks WHERE account_id=? AND app_id=?", (acct.id, app["id"]))
             store.mark_removed_retry(c, acct.id, app["id"], acct.last_login_at, env.now())
             errors += 1
             failed.append(app["id"])
@@ -105,7 +106,8 @@ def check(env, c, acct, catalog: list[dict] | None = None, full: bool = False,
             missing += store.mark_no_license(c, acct.id, app["id"], env.now())
             report()
             continue
-        except IpatoolError:  # сбой одного id не останавливает проверку остальных
+        except IpatoolError:  # технический отказ снимает устаревший отрицательный ответ
+            store.clear_no_license(c, acct.id, app["id"])
             errors += 1
             failed.append(app["id"])
             report()

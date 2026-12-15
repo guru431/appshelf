@@ -157,3 +157,11 @@ def test_old_cookie_names_stop_being_read_after_deadline(web, clock):
     clock.advance(1)
     assert w.cookie(old, webauth.COOKIE) == ""
     assert w.cookie(SimpleNamespace(cookies={w.cookie_name(webauth.COOKIE): "new"}), webauth.COOKIE) == "new"
+
+
+def test_google_only_default_and_explicit_empty_apple_section(gweb):
+    page = gweb.client.get("/", headers={"User-Agent": UA_DESKTOP})
+    assert page.url.path == "/android"
+    page = gweb.client.get("/?os=apple")
+    assert page.url.path == "/apple" and page.context["section"] == "apple"
+    assert gweb.client.get("/").url.path == "/apple"

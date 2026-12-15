@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 # Откат — выложить прежний коммит: базу новее себя код берёт, только если её переход записал в state
 # schema_readable_by самую старую годную ей версию кода, иначе MigrationError. Правило для переходов с версии 4:
 # лишь добавляющий столбцы с умолчаниями или таблицы, которых прежний код не читает, пишет туда прежний
@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS android_versions (id INTEGER PRIMARY KEY AUTOINCREMEN
     abis TEXT NOT NULL DEFAULT '', signer TEXT NOT NULL, source TEXT NOT NULL, size INTEGER NOT NULL,
     sha256 TEXT NOT NULL, dir TEXT NOT NULL, downloaded_at TEXT NOT NULL, role TEXT NOT NULL,
     pinned INTEGER NOT NULL DEFAULT 0, signature_verified INTEGER NOT NULL DEFAULT 0,
-    rotation_min_sdk INTEGER NOT NULL DEFAULT 0);
+    rotation_min_sdk INTEGER NOT NULL DEFAULT 0, available_at TEXT NOT NULL DEFAULT '', provenance TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS android_jobs (id INTEGER PRIMARY KEY, shelf_id INTEGER NOT NULL, kind TEXT NOT NULL,
     package TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at TEXT NOT NULL,
     finished_at TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '');
@@ -190,6 +190,10 @@ V9_COLUMNS = (
     ("android_versions", "rotation_min_sdk INTEGER NOT NULL DEFAULT 0"),
 )
 V10_COLUMNS = (("android_apps", "source_page TEXT NOT NULL DEFAULT ''"),)
+V14_COLUMNS = (
+    ("android_versions", "available_at TEXT NOT NULL DEFAULT ''"),
+    ("android_versions", "provenance TEXT NOT NULL DEFAULT ''"),
+)
 SHELF_TABLES = ("purchases", "apps", "versions", "jobs", "removed_checks", "removed_retries")
 LEGACY_STATE = ("session", "session_since", "account_name", "storefront", "expired_mail_sent")
 DIR_RE = re.compile(r"^\d+-[A-Za-z0-9._-]+$")
@@ -307,7 +311,7 @@ def _upgrade(c, owner_email: str) -> None:
         c.execute("""CREATE TRIGGER IF NOT EXISTS android_upload_clients_cleanup AFTER DELETE ON android_uploads
                      BEGIN DELETE FROM android_upload_clients WHERE upload_id=old.id; END""")
         # Старые схемы 1–3 имеют отдельный путь перехода: новые столбцы нужны и им.
-        for table, column in V9_COLUMNS + V10_COLUMNS:
+        for table, column in V9_COLUMNS + V10_COLUMNS + V14_COLUMNS:
             if column.split()[0] not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
         for table in ("versions", "android_versions"):
@@ -865,7 +869,7 @@ def version_space(rows) -> dict:
     report = dict.fromkeys(("current", "previous", "kept", "pending", "pinned", "upload", "rotation"), 0)
     for row in rows:
         role, size = row["role"], row["size"]
-        report[role] += size
+        report["pending" if role == "candidate" else role] += size
         if row["pinned"]:
             report["pinned"] += size
         if "source" in row.keys() and row["source"] == "upload":
@@ -969,7 +973,7 @@ def removed_progress(c, aid: int) -> tuple[dict | None, dict | None]:
     active = c.execute("SELECT progress FROM jobs WHERE account_id=? AND kind='check_removed' "
                        "AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
     last = c.execute("SELECT progress, finished_at FROM jobs WHERE account_id=? AND kind='check_removed' "
-                     "AND status='done' AND progress != '' ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
+                     "AND status='done' AND progress != '' ORDER BY finished_at DESC, id DESC LIMIT 1", (aid,)).fetchone()
     return (json.loads(active["progress"]) if active is not None and active["progress"] else None,
             {**json.loads(last["progress"]), "at": last["finished_at"]} if last is not None else None)
 
@@ -1029,7 +1033,7 @@ def refresh_status(c, aid: int) -> tuple[str, str, str]:
     active = next((k for k in ("refresh_history", "check_removed") if _active(c, aid, k, None)), "")
     last = c.execute("SELECT status, error, finished_at FROM jobs WHERE account_id=? AND kind='refresh_history' "
                      "AND status IN ('done', 'error') ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
-    if last is not None and last["status"] == "error":
+    if last is not None and last["status"] == "error" and last["finished_at"] > history_refreshed_at(c, aid):
         return active, last["error"], last["finished_at"]
     return active, "", ""
 

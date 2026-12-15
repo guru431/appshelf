@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -144,6 +145,12 @@ class WebCtx:
         ctx.update(cfg=self.cfg, nav=nav, here=here, theme=theme if theme in THEMES else "",
                    section=section, post_url=lambda path: mutation_url(path, ctx["acct"], ctx["who"], ctx["users"]),
                    device=device, ios_other=device == "apple" and any(x in ua for x in IOS_OTHER_BROWSERS))
+        users = ctx["users"] or []
+        ctx["labels"] = {u.id: (f"№{u.id} · {u.name}" if sum(v.name == u.name for v in users) > 1 else u.name)
+                         for u in users}
+        ctx["iphone"] = "iPhone" in ua
+        if ctx.get("cancel") in ("/?os=apple", "/android", "/android/public"):
+            ctx["cancel"] = ctx["post_url"](ctx["cancel"])
         response = TEMPLATES.TemplateResponse(request, name, ctx, status_code=status_code)
         if nav.startswith("a_"):
             response.set_cookie("appshelf_os", "android", max_age=10 * 365 * 86400,
@@ -174,6 +181,15 @@ def mutation_url(path: str, acct, who, users=None) -> str:
     return path + ("&" if "?" in path else "?") + urlencode({kind: target.id})
 
 
+APP_ID_RE = re.compile(r"^\s*(?:id)?(\d{5,12})\s*$|/id(\d{5,12})(?:[/?#]|$)")
+
+
+def parse_app_id(ref: str) -> int | None:
+    """ID App Store из ввода: 492224193, id492224193 или ссылка apps.apple.com/…/id492224193."""
+    m = APP_ID_RE.search(ref.strip())
+    return int(m.group(1) or m.group(2)) if m else None
+
+
 def filter_shelf(apps, request: Request, fresh: set, *, android: bool = False):
     """Filter saved apps independently from remote store search."""
     q = request.query_params.get("q", "").strip()[:200]
@@ -185,10 +201,12 @@ def filter_shelf(apps, request: Request, fresh: set, *, android: bool = False):
     mode = mode if mode in dict(modes) else "all"
     source = request.query_params.get("source", "") if android else ""
     total = len(apps)
+    exact = None if android else parse_app_id(q)
+
     def matches(a):
         ident = a.package if android else (str(a.app_id) + " " + a.bundle_id)
         key = a.package if android else a.app_id
-        return ((not q or q.casefold() in (a.name + " " + ident).casefold())
+        return ((key == exact if exact else not q or q.casefold() in (a.name + " " + ident).casefold())
                 and (not source or a.source == source)
                 and (mode != "recent" or key in fresh)
                 and (mode != "errors" or a.status in ("error", "nolicense") or a.check_result == "error")

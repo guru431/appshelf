@@ -171,7 +171,8 @@ def test_owned_play_app_checked_for_target_shelf_before_enqueue(pweb, play_add, 
     assert len(jobs_of(conn, shelf)) == 1
     # Повторное нажатие уже добавленной карточки не обращается к Play и не создаёт второе задание.
     fake.expired = True
-    assert post_play(pweb, package).status_code == 303
+    duplicate = post_play(pweb, package)
+    assert duplicate.status_code == 409 and "Загрузка уже идёт" in duplicate.text
     assert len(jobs_of(conn, shelf)) == 1 and len(fake.calls) == 3
 
 

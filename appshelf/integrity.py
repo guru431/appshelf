@@ -374,7 +374,7 @@ def _apk(root: Path, sid: int, v, deep: bool, rep: Report) -> None:
     if not vd.is_dir():
         rep.add("no_dir", None, d, shelf=sid)
         return
-    if v["role"] == "pending" and not android_db.PENDING_DIR_RE.search(d):  # до решения — не по ссылке /d/
+    if v["role"] in ("pending", "candidate") and not android_db.PENDING_DIR_RE.search(d):  # до решения — не по ссылке /d/
         rep.add("pending_name", None, d, shelf=sid)
     name = android_fetch.apk_name(v["package"], v["version_name"])
     f = vd / name
@@ -472,7 +472,7 @@ def _restore_inventory(cfg: Config, c) -> dict[Path, str]:
 
 def compare_snapshots(before: Path, after: Path) -> dict:
     """Сравнение версий по идентификатору полки, приложению и содержимому. Пути и токены не входят в отчёт."""
-    def read(path):
+    def read(path, side):
         result = {}
         with closing(open_ro(path, any_schema=True)) as c:
             c.execute("BEGIN")
@@ -483,21 +483,47 @@ def compare_snapshots(before: Path, after: Path) -> dict:
                 if platform == "APK" and not c.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='android_versions'").fetchone():
                     continue
+                fields = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+                required = {shelf, app, label, "sha256", "size", "role", "pinned",
+                            "source" if platform == "APK" else "external_version_id"}
+                if missing := required - fields:
+                    version = c.execute("PRAGMA user_version").fetchone()[0]
+                    raise DbError(f"--{side} · схема версии {version}, для сравнения в {table} нет полей "
+                                  + ", ".join(sorted(missing)))
                 for v in c.execute(f"SELECT * FROM {table}"):
                     digest = v["sha256"]
-                    identity = digest or (v["external_version_id"], v[label], v["size"])
+                    identity = digest or (v["external_version_id"] if platform == "IPA" else "", v[label], v["size"])
                     key = (platform, v[shelf], str(v[app]), str(identity))
                     result[key] = {"platform": platform, "shelf": v[shelf], "application": str(v[app]),
                                    "version": v[label], "sha256": digest, "size": v["size"], "role": v["role"],
                                    "pinned": bool(v["pinned"]), "own_file": platform == "APK" and v["source"] == "upload"}
         return result
 
-    older, newer = read(before), read(after)
+    older, newer = read(before, "before"), read(after, "after")
     removed = [older[key] for key in sorted(older.keys() - newer.keys())]
     added = [newer[key] for key in sorted(newer.keys() - older.keys())]
     changes = [{"before": older[key], "after": newer[key]} for key in sorted(older.keys() & newer.keys())
                if older[key] != newer[key]]
-    return {"removed": removed, "added": added, "changed": changes,
+    groups = {}
+    for phase, records in (("before", older), ("after", newer)):
+        for key, row in records.items():
+            group = groups.setdefault(key[:3], {"before": [], "after": []})
+            group[phase].append(row)
+    apps = []
+    for (platform, shelf, app), group in sorted(groups.items()):
+        accepted = {"current", "previous", "kept"}
+        old = [v for v in group["before"] if v["role"] in accepted]
+        saved = [v for v in group["after"] if v["role"] in accepted]
+        lost = [v for v in old if not any((v["sha256"], v["version"], v["size"]) ==
+                                         (s["sha256"], s["version"], s["size"]) for s in saved)]
+        apps.append({"platform": platform, "shelf": shelf, "application": app,
+                     "current": next((v["version"] for v in saved if v["role"] == "current"), None),
+                     "available": [v["version"] for v in saved],
+                     "pending": [v["version"] for v in group["after"] if v["role"] not in accepted],
+                     "lost_last_accepted": bool(old and not saved),
+                     "lost_pinned": [v["version"] for v in lost if v["pinned"]],
+                     "lost_uploads": [v["version"] for v in lost if v["own_file"]]})
+    return {"applications": apps, "removed": removed, "added": added, "changed": changes,
             "removed_bytes": sum(item["size"] for item in removed),
             "added_bytes": sum(item["size"] for item in added)}
 

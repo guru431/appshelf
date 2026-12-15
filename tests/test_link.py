@@ -209,3 +209,27 @@ def test_link_recovers_verified_copy_after_crash(cfg, conn, clock, legacy_move):
     assert files(cfg, keep)[target.name] == f"{uid}:ru.x:1"
     assert not (cfg.archive / gone.shelf).exists()
     assert not taken.with_name("ru.x-1-3").exists()
+
+
+def test_empty_card_cannot_swallow_only_copy(cfg, conn, clock):
+    own = owner(conn, clock)
+    uid = google_only(conn, clock, "x")
+    dst = db.ensure_shelf(conn, own.user_id, clock.iso())
+    db.put_app(conn, dst.id, "ru.x", "X", "rustore", "ru.x", clock.iso())
+    src = put_version(cfg, conn, clock, uid, "ru.x", 2)
+    with pytest.raises(jobs.LinkRefused, match="ru.x"):
+        jobs.link_users(cfg, conn, own.user_id, uid)
+    assert files(cfg, src) and people.google_of(conn, uid)
+
+
+def test_select_history_and_pin(cfg, conn, clock):
+    own = owner(conn, clock)
+    uid = google_only(conn, clock, "x")
+    dst = put_version(cfg, conn, clock, own.user_id, "ru.x", 5)
+    src = put_version(cfg, conn, clock, uid, "ru.x", 3)
+    v = db.current_version(conn, src.id, "ru.x")
+    digest = jobs.link_conflicts(conn, own.user_id, uid)[1]
+    jobs.link_users(cfg, conn, own.user_id, uid, confirmed_conflicts=digest, selected=[v["id"]], pins=[v["id"]])
+    assert db.current_version(conn, dst.id, "ru.x")["version_code"] == 5
+    assert conn.execute("SELECT id FROM android_versions WHERE pinned").fetchone()[0] == v["id"]
+    assert len(files(cfg, dst)) == 2

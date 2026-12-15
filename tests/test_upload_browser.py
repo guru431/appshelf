@@ -2,6 +2,7 @@
 import asyncio
 import json
 import random
+import re
 import socket
 import threading
 from collections import Counter
@@ -173,7 +174,7 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
                 tx.oncomplete = resolve; tx.onerror = reject;
               }); db.close();
             }""")
-            region.get_by_role("button", name="Продолжить", exact=True).click()
+            region.get_by_role("button", name=re.compile("^Продолжить · ")).click()
             page.wait_for_function("document.querySelector('[aria-label=\"Загрузки APK\"] [data-upload-status]').textContent.includes('Файл отличается')")
             server.state.hold = False
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(apk)
@@ -322,13 +323,13 @@ def test_tray_reports_finished_transfer_with_link_to_shelf(upload_server, conn, 
             page.reload()
             region = page.get_by_role("region", name="Загрузки APK")
             server.state.hold = False
-            region.get_by_role("button", name="Продолжить", exact=True).focus()
+            region.get_by_role("button", name=re.compile("^Продолжить · ")).focus()
             page.keyboard.press("Enter")
             assert server.state.finished.wait(12)
             link = region.get_by_role("link", name="Открыть полку", exact=True)
             link.wait_for(timeout=10000)
             assert "Файл передан на обработку" in region.get_by_role("status").inner_text()
-            assert region.get_by_role("button", name="Отменить", exact=True).is_hidden()
+            assert region.get_by_role("button", name=re.compile("^Отменить · ")).is_hidden()
             assert link.evaluate("a => a === document.activeElement")
             assert link.get_attribute("href") == f"/android?person={acct.user_id}"
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
