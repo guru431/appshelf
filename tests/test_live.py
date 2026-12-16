@@ -3,6 +3,7 @@ deploy/deploy.sh; нужен вход Apple ID №1 (владельца) от ap
 appshelf-web и ночной проверки: без своего MAC Apple ID пошёл бы в Apple с MAC сервера, как второй «Mac»."""
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -65,15 +66,33 @@ def last_json(out: str):
     return json.loads(out.strip().splitlines()[-1])
 
 
+def kbsync(*options: str, device_mac: str = "") -> subprocess.CompletedProcess:
+    script = """\
+import os
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(prefix="ipatool-test-", dir="/var/lib/appshelf/tmp") as home:
+    env = dict(os.environ, HOME=home, IPATOOL_DEVICE_MAC=sys.argv[1])
+    status = subprocess.run(sys.argv[2:], env=env, timeout=180).returncode
+sys.exit(status)
+"""
+    return remote(shlex.join([
+        "sudo", "-u", "appshelf", "/var/_sh/appshelf/.venv/bin/python", "-c", script, device_mac,
+        BIN, "--format", "json", "kbsync", "--dsid", "1", *options,
+    ]))
+
+
 def test_kbsync_without_apple():
-    r = remote(f"HOME=$(mktemp -d) {BIN} --format json kbsync --dsid 1")
+    r = kbsync()
     assert r.returncode == 0 and last_json(r.stdout)["success"] is True
 
 
 def test_device_mac_override_without_apple():
-    r = remote(f"HOME=$(mktemp -d) IPATOOL_DEVICE_MAC=00:03:93:12:34:56 {BIN} --format json kbsync --dsid 1 --debug")
+    r = kbsync("--debug", device_mac="00:03:93:12:34:56")
     assert r.returncode == 0 and "device ID: OK (IPATOOL_DEVICE_MAC)" in r.stderr, r.stdout + r.stderr
-    r = remote(f"HOME=$(mktemp -d) IPATOOL_DEVICE_MAC=00:00:00:00:00:00 {BIN} --format json kbsync --dsid 1")
+    r = kbsync(device_mac="00:00:00:00:00:00")
     assert r.returncode == 1 and last_json(r.stdout)["error"] == "bad_device_mac"
 
 
