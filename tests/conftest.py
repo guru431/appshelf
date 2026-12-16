@@ -1,10 +1,14 @@
 import shutil
 import sqlite3
 from contextlib import ExitStack
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from starlette.routing import BaseRoute, Match, compile_path, get_route_path
 from starlette.testclient import TestClient
 
 from appshelf import apk, jobs, nightly, removed, store
@@ -140,6 +144,29 @@ def ctx(cfg, clock):
                            sources=sources)
 
 
+class DeferredRoute(BaseRoute):
+    """Build FastAPI's dependency graph and form models only for paths exercised by this client."""
+
+    def __init__(self, path, endpoint, **options):
+        self.path, self.endpoint, self.options = path, endpoint, options
+        self.path_regex, self.path_format, _ = compile_path(path)
+
+    @cached_property
+    def route(self):
+        return APIRoute(self.path, self.endpoint, **self.options)
+
+    def matches(self, scope):
+        if scope["type"] != "http" or not self.path_regex.match(get_route_path(scope)):
+            return Match.NONE, {}
+        return self.route.matches(scope)
+
+    async def handle(self, scope, receive, send):
+        await self.route.handle(scope, receive, send)
+
+    def url_path_for(self, name, /, **path_params):
+        return self.route.url_path_for(name, **path_params)
+
+
 @pytest.fixture
 def make_web(clock, request, monkeypatch):
     """Приложение с подменами. tools[id] — ipatool Apple ID (HOME — accounts/<id>); queue — ipatool первых входов
@@ -149,6 +176,13 @@ def make_web(clock, request, monkeypatch):
     if not integration:
         # Fast tests render real templates from the checkout, which is static during a run.
         monkeypatch.setattr(TEMPLATES.env, "auto_reload", False)
+
+        def fast_app(**kwargs):
+            app = FastAPI(**kwargs)
+            app.router.route_class = DeferredRoute
+            return app
+
+        monkeypatch.setattr("appshelf.web.app.FastAPI", fast_app)
 
     def make(cfg, conn, **kw):
         wb = SimpleNamespace(tools={}, queue=[], new_tools=[], sent=[], free={"bytes": 50 * GB},

@@ -9,7 +9,29 @@ import pytest
 
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 SRC_HASH = 'cat "$R/ipatool/UPSTREAM" "$R"/ipatool/patches/*.patch | sha256sum | cut -d\' \' -f1'
-BASH = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else shutil.which("bash")
+BASH = "C:/Program Files/Git/usr/bin/bash.exe" if os.name == "nt" else shutil.which("bash")
+
+
+@pytest.fixture(autouse=True)
+def git_bash_path(monkeypatch):
+    if os.name == "nt":
+        # Run Bash directly, without Git's extra launcher, with its matching coreutils.
+        monkeypatch.setenv("PATH", str(Path(BASH).parent), prepend=os.pathsep)
+
+
+def test_live_checks_refuse_missing_explicit_key_before_ssh(tmp_path, monkeypatch):
+    import test_live
+
+    key = tmp_path / "test-key"
+    monkeypatch.setattr(test_live, "ENV", {"APPSHELF_SSH": "deploy@example.test", "APPSHELF_SSH_KEY": str(key)})
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: calls.append(args))
+    with pytest.raises(pytest.fail.Exception, match="APPSHELF_SSH_KEY"):
+        test_live.remote("true")
+    assert not calls
+    key.touch()
+    test_live.remote("true")
+    assert calls[0][-6:] == ["-i", str(key), "-o", "IdentitiesOnly=yes", "deploy@example.test", "true"]
 
 
 def test_only_committed_head_is_deployed():
@@ -604,17 +626,20 @@ install() {
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
 def test_restart_socket_wait_consumes_health_budget():
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
-    restart = re.search(r"(?ms)^restart_and_check\(\) \{.*?^\}", text).group().replace("10000000", "200000")
+    restart = re.search(r"(?ms)^restart_and_check\(\) \{.*?^\}", text).group()
     stub = """
+exec 3>&1
+unset EPOCHREALTIME
+EPOCHREALTIME=100.000000
 timeout() {
-  [[ "$1 $2 $3 $4 $5" == '--signal=KILL 0.200000 systemctl restart appshelf-web' ]] || return 2
-  command timeout "$1" "$2" sleep 3
+  echo "$*"
+  EPOCHREALTIME=110.000000
 }
-sudo() { echo 'unexpected health probe'; printf 200; }
+sudo() { echo 'unexpected health probe' >&3; printf 200; }
 """
     result = subprocess.run([BASH, "-c", stub + restart + "\nrestart_and_check"], capture_output=True, timeout=4)
-    assert result.returncode != 0
-    assert b"unexpected health probe" not in result.stdout
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == [b"--signal=KILL 10.000000 systemctl restart appshelf-web"]
 
 
 @pytest.mark.integration

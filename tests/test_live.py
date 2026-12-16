@@ -23,10 +23,15 @@ def deploy_env() -> dict:
     return {**env, **os.environ}
 
 
+def available_file(value: str) -> Path | None:
+    try:
+        path = Path(value).expanduser()
+        return path if path.is_file() and os.access(path, os.R_OK) else None
+    except (OSError, RuntimeError):
+        return None
+
+
 ENV = deploy_env()
-KEY = ENV.get("APPSHELF_SSH_KEY", "")
-SSH = ["ssh", "-o", "BatchMode=yes", "-p", ENV.get("APPSHELF_SSH_PORT", "22"),
-       *(["-i", str(Path(KEY).expanduser()), "-o", "IdentitiesOnly=yes"] if KEY else []), ENV.get("APPSHELF_SSH", "")]
 BIN = "/var/_sh/appshelf/bin/current/ipatool"
 # accounts.device_mac Apple ID №1: '' у перенесённого из версии 1 (настоящий MAC сервера), иначе — свой
 DEVICE_MAC = ("sudo -u appshelf /var/_sh/appshelf/.venv/bin/python -c \"import sqlite3; print(sqlite3.connect("
@@ -37,7 +42,14 @@ DEVICE_MAC = ("sudo -u appshelf /var/_sh/appshelf/.venv/bin/python -c \"import s
 def remote(cmd: str, *, input: str | None = None) -> subprocess.CompletedProcess:
     if not ENV.get("APPSHELF_SSH"):
         pytest.skip("нет APPSHELF_SSH в .env")
-    return subprocess.run([*SSH, cmd], input=input, capture_output=True, text=True, encoding="utf-8", timeout=200)
+    ssh = ["ssh", "-o", "BatchMode=yes", "-p", ENV.get("APPSHELF_SSH_PORT", "22")]
+    if ENV.get("APPSHELF_SSH_KEY"):
+        key = available_file(ENV["APPSHELF_SSH_KEY"])
+        if key is None:
+            pytest.fail("Недоступен файл APPSHELF_SSH_KEY. Проверьте путь в окружении и .env.", pytrace=False)
+        ssh.extend(["-i", str(key), "-o", "IdentitiesOnly=yes"])
+    return subprocess.run([*ssh, ENV["APPSHELF_SSH"], cmd], input=input, capture_output=True, text=True,
+                          encoding="utf-8", timeout=200)
 
 
 def as_appshelf() -> str:

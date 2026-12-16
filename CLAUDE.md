@@ -40,6 +40,8 @@ google-play-protocol; форматы источников — `tests/data/*/READ
 
 ## Команды
 - Тесты (Windows): `.venv/Scripts/python -m pytest -q`; живые на сервере: `.venv/Scripts/python -m pytest -q -m integration`.
+- Только ipatool и Google Play по SSH: `.venv/Scripts/python -m pytest -q tests/test_live.py tests/test_android_play_live.py -m integration`.
+  Для явно заданного `APPSHELF_SSH_KEY` нужен доступный файл. Переменные окружения имеют приоритет над `.env`.
 - Офлайн-контракт записи учётки ipatool (Linux/WSL, g++, исходники с применёнными патчами):
   `g++ -std=c++20 -pthread -I<patched-upstream> ipatool/tests/account_contract.cpp -o <task-dir>/account-contract`,
   затем `timeout 30 <task-dir>/account-contract <task-dir>/account-data`; полный — также шаг `build-ipatool-docker.sh`.
