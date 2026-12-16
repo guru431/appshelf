@@ -1,9 +1,12 @@
 """Real local Chromium checks for compact shelf interactions and accessible contrast."""
+import io
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+import zxingcpp
+from PIL import Image
 
 from helpers import seed_app
 from test_fourpda import local_chromium
@@ -13,9 +16,48 @@ from apk_factory import make_apk, png_bytes
 from android_fakes import FakeHttp
 from appshelf.android.sources import Sources
 from test_web_android import work
-from appshelf import ipa, people
+from appshelf import ipa, people, store
 from helpers import sign_in
 from test_version_removal import saved_versions
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("width, scale", [(320, 1), (880, 2)])
+def test_apple_version_dialog_qr_scans(web, conn, cfg, clock, acct, width, scale, local_chromium):
+    seed_app(conn, cfg, clock, name="Atlas Trails", versions=("3.7.2", "3.8.0"))
+    previous = store.list_apps(conn, acct.id)[0].previous
+
+    def route(target):
+        url = urlsplit(target.request.url)
+        if url.path.startswith("/d/"):
+            target.fulfill(content_type="image/png", body=png_bytes(40))
+            return
+        response = web.client.get(url.path + ("?" + url.query if url.query else ""))
+        target.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+    playwright, executable = local_chromium
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=executable, headless=True, args=["--disable-gpu"])
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 800}, device_scale_factor=scale)
+            page.route("https://apps.example/**", route)
+            page.goto("https://apps.example/?os=apple")
+            page.get_by_label("Действия с Atlas Trails").click()
+            page.get_by_role("button", name="Версии и закрепления", exact=True).click()
+            dialog = page.get_by_role("dialog", name="Версии · Atlas Trails")
+            row = dialog.locator(".version-row").filter(has_text="3.7.2")
+            row.get_by_text("QR-код", exact=True).click()
+            qr = row.get_by_role("img", name="Установка 3.7.2")
+            assert qr.evaluate("img => [img.offsetWidth, img.offsetHeight, getComputedStyle(img).borderRadius]") == [
+                160, 160, "0px"]
+            qr.scroll_into_view_if_needed()
+            qr.evaluate("img => img.decode()")
+            code = zxingcpp.read_barcode(Image.open(io.BytesIO(qr.screenshot())))
+            assert code is not None
+            manifest = cfg.shelf_url(acct, previous["dir"], "manifest.plist")
+            assert code.text == f"itms-services://?action=download-manifest&url={manifest}"
+        finally:
+            browser.close()
 
 
 @pytest.mark.integration
