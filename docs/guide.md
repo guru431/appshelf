@@ -1,16 +1,19 @@
-# appshelf
+# AppShelf installation and operations guide
 
-[Русский](README.md)
+[Project overview](../README.md) · [Руководство на русском](guide.ru.md) · [Screenshots](screenshots/README.md)
 
-A self-hosted shelf for your iPhone apps. IPAs from your Apple ID purchase history are downloaded to
-your Linux server and installed on iPhone and iPad straight from Safari via the system `itms-services`
-link: no computer, cable or iMazing. The main use case is apps removed from the App Store (Russian banks,
-VK and others): Apple no longer lists them, but anyone who has them in their purchases can still download them.
+| Task | Sections |
+| --- | --- |
+| Set up a server | [Requirements](#requirements) · [Installation](#installation) · [Deploy and build](#deploy-and-build) |
+| Manage access | [Sign-in and people](#sign-in-and-people) · [Google sign-in](#sign-in-with-google) · [Mail](#mail) |
+| Use an iPhone or iPad | [Apple catalog](#apple-catalog) · [Removed apps](#removed-apps) · [Updating an installed app](#updating-an-installed-app) |
+| Use Android | [Sources and versions](#android) · [Google Play](#google-play) · [4PDA](#personal-4pda-account) · [Public shelf](#public-shelf) |
+| Maintain the archive | [Shelf tokens](#new-shelf-token) · [Integrity](#integrity-check) · [Monitoring](#monitoring) · [Backups](#backups) |
+| Work on the code | [How it works](#how-it-works) · [Development](#development) |
 
-> appshelf only works with your own purchases and does not strip DRM: the IPAs are tied to your Apple ID
-> and run on devices signed in with the same Apple ID under "Media & Purchases". Not affiliated with Apple.
-
-The web UI is in Russian.
+AppShelf stores selected IPA and APK files on your Linux server. The web interface is in Russian.
+Apple downloads require a license on your Apple ID and depend on what Apple still serves.
+AppShelf leaves DRM intact. Use the same Apple ID for **Media & Purchases** on the device.
 
 ## Features
 
@@ -65,8 +68,8 @@ patches (`ipatool/`): the password is never stored and is passed only via stdin,
 command, and exit codes for the wrapper. It hands the Apple sign-in to `bin/current/ipatool-auth`, a client built from a
 pinned [ipatool](https://github.com/majd/ipatool) (Go) with our adapter (`ipatool/auth/`, see "Sign-in and
 people"). The web part is FastAPI and Jinja2, data lives in SQLite. Design
-document (Russian): [docs/superpowers/specs/2026-10-05-appshelf-design.md](docs/superpowers/specs/2026-10-05-appshelf-design.md).
-Sign-in and multiple Apple IDs: [docs/superpowers/specs/2026-10-08-multi-apple-id-design.md](docs/superpowers/specs/2026-10-08-multi-apple-id-design.md).
+document (Russian): [docs/superpowers/specs/2026-10-05-appshelf-design.md](superpowers/specs/2026-10-05-appshelf-design.md).
+Sign-in and multiple Apple IDs: [docs/superpowers/specs/2026-10-08-multi-apple-id-design.md](superpowers/specs/2026-10-08-multi-apple-id-design.md).
 
 ### What and where
 
@@ -199,7 +202,7 @@ To roll back, deploy the previous
 commit (across a database schema change — only if that migration declared the schema readable by the older code, see
 `SCHEMA_VERSION` in `store.py`). If
 `bin/current/ipatool` or `bin/current/ipatool-auth` was not built from the deployed `ipatool/`, `deploy.sh` reminds you to rebuild;
-when to rebuild without changes — [ipatool/README.md](ipatool/README.md). `build-ipatool.sh` builds both from the
+when to rebuild without changes — [ipatool/README.md](../ipatool/README.md). `build-ipatool.sh` builds both from the
 `ipatool/` deployed on the server in a throwaway `debian:trixie` container on the `APPSHELF_BUILD_SSH` host (or on
 the server itself if unset), checks them on the server as `appshelf`, and switches `bin/current` after both binaries,
 their source hashes, and the sign-in cache are ready. This build is required to pass the 2FA code on stdin.
@@ -253,7 +256,7 @@ prompt shows the server's IP location. Each new Apple ID gets its own MAC (`IPAT
 separate "Mac" to Apple.
 
 The sign-in itself is done by `bin/current/ipatool-auth` (`ipatool/auth/`, details in
-[ipatool/auth/README.md](ipatool/auth/README.md)): Apple refuses the C++ client's old sign-in (2026-11-08), and
+[ipatool/auth/README.md](../ipatool/auth/README.md)): Apple refuses the C++ client's old sign-in (2026-11-08), and
 `bin/current/ipatool auth login --password-stdin` passes the password on stdin to this client. It signs in with the protocol
 of current ipatool and imports the store token into the existing encrypted `account` without the password;
 purchase history and downloads stay in `bin/current/ipatool`. Next to the account lives `adi-state`, the device
@@ -409,7 +412,7 @@ page warns that guests lose the app too.
 The same server also keeps Android shelves: the **Android** section of the panel, with an Apple/Android switch in
 the header. From an Android phone the panel opens right in it, from an iPhone in Apple, from a computer in the
 section opened last. An Android shelf belongs to a person, not to an Apple ID: an APK is not tied to any account.
-Design (Russian): [docs/superpowers/specs/2026-10-28-android-design.md](docs/superpowers/specs/2026-10-28-android-design.md)
+Design (Russian): [docs/superpowers/specs/2026-10-28-android-design.md](superpowers/specs/2026-10-28-android-design.md)
 (stages 1–5 are done: RuStore, direct link, uploaded file, public shelf by PIN, Google sign-in and linking, Google
 Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
 
@@ -721,7 +724,7 @@ mounted, no database).
 
 On the server the report ends with lines about the `bin/current/ipatool` and `bin/current/ipatool-auth` builds: whether they were
 built from the deployed sources, the build date, "older than 90 days" (rebuild after an openssl DSA or once a quarter,
-[ipatool/README.md](ipatool/README.md)); in `--json` — the `"ipatool"` key. They never change the exit code.
+[ipatool/README.md](../ipatool/README.md)); in `--json` — the `"ipatool"` key. They never change the exit code.
 
 The nightly check runs the same check too (without `--deep`, removing nothing): the owner's night result has an
 "Целостность: …" (Integrity) part, and problems send the mail "appshelf: проверка целостности нашла проблемы",
@@ -817,15 +820,15 @@ settings are all needed; saved application files do not prove that external conn
     .venv/bin/python -m pytest -q -m integration                  # live checks on the server over SSH (.env)
 
 Local integration suites without external network (browser, JDK and apksigner, APK upload resume) run per file —
-commands in [CLAUDE.md](CLAUDE.md) (Russian), section "Команды".
+commands in [CLAUDE.md](../CLAUDE.md) (Russian), section "Команды".
 
 GitHub Actions runs the fast suite on Linux too (`.github/workflows/tests.yml`): flock, process groups and file
 modes behave as on the server, which Windows cannot check. A separate job there, in a `debian:trixie` container, runs
 the offline APK signature and F-Droid catalog checks (`test_apk_verification.py`, `test_fdroid_verification.py`) with
 apksigner and the JDK from apt, as on the server: it notices a change in apksigner's output before the live shelf does.
 Editing and updating the ipatool-cpp patches:
-[ipatool/README.md](ipatool/README.md) (Russian).
+[ipatool/README.md](../ipatool/README.md) (Russian).
 
 ## License
 
-[MIT](LICENSE). ipatool-cpp, which the patches in `ipatool/patches/` apply to, is MIT as well.
+[MIT](../LICENSE). ipatool-cpp, which the patches in `ipatool/patches/` apply to, is MIT as well.

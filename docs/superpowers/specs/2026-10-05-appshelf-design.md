@@ -3,7 +3,7 @@
 **Дата:** 2026-10-05 · **Статус:** реализован; вход и несколько Apple ID — [2026-10-08-multi-apple-id-design.md](2026-10-08-multi-apple-id-design.md);
 Android-полки, вход через Google, публичная полка — [2026-10-28-android-design.md](2026-10-28-android-design.md)
 
-**Что изменилось позже.** Документ — исходный дизайн; текущее поведение — [README](../../../README.md) и поздние
+**Что изменилось позже.** Документ — исходный дизайн; текущее поведение — [руководство](../../guide.ru.md) и поздние
 спецификации ([несколько Apple ID](2026-10-08-multi-apple-id-design.md),
 [несколько участников в браузере](2026-10-12-multi-signin-design.md), [Android](2026-10-28-android-design.md)).
 Не совпадает с кодом:
@@ -17,7 +17,7 @@ Android-полки, вход через Google, публичная полка �
 - JavaScript — не только опрос (§8): диалоги, QR, докачка APK (Android-спецификация, §10).
 - Схема данных (§6) — исходная; текущая — `appshelf/store.py` (`SCHEMA_VERSION`). Кроме текущей и предыдущей
   версий хранится закреплённая.
-- Мониторинг (§10) — ещё `status/backup.stamp` ночного снимка базы (README, «Резервная копия»).
+- Мониторинг (§10) — ещё `status/backup.stamp` ночного снимка базы ([Резервная копия](../../guide.ru.md#резервная-копия)).
 
 ## 1. Зачем
 
@@ -173,7 +173,7 @@ SQLite `/var/lib/appshelf/appshelf.db` (локальный диск):
 Файлы версии: `<архив>/<PUB_TOKEN>/<app_id>-<version>/{app.ipa, manifest.plist, icon.png}`.
 `PUB_TOKEN` — 32 hex, только в `appshelf.env` и в имени каталога; в конфигурации Apache его нет.
 Сменить токен = переименовать каталог и пересобрать все manifest. *Устарело 2026-10-09:* у каждой полки свой
-случайный токен, смена — `appshelf rotate-token` (README, «Новый токен полки»).
+случайный токен, смена — `appshelf rotate-token` ([Новый токен полки](../../guide.ru.md#новый-токен-полки)).
 
 `manifest.plist`: `software-package` = `<APPSHELF_PUBLIC_BASE>/d/<токен>/<app_id>-<version>/app.ipa`,
 `display-image` = `…/icon.png`, `metadata`: `bundle-identifier`, `bundle-version`

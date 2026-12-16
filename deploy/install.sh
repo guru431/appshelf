@@ -40,7 +40,7 @@ check_archive_mounts() {
   for var in APPSHELF_PUB APPSHELF_BACKUP_DIR; do
     dir="$(env_value "$var" "$env_file")"
     if [[ "$dir" =~ [^[:space:]] ]] && { mountpoint -q "$dir" || [[ $'\n'$fstab$'\n' == *$'\n'"${dir%/}"$'\n'* ]]; }; then
-      echo "ОШИБКА: $var=$dir — сама точка монтирования; нужен подкаталог внутри шары (README, «Что и где»)" >&2
+      echo "ОШИБКА: $var=$dir — сама точка монтирования; нужен подкаталог внутри шары (docs/guide.ru.md, «Что и где»)" >&2
       return 1
     fi
   done

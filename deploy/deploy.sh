@@ -1,7 +1,7 @@
 #!/bin/bash
 # Выкладка appshelf на сервер: закоммиченный HEAD (git archive, не рабочее дерево) → /var/_sh/appshelf/.incoming
 # → deploy/install.sh от root (код и .venv — root, юниты, перезапуск appshelf-web, проверка сокета).
-# Откат — выложить прежний коммит. Первичная установка — README «Установка»; bin/ipatool собирает
+# Откат — выложить прежний коммит. Первичная установка — docs/guide.ru.md «Установка»; bin/ipatool собирает
 # deploy/build-ipatool.sh. Куда — .env в корне проекта (не в git, образец .env.example): APPSHELF_SSH=user@host,
 # необязательные APPSHELF_SSH_PORT, APPSHELF_SSH_KEY, APPSHELF_CODE_GROUP (группа каталога кода: только чтение).
 set -euo pipefail

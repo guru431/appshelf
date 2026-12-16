@@ -10,7 +10,8 @@ Android-полки участников и публичная полка APK.
 - Вход и несколько Apple ID: docs/superpowers/specs/2026-10-08-multi-apple-id-design.md
 - Несколько участников в одном браузере: docs/superpowers/specs/2026-10-12-multi-signin-design.md
 - Android-полки, вход Google, публичная полка: docs/superpowers/specs/2026-10-28-android-design.md
-- Эксплуатация — `README.md` (английский — `README.en.md`, менять обе вместе)
+- Обзор — `README.md` (EN) и `README.ru.md` (RU), эксплуатация — `docs/guide.md` и `docs/guide.ru.md`.
+  Обе языковые версии менять вместе. Снимки интерфейса — `docs/screenshots/README.md`.
 - Пакет `appshelf/` (FastAPI `web/app.py:main`, ночная проверка `python -m appshelf nightly`)
 - Форк ipatool-cpp: `ipatool/UPSTREAM`, `ipatool/patches/`; клиент входа Apple `bin/ipatool-auth` — `ipatool/auth/`;
   сборка обоих `deploy/build-ipatool.sh`, обновление — `ipatool/README.md`

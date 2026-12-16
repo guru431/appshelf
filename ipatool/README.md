@@ -87,6 +87,6 @@ Upstream и закреплённый коммит — `UPSTREAM`. Наши из�
 2. Новый коммит — в `auth/UPSTREAM`; правки адаптера — в `auth/*.go`. Офлайн-проверка — сборка:
    `deploy/build-ipatool-docker.sh` гоняет `go test` адаптера и собирает бинарник.
 3. Выкладка (`deploy/deploy.sh`), сборка (`deploy/build-ipatool.sh`: новый `--prepare` пополнит
-   `bin/current/ipatool-auth-cache`), затем живой вход в панели (или консольный — README, «Вход и участники») и
+   `bin/current/ipatool-auth-cache`), затем живой вход в панели (или консольный — [Вход и участники](../docs/guide.ru.md#вход-и-участники)) и
    `auth info` / `list-purchases` / `list-versions` и полное скачивание IPA от `appshelf`
    с полученной сессией. Успешное чтение покупок само по себе не проверяет скачивание.

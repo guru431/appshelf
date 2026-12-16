@@ -5,7 +5,7 @@ Safari по `itms-services` (OTA). Дизайн — `docs/superpowers/specs/2026
 Вход и несколько Apple ID — `docs/superpowers/specs/2026-10-08-multi-apple-id-design.md`.
 Несколько участников в одном браузере — `docs/superpowers/specs/2026-10-12-multi-signin-design.md`.
 Android-полки, вход Google, публичная полка — `docs/superpowers/specs/2026-10-28-android-design.md` (этапы 1–5 реализованы;
-Google Play, AppGallery, F-Droid, APKPure — README, раздел Android; протокол Play — приватная вики проекта,
+Google Play, AppGallery, F-Droid, APKPure — [руководство](docs/guide.ru.md#android); протокол Play — приватная вики проекта,
 google-play-protocol; форматы источников — `tests/data/*/README.md`). Локальные планы не входят в публичный checkout.
 
 ## Устройство
@@ -85,7 +85,7 @@ google-play-protocol; форматы источников — `tests/data/*/READ
   (решение 2026-11-10): владелец копирует приложение 4PDA со своей полки на публичную — копия без обращений к 4PDA,
   «Повторить» и проверки у неё нет, новые версии — тем же копированием («Сравнить и добавить версии»).
   Сессии — `ipatool_home/fourpda/<user_id>.json` (0600), не БД/логи/задания. Вход и капчу проходит человек;
-  окно изолировано, живёт 10 минут, требует Chromium + Xvfb и extra `fourpda` (README).
+  окно изолировано, живёт 10 минут, требует Chromium + Xvfb и extra `fourpda` ([настройка](docs/guide.ru.md#личный-аккаунт-4pda)).
   Cloudflare может зациклить проверку в Playwright; новый вход через окно не считается подтверждённым.
   Запасной путь — импорт JSON из своего браузера (вставка или файл), только после проверки с сервера.
   Темы входят в общий SSE-поиск: `user_id` берётся из текущего участника, для публичной полки — None.
