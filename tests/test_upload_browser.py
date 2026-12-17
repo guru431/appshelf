@@ -30,7 +30,7 @@ def upload_server(make_web, cfg, conn, clock, acct):
     local_cfg = replace(cfg, public_base=base)
     web = make_web(local_cfg, conn)
     sign_in(web.client, local_cfg, conn, clock, acct.user_id)
-    state = SimpleNamespace(hold=True, accepted=Counter(), requests=Counter(), lost_ack=False,
+    state = SimpleNamespace(hold=True, hold_first=False, accepted=Counter(), requests=Counter(), lost_ack=False,
                             finish_lost_ack=False, finished=threading.Event(), ready=threading.Event())
 
     @web.app.middleware("http")
@@ -39,7 +39,7 @@ def upload_server(make_web, cfg, conn, clock, acct):
         if "/parts/" in path:
             index = int(path.rsplit("/", 1)[-1])
             state.requests[index] += 1
-            if index >= 2:
+            if index >= 2 or (index == 0 and state.hold_first):
                 while state.hold:
                     await asyncio.sleep(0.01)
             response = await call_next(request)
@@ -132,6 +132,8 @@ def test_owner_sees_other_local_upload_and_its_latest_progress(upload_server, lo
 @pytest.mark.parametrize("width,theme", [(320, "light"), (320, "dark"), (1280, "dark")])
 def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path, local_chromium, width, theme):
     server = upload_server
+    # Part 1 can arrive before part 0 because the browser sends them concurrently.
+    server.state.hold_first = True
     apk = make_apk(tmp_path / "large.apk", files={"assets/padding": random.Random(42).randbytes(5 * 1024 * 1024)})
     assert apk.stat().st_size > uploads.CHUNK_SIZE * 5
     playwright, executable = local_chromium
@@ -152,29 +154,32 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
             page.wait_for_function("document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
             row = conn.execute("SELECT id,parts FROM android_uploads").fetchone()
             saved = json.loads(row["parts"])
-            assert saved and all(index in ("0", "1") for index in saved)
+            assert saved.keys() == {"1"}
             server.web.app.state.worker.recover()
             page.reload()
             region = page.get_by_role("region", name="Загрузки APK")
             assert "На паузе" in region.inner_text()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.screenshot(path=str(server.cfg.data_dir / f"resumable-{width}-{theme}.png"), full_page=True)
+            resume = region.get_by_role("button", name=re.compile("^Продолжить · "))
+            playwright.expect(resume).to_be_enabled()
             # Preserve the file's fingerprint but change a byte inside an already accepted part.
-            page.evaluate("""async () => {
+            offset = int(next(iter(saved))) * uploads.CHUNK_SIZE + 100000
+            page.evaluate("""async offset => {
               const db = await new Promise((resolve, reject) => {
                 const r = indexedDB.open('appshelf-apk-uploads'); r.onsuccess = () => resolve(r.result); r.onerror = reject;
               });
               const record = await new Promise(resolve => {
                 const r = db.transaction('uploads').objectStore('uploads').getAll(); r.onsuccess = () => resolve(r.result[0]);
               });
-              const bytes = new Uint8Array(await record.blob.arrayBuffer()); bytes[100000] ^= 1;
+              const bytes = new Uint8Array(await record.blob.arrayBuffer()); bytes[offset] ^= 1;
               record.blob = new Blob([bytes]);
               await new Promise((resolve, reject) => {
                 const tx = db.transaction('uploads','readwrite'); tx.objectStore('uploads').put(record);
                 tx.oncomplete = resolve; tx.onerror = reject;
               }); db.close();
-            }""")
-            region.get_by_role("button", name=re.compile("^Продолжить · ")).click()
+            }""", offset)
+            resume.click()
             page.wait_for_function("document.querySelector('[aria-label=\"Загрузки APK\"] [data-upload-status]').textContent.includes('Файл отличается')")
             server.state.hold = False
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(apk)
