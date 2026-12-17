@@ -38,7 +38,7 @@ addopts = "-n 6 --dist loadfile -m 'not integration and not manual'"
 # pytest-timeout: зависший тест падает за 30 с со стеком, а не держит прогон
 timeout = 30
 markers = [
-    "integration: живые проверки на сервере (bin/ipatool, Apple, Google Play по SSH из .env) и локальные наборы без внешней сети (Chromium, JDK, apksigner) — CLAUDE.md, «Команды»",
+    "integration: локальные проверки (Chromium, JDK, apksigner, Git Bash, файлы), внешние магазины и сервер по SSH — docs/testing.md",
     "manual: запускается руками",
 ]
 # tmp_path — только у упавших тестов: три прогона по умолчанию в pytest-of-<user> забивали C: (2026-10-21)

@@ -144,9 +144,9 @@ Run the server commands as a user with sudo.
 
 2. Python: `sudo python3 -m venv /var/_sh/appshelf/.venv` (as root, like everything in the code directory).
 
-3. Settings: copy `deploy/appshelf.env.example` to `/etc/appshelf/appshelf.env` (`root:appshelf 0640`) and
-   fill in `PUB_TOKEN` (`python3 -c "import secrets; print(secrets.token_hex(16))"`), `APPSHELF_PUBLIC_BASE`,
-   `MAIL_TO`, `APPSHELF_OWNER` (your Apple ID).
+3. Copy the [template](../deploy/appshelf.env.example) to `/etc/appshelf/appshelf.env` (`root:appshelf 0640`).
+   Write 32 random lowercase hexadecimal characters (`secrets.token_hex(16)` in Python) directly to the file as
+   `PUB_TOKEN`. Keep the token out of terminal output. Set `APPSHELF_PUBLIC_BASE`, `MAIL_TO` and `APPSHELF_OWNER` (your Apple ID).
 
 4. Code and services: on your machine create `.env` from `.env.example` and run `bash deploy/deploy.sh` (code,
    dependencies, units; it warns that `bin/current/ipatool` is not built yet), then on the server
@@ -174,36 +174,48 @@ the reasoning is in the units), so a malformed APK cannot take the whole server'
 listing. `/etc/appshelf` is `root:appshelf 0711`, so Apache cannot read `appshelf.env`. **Do not add
 www-data to the `appshelf` group**: Apache reaches the socket through the `www-data` group on `/run/appshelf`
 (`ExecStartPost` in the unit); otherwise an RCE in any PHP site on the server could read `PUB_TOKEN`
-(`deploy.sh` checks this). An archive on a share is open to whoever the mount opens it to; `-Indexes` and the
+([install.sh](../deploy/install.sh) checks this). An archive on a share is open to whoever the mount opens it to. `-Indexes` and the
 token in the link close it to the internet.
 
 ## Deploy and build
 
-    bash deploy/deploy.sh                                          # code + restart; target is in .env (.env.example)
-    bash deploy/build-ipatool.sh                                   # bin/current/ipatool (after changing ipatool/ and deploying)
+From the repository root on the deployment machine, run `bash deploy/deploy.sh` to update the code and restart the service.
+[deploy.sh](../deploy/deploy.sh) uses `git archive` to ship only `pyproject.toml`, `appshelf/`, `deploy/` and `ipatool/`
+from the committed `HEAD`. It refuses to deploy if those paths have uncommitted changes.
+The local `.env` sets the target ([template](../.env.example)).
 
-What ships is the committed `HEAD` (`git archive`): with uncommitted changes in the code `deploy.sh` refuses. While
-the nightly check runs (`appshelf-nightly.service`, up to 4 h) the deploy refuses too: that process keeps the old
-code in memory and imports modules lazily; wait for it or stop it (`sudo systemctl stop appshelf-nightly.service`,
-the next night finishes what was interrupted). During the install `appshelf-nightly.timer` is stopped (a missed run
-catches up afterwards), so the check cannot start halfway through the code swap. The new code replaces the old one as a whole and only after `pip`
-succeeds. If unit installation fails, the installer restores the previous files. The service has 10 s from the start
-of the restart to return 200 from `/healthz`. On failure, `install.sh` restores the previous code and units if that version
-can read the database. On a first installation, resolve the reported error and retry the deployment. If the previous
-release cannot read the schema, preserve its files and the database, then deploy a compatible release or restore a
-verified recovery set. If restarting the nightly timer fails, the running web release stays in place and the
-installer exits with code 2. The `appshelf` package in `.venv`
-(the `.venv/bin/appshelf` CLI runs it; the services run the code in the directory) is installed before the swap; after
-a rollback, `install.sh` reinstalls it from the restored code. Every deploy upgrades
-the dependencies from `pyproject.toml` to their latest versions (`pip --upgrade --upgrade-strategy eager`) — the
-same ones CI tests: a security fix in Pillow, python-multipart and the like reaches the server with a normal deploy
-(after such news, deploying the same `HEAD` is enough). Rolling back the code does not roll back the dependencies.
-To roll back, deploy the previous
-commit (across a database schema change — only if that migration declared the schema readable by the older code, see
-`SCHEMA_VERSION` in `store.py`). If
-`bin/current/ipatool` or `bin/current/ipatool-auth` was not built from the deployed `ipatool/`, `deploy.sh` reminds you to rebuild;
-when to rebuild without changes — [ipatool/README.md](../ipatool/README.md). `build-ipatool.sh` builds both from the
-`ipatool/` deployed on the server in a throwaway `debian:trixie` container on the `APPSHELF_BUILD_SSH` host (or on
+[install.sh](../deploy/install.sh) runs as root on the server. It blocks deployment during the nightly check
+(`appshelf-nightly.service`, up to 4 h) because the running process imports modules from the old code on demand.
+Wait for the check to finish. If interruption is approved, run `sudo systemctl stop appshelf-nightly.service`.
+The next run will finish the interrupted work. The installer pauses an active `appshelf-nightly.timer` during
+installation. Missed runs catch up afterwards. The new code replaces the old code as a unit after `pip` succeeds.
+
+### Verification and rollback
+
+From the start of the [web service](../deploy/appshelf-web.service) restart, the installer allows 10 s for `/healthz`
+to return HTTP 200 over `/run/appshelf/web.sock` as `www-data`. If unit installation fails, the installer restores
+the previous files. If the web check or backup timer setup fails, it stops the new process and checks that the
+previous release can read the database before restoring the code and units. For a first installation, resolve
+the error and retry deployment. If the previous release cannot read the schema, preserve its files and the database,
+then deploy a compatible release or restore a [verified recovery set](#backups). If restarting the nightly timer fails,
+the running web release stays in place and the installer exits with code 2.
+
+Services run the code in the working directory. The `.venv/bin/appshelf` CLI uses the package in `.venv`.
+The installer installs the package before the swap and reinstalls it from the restored code during rollback.
+Every deployment upgrades dependencies from `pyproject.toml` (`pip --upgrade --upgrade-strategy eager`).
+Like CI, the installer selects the latest compatible versions. Redeploying the same `HEAD` can pick up fixes
+for Pillow or python-multipart. Code rollback leaves the upgraded dependencies in place.
+
+For a manual rollback, deploy the previous commit. After a migration, first check whether the previous code
+can read the schema (`SCHEMA_VERSION` and `schema_readable_by` in [store.py](../appshelf/store.py)).
+
+### Building ipatool
+
+After changing `ipatool/`, deploy the code first, then run `bash deploy/build-ipatool.sh` on the deployment machine.
+The installer warns if `bin/current/ipatool` or `bin/current/ipatool-auth` differs from the deployed sources.
+See [when to rebuild without source changes](../ipatool/README.md#когда-пересобирать) (Russian).
+[build-ipatool.sh](../deploy/build-ipatool.sh) builds both binaries from the deployed `ipatool/` directory
+in a throwaway `debian:trixie` container on the `APPSHELF_BUILD_SSH` host (or on
 the server itself if unset), checks them on the server as `appshelf`, and switches `bin/current` after both binaries,
 their source hashes, and the sign-in cache are ready. This build is required to pass the 2FA code on stdin.
 
@@ -214,9 +226,9 @@ gets it via stdin, appshelf-web keeps it in memory for at most 10 minutes. The s
 "Sign out on all devices" (the "Аккаунты" (Accounts) page) revokes all of the person's cookies. You can also sign in
 with a Google account — see "Sign in with Google" below.
 
-A new Apple ID gets onto the server only through an invite link: "Участники" (People) → "Create link". The link
-works until it is disabled or deleted — one for everyone or one per person; it is asked for once, on the first
-sign-in. A disabled link stays in the list, a deleted one disappears from it.
+The owner invites new people through "Участники" (People) → "Create link". A single link can serve everyone,
+or the owner can issue individual links. Each link is needed on first sign-in and works until disabled or deleted.
+A disabled link stays in the list. A deleted link disappears.
 A signed-in person adds another Apple ID themselves, without an invite: "Accounts" → "Add Apple ID". The new Apple
 ID is not attached to anyone — it becomes a separate person: its shelf is connected in this browser right away, on
 other devices you sign in with it separately, and the owner gets an email about the new person. Each Apple ID has
@@ -240,10 +252,11 @@ a new one. Sign-in page hints fit the device: iPhone, Android or computer. Signi
 fallback link) in a browser without the owner's entry mails the owner the method, time, address and browser.
 
 State cookies (sign-in and its flow, shelf choice, Android section person, Google flow, invite, new link, public
-shelf guest) carry the `__Host-` prefix on https, so a sibling subdomain cannot plant them. Cookies under the old
-names are read until 2028-01-01, so a deploy signs nobody out. Pages set `<meta name="referrer"
-content="same-origin">` themselves: their own POSTs carry `Origin` even under a global `Referrer-Policy:
-no-referrer`, without which old Safari (before 16.4, no `Sec-Fetch-Site`) would get 403.
+shelf guest) carry the `__Host-` prefix on HTTPS, so a sibling subdomain cannot plant them. Until 2028-01-01 UTC,
+if the new name is absent, AppShelf accepts old names for sign-in sessions, shelf and person selection, and guest
+access. Temporary sign-in steps, invitations and newly created links require the new names.
+Pages set `<meta name="referrer" content="same-origin">` so their POST requests carry `Origin` even under a
+global `Referrer-Policy: no-referrer`. Without it, older Safari versions (before 16.4, lacking `Sec-Fetch-Site`) would get 403.
 
 When a store token expires there is a banner on the shelf and "Sign in again"; the owner gets an email about
 their Apple ID, a person sees it in the weekly digest (see "Mail"). If Apple breaks sign-in, use a fallback link (one-time, 24 h; it opens a page with a "Sign in"
@@ -815,19 +828,20 @@ settings are all needed; saved application files do not prove that external conn
 
 ## Development
 
-    python -m venv .venv && .venv/bin/pip install -e ".[test]"   # Windows: .venv\Scripts\pip
-    .venv/bin/python -m pytest -q                                 # fast suite, no network
-    .venv/bin/python -m pytest -q -m integration                  # live checks on the server over SSH (.env)
+[Windows setup and fast tests](../README.md#development) require Python 3.11 or later. On Linux, run these commands from the repository root.
 
-Local integration suites without external network (browser, JDK and apksigner, APK upload resume) run per file —
-commands in [CLAUDE.md](../CLAUDE.md) (Russian), section "Команды".
+    python -m venv .venv && .venv/bin/pip install -e ".[test]"
+    .venv/bin/python -m pytest -q
 
-GitHub Actions runs the fast suite on Linux too (`.github/workflows/tests.yml`): flock, process groups and file
-modes behave as on the server, which Windows cannot check. A separate job there, in a `debian:trixie` container, runs
-the offline APK signature and F-Droid catalog checks (`test_apk_verification.py`, `test_fdroid_verification.py`) with
-apksigner and the JDK from apt, as on the server: it notices a change in apksigner's output before the live shelf does.
-Editing and updating the ipatool-cpp patches:
-[ipatool/README.md](../ipatool/README.md) (Russian).
+After the fast suite, choose [local checks by file](testing.md#локальные-наборы).
+`.venv/bin/python -m pytest -q -m integration` also contacts [external stores and the server over SSH](testing.md#внешние-сервисы).
+Use the [module map](development.md) to locate handlers and access rules. Before editing the fork, read the
+[patch workflow](../ipatool/README.md#правка-патчей) and [ipatool contracts](testing.md#контракты-ipatool).
+These developer references are in Russian.
+
+[GitHub Actions](../.github/workflows/tests.yml) runs the fast suite on Linux, including `flock`, process groups
+and file permissions. A separate `debian:trixie` job checks APK and F-Droid signatures with apksigner and the JDK
+from apt, as on the server. It catches changes to the apksigner output format.
 
 ## License
 

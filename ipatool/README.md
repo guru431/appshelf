@@ -51,27 +51,57 @@ Upstream и закреплённый коммит — `UPSTREAM`. Наши из�
 
 ## Правка патчей
 
-Рабочая копия — `.work/ipatool-src` (в `.gitignore`): ветка `appshelf` от коммита из `UPSTREAM`,
-по коммиту на патч, тема коммита = имя патча без `.patch`.
+Исходники форка задают [UPSTREAM](UPSTREAM) и [патчи](patches/). Правь код в локальной ветке `appshelf`,
+по одному коммиту на патч. Тема коммита совпадает с именем патча без `.patch`. В [атрибутах Git](../.gitattributes)
+для патчей стоит `-text`. Сохраняй LF при генерации.
 
-    . ipatool/UPSTREAM; W=.work/ipatool-src
-    git clone -c core.autocrlf=false "$URL" "$W" && git -C "$W" checkout -b appshelf "$COMMIT"
-    for p in ipatool/patches/*.patch; do git -C "$W" apply "$PWD/$p" && git -C "$W" commit -qam "$(basename "$p" .patch)"; done
+Из корня проекта в Bash подготовь **новую** рабочую копию. Если `.work/ipatool-src` уже занят, выбери другой
+свободный путь внутри `.work/` либо проверь ветку существующей копии по списку ниже. `git apply --index`
+включает в коммит и новые файлы, в том числе `atomic_account.h` и `native_commerce.h`.
 
-Исправление в патче N: правка → `git -C "$W" commit -a --fixup=<коммит патча N>` →
-`git -C "$W" rebase --autosquash "$COMMIT"` (git ≥ 2.44). Перегенерация файлов:
+```bash
+. ipatool/UPSTREAM
+W=.work/ipatool-src
+(
+  set -e
+  git clone -c core.autocrlf=false "$URL" "$W"
+  git -C "$W" checkout -b appshelf "$COMMIT"
+  for p in ipatool/patches/*.patch; do
+    git -C "$W" apply --index "$PWD/$p"
+    git -C "$W" commit -qm "$(basename "$p" .patch)"
+  done
+)
+```
 
-    for c in $(git -C "$W" rev-list --reverse "$COMMIT"..appshelf); do
-      git -C "$W" diff "$c~1" "$c" > "ipatool/patches/$(git -C "$W" log -1 --format=%s "$c").patch"
-    done
+Перед правкой проверь `git -C "$W" status --short --branch` и `git -C "$W" log --reverse --format=%s "$COMMIT"..appshelf`.
+Нужны чистая ветка `appshelf` от закреплённого коммита и вся серия в порядке имён. Для исправления патча N подготовь
+изменённые и новые файлы через `git -C "$W" add -- <пути>`, выполни `git -C "$W" commit --fixup=<коммит патча N>`,
+затем `git -C "$W" rebase --autosquash "$COMMIT"` (Git ≥ 2.44).
+
+Перегенерируй серию во временный каталог. Изменения даже в строках `index` влияют на отпечаток сборки.
+
+```bash
+out=$(mktemp -d .work/ipatool-patches.XXXXXX) && (
+  set -e
+  for c in $(git -C "$W" rev-list --reverse "$COMMIT"..appshelf); do
+    name=$(git -C "$W" log -1 --format=%s "$c")
+    git -C "$W" diff "$c~1" "$c" > "$out/$name.patch"
+  done
+  git diff --no-index -- ipatool/patches "$out"
+)
+```
+
+Код 1 у `git diff --no-index` означает различия. Перенеси в `ipatool/patches/` только ожидаемые изменения,
+проверь применение серии к чистому upstream и запусти [локальный контракт](../docs/testing.md#контракты-ipatool).
 
 ## Обновление upstream
 
 1. `git -C "$W" fetch origin` и дифф `git -C "$W" diff "$COMMIT"..origin/main`: в первую очередь новые
    адреса (`https://`, сырые IP), вызовы процессов (`system`, `popen`, `exec`), новые зависимости сборки.
 2. `git -C "$W" rebase --onto origin/main "$COMMIT" appshelf`; конфликты решаются в коммитах патчей.
-3. Новый коммит — в `UPSTREAM`, перегенерация патчей, выкладка (`deploy/deploy.sh`), сборка и проверки
-   (`deploy/build-ipatool.sh`),
+3. Запиши новый коммит в `UPSTREAM` и обнови `COMMIT` в текущей оболочке (`. ipatool/UPSTREAM`).
+   Перегенерируй патчи. При согласованном обновлении сервера нужны выкладка (`deploy/deploy.sh`),
+   сборка и проверки (`deploy/build-ipatool.sh`),
    живая проверка `auth info` / `list-purchases` / `list-versions` от `appshelf` — и `list-versions` по
    приложению, которого нет в покупках Apple ID: выход `5`, `license_not_found` (на этом коде держится
    справочник удалённых, офлайн его не проверить).

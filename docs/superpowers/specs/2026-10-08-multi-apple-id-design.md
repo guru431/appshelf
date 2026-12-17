@@ -4,7 +4,8 @@
 (что здесь не сказано — как там)
 
 *Изменение 2026-11-09:* cookie `appshelf_auth`, `appshelf_acct`, `appshelf_login`, `appshelf_invite` на https
-браузер получает с префиксом `__Host-` (`HOST_COOKIES` в `appshelf/web/common.py`); старые имена читаются до 2028-01-01.
+браузер получает с префиксом `__Host-`. Для входа и выбора полки старые имена читаются до 2028-01-01 UTC.
+У временных cookie входа и приглашения такого исключения нет. См. [правила cookie](../../development.md#вход-и-права).
 
 ## 1. Зачем
 
@@ -345,6 +346,8 @@ pytest, быстрый набор ≤ 60 с, время — только под�
 2. Схема и переход (§5–6).
 3. ipatool на Apple ID, блокировки (§7); задания и ночь (§8); письма (§9).
 4. Вход, сессии, ссылки, лимиты (§4); экраны (§10).
-5. Документы: README (ru/en), `CLAUDE.md` (HOME ipatool `accounts/<id>`, архив по Apple ID, `APPSHELF_OWNER`,
-   нет пароля страниц), `ipatool/README.md` (патч 05), `.env.example`, `deploy/appshelf.env.example`,
-   `deploy.sh` (§6); дизайн 2026-10-05 — ссылка на этот документ в статусе.
+5. Документы — README (ru/en), [правила доступа](../../../AGENTS.md#доступ-и-данные),
+   [вход и участники](../../guide.ru.md#вход-и-участники) (HOME ipatool `accounts/<id>`, архив по Apple ID,
+   `APPSHELF_OWNER`, нет пароля страниц), [патч 05](../../../ipatool/README.md),
+   [.env.example](../../../.env.example), [appshelf.env.example](../../../deploy/appshelf.env.example),
+   [deploy.sh](../../../deploy/deploy.sh) (§6) и ссылка на этот документ в статусе дизайна 2026-10-05.

@@ -11,9 +11,10 @@ Android-полки, вход через Google, публичная полка �
   или Google-аккаунтом. «Пароль страниц», Basic и предел «10 неудач в минуту» (§2, §9) убраны.
 - HOME ipatool — `/etc/appshelf/accounts/<id>`, не `/etc/appshelf` (§4); блокировка — своя на Apple ID
   (`locks/<id>.lock`) и общая на скачивание (`locks/download.lock`); `ipatool.lock` (§7) удаляет `install.sh`.
-- С 2026-11-08 вход (`auth login --password-stdin`) выполняет Go-клиент закреплённого upstream ipatool
-  (`bin/ipatool-auth`, [ipatool/auth/README.md](../../../ipatool/auth/README.md)); «Go-ipatool не входит» (§2, §3) —
-  состояние на 2026-10-05. Патчей форка 11, а не 4 (§5) — перечень в [ipatool/README.md](../../../ipatool/README.md).
+- С 2026-11-08 вход (`auth login --password-stdin`) выполняет [Go-клиент](../../../ipatool/auth/README.md)
+  закреплённого upstream ipatool. Сведения об отказе от Go (§2, §3) относятся к 2026-10-05.
+  Текущие пути — `bin/current/ipatool` и `bin/current/ipatool-auth`. [Перечень патчей](../../../ipatool/README.md)
+  описывает и последующие изменения, включая подпись запросов скачивания.
 - JavaScript — не только опрос (§8): диалоги, QR, докачка APK (Android-спецификация, §10).
 - Схема данных (§6) — исходная; текущая — `appshelf/store.py` (`SCHEMA_VERSION`). Кроме текущей и предыдущей
   версий хранится закреплённая.
