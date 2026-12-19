@@ -243,13 +243,11 @@ class Sessions:
         try:
             with self.path(uid).open("rb") as f:
                 raw = f.read(MAX_SESSION + 1)
-            return self.parse(raw)
         except FileNotFoundError:
             return None
         except OSError:
             raise SourceError("Не удалось прочитать подключение 4PDA") from None
-        except (ValueError, TypeError, KeyError, SourceError):
-            raise AuthError(EXPIRED) from None
+        return self.parse(raw)
 
     @staticmethod
     def parse(raw: bytes) -> Session:

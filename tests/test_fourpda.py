@@ -49,6 +49,15 @@ def connected(make_web, cfg, conn, acct, clock, sessions):
     return web
 
 
+def test_unreadable_session_is_not_reported_as_expired(connected):
+    connected.sessions.path(1).write_bytes(raw_session()[:-1])
+    with pytest.raises(SourceError, match="Не удалось прочитать сессию") as error:
+        connected.sessions.load(1)
+    assert not isinstance(error.value, fourpda.AuthError)
+    page = connected.client.get("/fourpda/1/connect")
+    assert str(error.value) in page.text and COOKIE not in page.text
+
+
 def test_session_is_private_atomic_and_never_in_repr(cfg, sessions, monkeypatch):
     sessions.save(1, session())
     sessions.save(2, fourpda.Session("Другой", "Browser", {"member_id": "99", "pass_hash": "other"}))
@@ -268,6 +277,17 @@ def test_selected_apk_uses_shelf_owner_and_existing_pipeline(connected, conn, cf
     fetch.run_job(web.app.state.w.env, conn, db.take_job(conn))
     assert db.get_app(conn, shelf.id, "ru.example.app")["source_ref"] == newer
     assert db.current_version(conn, shelf.id, "ru.example.app")["version_code"] == 2
+
+
+def test_topic_marks_ignore_broken_references_on_shelf(connected, conn, clock):
+    shelf = db.ensure_shelf(conn, 1, clock.iso())
+    for package, ref in [("ru.good", FILE), ("ru.old", FILE.replace("/123/", "/old/"))]:
+        db.put_app(conn, shelf.id, package, package, "fourpda", ref, clock.iso())
+        db.set_source(conn, shelf.id, package, "fourpda", ref, TOPIC)
+    newer = FILE.replace("/123/", "/124/")
+    connected.sessions.http.raw[TOPIC] = response(AUTH + f'<a href="{FILE}">A.apk</a><a href="{newer}">B.apk</a>')
+    result = connected.client.get("/android/4pda/topic", params={"url": TOPIC})
+    assert result.status_code == 200 and "на полке" in result.text and "новее выбранного" in result.text
 
 
 def test_attachment_card_offers_topic_instead_of_update_check(connected, conn, cfg, tmp_path):

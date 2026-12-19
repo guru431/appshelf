@@ -92,6 +92,8 @@ def tunnel(proxy: str, host: str, port: int, timeout: float, dial=socket.create_
     """Сокет до host:port через прокси: http:// — CONNECT, socks5h:// — SOCKS5 с именем узла (RFC 1928/1929): имя
     резолвит прокси, локально — нет. Сбой — FetchError «прокси <имя> недоступен: …» без адреса и пароля прокси."""
     u = urllib.parse.urlsplit(proxy)
+    if u.scheme not in ("http", "socks5h"):
+        raise FetchError("Неподдерживаемая схема прокси — используйте http или socks5h")
     user, password = urllib.parse.unquote(u.username or ""), urllib.parse.unquote(u.password or "")
     label = name or u.hostname
 

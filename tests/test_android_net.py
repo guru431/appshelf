@@ -368,6 +368,15 @@ def dialer(sock, dialed):
     return dial
 
 
+@pytest.mark.parametrize("scheme", ["socks5", "https", "htp"])
+def test_unsupported_proxy_is_rejected_before_dial(scheme):
+    dialed = []
+    with pytest.raises(net.FetchError, match="схема прокси") as error:
+        net.tunnel(f"{scheme}://user:secret@proxy.example:1080", "a.example", 443, 5,
+                   dialer(Sock(b""), dialed), "de")
+    assert not dialed and "secret" not in str(error.value)
+
+
 def test_connect_tunnel_via_http_proxy():
     sock, dialed = Sock(b"HTTP/1.1 200 Connection established\r\nVia: 1.1 p\r\n\r\n"), []
     got = net.tunnel("http://u:p%40ss@proxy.example:3128", "android.clients.google.com", 443, 5,

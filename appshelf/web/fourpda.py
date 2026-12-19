@@ -40,9 +40,9 @@ def register_routes(app, w, sessions, browser):
             return missing()
         try:
             session = sessions.load(uid)
-        except SourceError:
+        except SourceError as e:
             session = None
-            error = error or fourpda.EXPIRED
+            error = error or str(e)
         response = w.page(request, "fourpda_connect.html", "apple", status, page_title="4PDA", person=user,
                           connected=session.name if session else "", error=error, token=token)
         response.headers["Cache-Control"] = "no-store"
@@ -176,15 +176,21 @@ def register_routes(app, w, sessions, browser):
         def topic_id(url):
             return parse_qs(urlsplit(url).query).get("showtopic", [""])[0]
 
+        chosen = set()
+        current_topic = topic_id(topic)
         with w.conn() as c:
             shelf = db.shelf_for_user(c, uid)
-            chosen = {r["source_ref"] for r in c.execute(
-                "SELECT source_ref, source_page FROM android_apps WHERE shelf_id=? AND source='fourpda'",
-                (shelf.id,)) if topic_id(r["source_page"]) == topic_id(topic)} if shelf is not None else set()
-        known = [attachment(ref) for ref in chosen if ref.startswith(fourpda.BASE + "/forum/dl/post/")]
+            if shelf is None:
+                return {}
+            for ref, page in c.execute("SELECT source_ref, source_page FROM android_apps "
+                                       "WHERE shelf_id=? AND source='fourpda'", (shelf.id,)):
+                with suppress(SourceError):  # старые ссылки могут не пройти нынешнюю проверку
+                    if topic_id(fourpda.topic_url(page)) == current_topic:
+                        chosen.add(fourpda.file_url(ref))
         out = {f.url: "на полке" for f in files if f.url in chosen}
-        if known:
-            out.update({f.url: "новее выбранного" for f in files if f.url not in out and attachment(f.url) > max(known)})
+        if chosen:
+            latest = max(map(attachment, chosen))
+            out.update({f.url: "новее выбранного" for f in files if f.url not in out and attachment(f.url) > latest})
         return out
 
     def catalog(request, topic="", error="", status=200):
