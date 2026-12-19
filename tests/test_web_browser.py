@@ -255,6 +255,16 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
             playwright.expect(history.locator(f'option[value^="{package}@9@"]')).to_be_disabled()
             playwright.expect(history).to_have_value(re.compile(re.escape(package + '@7@')))
             assert 'Источник обновлений сохранится' in page.locator('[data-build-hint]').inner_text()
+            # В другой вкладке сохранён профиль с вариантами, которых на этой странице уже нет.
+            page.evaluate("""() => {
+                document.querySelector('[name=sdk] option[value="35"]').remove();
+                document.querySelector('[name=abi] option[value="x86"]').remove();
+                dispatchEvent(new StorageEvent('storage', {key: 'appshelf-device-profile',
+                    newValue: JSON.stringify({sdk: 35, abi: 'x86'})}));
+            }""")
+            summary = page.locator('[data-device-summary]').inner_text()
+            assert 'Android не указан' in summary and 'архитектура не указана' in summary
+            playwright.expect(history).to_have_value(re.compile(re.escape(package + '@8@')))
             assert not errors
         finally:
             browser.close()

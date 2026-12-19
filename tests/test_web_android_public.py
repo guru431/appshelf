@@ -262,6 +262,10 @@ def test_copy_history_makes_old_versions_available_to_public_guests(web, member,
     if existing:
         web.client.post(COPY, data=copy_data(web))
         work(web, conn)
+        sid = db.public_shelf(conn).id
+        db.set_status(conn, sid, PKG, "ok", "source unavailable")
+        db.set_checked(conn, sid, PKG, clock.iso(), "error")
+        clock.advance(60)
     for code in (3, 2):
         path = make_apk(tmp_path / f"history-{code}.apk", version_code=code, version_name=f"{code}.0")
         web.client.post("/android/add/upload", files={"file": ("history.apk", path.read_bytes())})
@@ -280,6 +284,8 @@ def test_copy_history_makes_old_versions_available_to_public_guests(web, member,
     view = db.list_apps(conn, public.id)[0]
     assert [v["version_code"] for v in view.versions] == [3, 2, 1]
     assert view.current["version_code"] == 3 and view.pending is None
+    if existing:
+        assert (view.checked_at, view.check_result, view.last_error) == (clock.iso(), "updated", "")
     assert {v["sha256"] for v in view.versions} == {v["sha256"] for v in db.list_apps(conn, mine.id)[0].versions}
     pin.set_pin(conn, "482913", clock.iso())
     guest = web.new_browser()

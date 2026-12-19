@@ -538,6 +538,29 @@ def test_apkpure_without_reference_needs_ack(ctx, conn, clock, tmp_path):
     assert (versions(conn, shelf)["current"], app["last_error"]) == (2, fetch.NOT_VERIFIED)
 
 
+def test_split_only_job_and_card_fail_together(ctx, conn, clock, tmp_path, monkeypatch):
+    shelf, _ = add_rustore(ctx, conn, clock, make_apk(tmp_path / "a.apk"))
+    ctx.sources.fail[PKG] = SplitOnly(SPLIT_TEXT, ["fdroid"])
+    change = {"source": "apkpure", "ref": PKG, "ack": True}
+    jid = db.enqueue(conn, shelf.id, "check", clock.iso(), package=PKG, payload={"source_change": change})
+    job = db.take_job(conn)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("card write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fetch, "app_failed", fail)
+        with pytest.raises(sqlite3.OperationalError, match="card write failed"):
+            fetch.run_job(ctx.env, conn, job)
+    row = conn.execute("SELECT * FROM android_jobs WHERE id=?", (jid,)).fetchone()
+    assert row["status"] == "running" and row["payload"] == job["payload"]
+    fetch.run_job(ctx.env, conn, row)
+    row = conn.execute("SELECT * FROM android_jobs WHERE id=?", (jid,)).fetchone()
+    assert row["status"] == "error" and row["error"] == SPLIT_TEXT + fetch.NOT_CHANGED
+    assert json.loads(row["payload"]) == {"source_change": change, "split_only": True, "alternatives": ["fdroid"]}
+    assert db.get_app(conn, shelf.id, PKG)["check_result"] == "error"
+
+
 def test_apkpure_split_refused_before_ack(ctx, conn, clock, tmp_path):
     """XAPK галочка не спасёт: отказ «набором файлов» — сразу, а не просьба добавить ещё раз с галочкой."""
     ctx.sources.fail[PKG] = SplitOnly(SPLIT_TEXT)

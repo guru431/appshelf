@@ -544,7 +544,8 @@ def _copy_to_public(env, c, shelf: db.Shelf, package: str, payload: dict, work: 
             # Метка личного источника могла относиться к версии, которую не копировали или ещё не приняли.
             db.set_etag(c, shelf.id, package, "")
         notice = original["last_error"] if target is None else target["last_error"]
-        db.set_status(c, shelf.id, package, "ok", notice if target and target["check_result"] == "error" else _notice(notice))
+        failed = target is not None and db.get_app(c, shelf.id, package)["check_result"] == "error"
+        db.set_status(c, shelf.id, package, "ok", notice if failed else _notice(notice))
 
 
 def run_job(env, c, job) -> None:
@@ -635,19 +636,15 @@ def run_job(env, c, job) -> None:
             db.set_status(c, shelf.id, package, "queued")
         if gid is not None:
             play_expired(env, c, gid)
-    except SplitOnly as e:
-        payload["split_only"], payload["alternatives"] = True, list(e.alternatives)
-        c.execute("UPDATE android_jobs SET payload=? WHERE id=?",
-                  (json.dumps(payload, ensure_ascii=False), job["id"]))
-        db.finish_job(c, job["id"], "error", env.now(),
-                      describe(e) + (NOT_CHANGED if isinstance(payload, dict) and payload.get("source_change") else ""))
-        if package:
-            app_failed(c, shelf.id, package, e, env.now())
     except Exception as e:  # ошибка задания — текст у карточки и у задания
         if isinstance(e, jobs.LowSpace):
             jobs.low_space(env, c, e)
         error = describe(e) + (NOT_CHANGED if isinstance(payload, dict) and payload.get("source_change") else "")
         with store.tx(c):
+            if isinstance(e, SplitOnly):
+                payload["split_only"], payload["alternatives"] = True, e.alternatives
+                c.execute("UPDATE android_jobs SET payload=? WHERE id=?",
+                          (json.dumps(payload, ensure_ascii=False), job["id"]))
             db.finish_job(c, job["id"], "error", env.now(), error)
             bound = c.execute("SELECT package FROM android_jobs WHERE id=?", (job["id"],)).fetchone()
             if package or (bound is not None and (package := bound["package"])):

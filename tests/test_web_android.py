@@ -371,16 +371,46 @@ def test_unnamed_upload_job_shows_file_name(web, conn, clock):
     assert "bank-2.1.apk" in page and "wallet.apk" in page and "Свой файл</b>" not in page
 
 
-def test_upload_good_file_and_new_version(web, conn, tmp_path):
+def test_upload_good_file_and_new_version(web, conn, tmp_path, clock):
     files = {"file": ("a.apk", make_apk(tmp_path / "a.apk").read_bytes())}
     web.client.post("/android/add/upload", data={"name": ""}, files=files)
     work(web, conn)
     assert "свой файл" in web.client.get("/android").text
+    db.set_checked(conn, shelf(conn).id, PKG, clock.iso(), "same")
+    clock.advance(60)
     files = {"file": ("b.apk", make_apk(tmp_path / "b.apk", version_code=2).read_bytes())}
     assert web.client.post(f"/android/apps/{PKG}/upload", files=files, follow_redirects=False).status_code == 303
     work(web, conn)
     view = db.list_apps(conn, shelf(conn).id)[0]
     assert (view.current["version_code"], view.previous["version_code"]) == (2, 1)
+    assert (view.checked_at, view.check_result) == (clock.iso(), "updated")
+
+
+def test_version_upload_loses_card_during_copy(web, conn, clock, cfg, monkeypatch):
+    sid = db.ensure_shelf(conn, 1, clock.iso()).id
+    db.put_app(conn, sid, PKG, "Пример", "upload", "", clock.iso())
+    get_app = db.get_app
+
+    def remove_after_read(c, shelf_id, package):
+        row = get_app(c, shelf_id, package)
+        c.execute("DELETE FROM android_apps WHERE shelf_id=? AND package=?", (shelf_id, package))
+        monkeypatch.setattr(db, "get_app", get_app)
+        return row
+
+    monkeypatch.setattr(db, "get_app", remove_after_read)
+    result = web.client.post(f"/android/apps/{PKG}/upload?person=1", files={"file": ("a.apk", b"x")})
+    assert result.status_code == 404 and "больше не существует" in result.text
+    assert db.take_job(conn) is None and not list((cfg.tmp_dir / "web").glob("up-*"))
+
+
+def test_version_meta_shows_short_signer_in_full(web, conn, tmp_path):
+    add_link(web, conn, tmp_path)
+    signer = cert_sha(b"CERT-A")
+    assert f"подпись {signer[:4]}…{signer[-4:]}" in web.client.get("/android").text
+    for short in ("ABCD", "12345678"):
+        conn.execute("UPDATE android_versions SET signer=?", (short,))
+        page = web.client.get("/android").text
+        assert f"подпись {short}" in page and f"подпись {short[:4]}…" not in page
 
 
 def test_app_link_follows_current_version(web, conn, tmp_path, make_web, cfg):

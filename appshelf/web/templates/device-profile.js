@@ -60,7 +60,8 @@
       var form = line.querySelector('[data-device-form]'), text = line.querySelector('[data-device-summary]');
       var dismiss = line.querySelector('[data-device-dismiss]'), closed = false;
       function label(select, value, none) {
-        return value ? Array.from(select.options).find(function (option) { return option.value === String(value); }).textContent : none;
+        var option = value && Array.from(select.options).find(function (o) { return o.value === String(value); });
+        return option ? option.textContent : none;
       }
       text.textContent = profile ? 'Устройство: ' + activeName + ' · Android ' + label(form.elements.sdk, profile.sdk, 'не указан') + ' · ' +
         label(form.elements.abi, profile.abi, 'архитектура не указана') : 'Для какого устройства?';

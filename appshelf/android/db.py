@@ -423,14 +423,16 @@ def add_version(c, root: Path, shelf_id: int, package: str, v: NewApk, now: str,
             role = "current"
             old = _rotate(c, shelf_id, package, v.version_code, keep_history=keep_history)
             c.execute("UPDATE android_apps SET signer=? WHERE shelf_id=? AND package=?", (v.signer, shelf_id, package))
+            if current is not None:  # первая публикация ещё не проверка обновления
+                set_checked(c, shelf_id, package, now, "updated")
         c.execute("""INSERT INTO android_versions (shelf_id, package, version_name, version_code, min_sdk, target_sdk,
                          abis, signer, source, size, sha256, dir, downloaded_at, role, signature_verified, rotation_min_sdk, provenance)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                   (shelf_id, package, v.version_name, v.version_code, v.min_sdk, v.target_sdk, v.abis, v.signer,
                    v.source, v.size, v.sha256, v.dir, now, role, int(v.signature_verified), v.rotation_min_sdk, v.provenance))
         set_status(c, shelf_id, package, "ok", app["last_error"] if role == "kept" else "")
-        if role != "kept":
-            set_checked(c, shelf_id, package, now if role != "current" else "", "pending" if role != "current" else "")
+        if role in ("pending", "candidate"):
+            set_checked(c, shelf_id, package, now, "pending")
     remove_dirs(root, old)
     return role
 

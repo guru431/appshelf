@@ -5,7 +5,7 @@
 {% from "help_parts.html" import android_steps, dialog, help_button %}
 {% macro version_meta(a, v) -%}
 {{ v['version_name'] }} · Android {{ android_version(v['min_sdk']) }}+ · {{ v['size'] | mb }} МБ
- · {{ sources.get(v['source'], v['source']) }} · подпись {{ v['signer'][:4] }}…{{ v['signer'][-4:] }}{{ ' · закреплена' if v['pinned'] }}
+ · {{ sources.get(v['source'], v['source']) }} · подпись {{ v.signer if v.signer|length <= 8 else v.signer[:4] ~ '…' ~ v.signer[-4:] }}{{ ' · закреплена' if v['pinned'] }}
 {%- endmacro %}
 
 {% macro version_warning(a, v) -%}
