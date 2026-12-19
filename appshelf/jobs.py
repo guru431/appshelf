@@ -614,7 +614,10 @@ def link_space(cfg, c, keep_uid: int, gone_uid: int, selected=(), *, disk_free=N
             SELECT 1 FROM android_apps b WHERE b.shelf_id=? AND b.package=v.package)""",
                          (src.id, dst.id)).fetchall()
     for vid in selected:
-        versions.append(c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND id=?", (src.id, vid)).fetchone())
+        version = c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND id=?", (src.id, vid)).fetchone()
+        if version is None:
+            raise LinkConfirmationChanged()
+        versions.append(version)
     copied = reuse = required = 0
     for version in versions:
         source, _, existing = _link_destination(c, root / src.shelf, root / dst.shelf, dst.id, version)

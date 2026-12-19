@@ -138,6 +138,16 @@ def adaptive_apk(tmp_path, *, foreground=None, resource_values=None):
                            "res/c.xml": foreground or drawable_xml(vector_drawable())})
 
 
+def test_adaptive_icon_missing_layer_is_a_drawable_error(tmp_path):
+    import zipfile
+    from appshelf import apk_icons
+
+    path = adaptive_apk(tmp_path, resource_values={ICON + 2: [("", 0, "res/missing.xml")]})
+    with zipfile.ZipFile(path) as archive, pytest.raises(ValueError, match="missing drawable file"):
+        apk_icons.render_icon(archive, "res/a.xml")
+    assert apk.resource_icon(path) is None
+
+
 def test_adaptive_vector_icon_from_obfuscated_resources(tmp_path):
     path = adaptive_apk(tmp_path)
     assert apk.extract_icon(path) is None

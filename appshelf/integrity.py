@@ -380,10 +380,11 @@ def _apk(root: Path, sid: int, v, deep: bool, rep: Report) -> None:
     f = vd / name
     if not f.is_file():
         rep.add("no_apk", None, f"{d}/{name}", shelf=sid)
-    elif (size := f.stat().st_size) != v["size"]:
-        rep.add("apk_size", None, f"{d}/{name}", f"на диске {size}, в базе {v['size']}", shelf=sid)
-    elif deep and ipa.sha256(f) != v["sha256"]:
-        rep.add("apk_sha256", None, f"{d}/{name}", shelf=sid)
+    else:
+        if (size := f.stat().st_size) != v["size"]:
+            rep.add("apk_size", None, f"{d}/{name}", f"на диске {size}, в базе {v['size']}", shelf=sid)
+        if deep and ipa.sha256(f) != v["sha256"]:
+            rep.add("apk_sha256", None, f"{d}/{name}", shelf=sid)
     if not (vd / "icon.png").is_file():
         rep.add("no_icon", None, f"{d}/icon.png", shelf=sid)
 

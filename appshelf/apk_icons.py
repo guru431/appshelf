@@ -170,7 +170,11 @@ def render_icon(archive, name):
         return node
 
     def file_drawable(value, seen):
-        spend("files", archive.getinfo(value).file_size)
+        try:
+            info = archive.getinfo(value)
+        except KeyError:
+            raise ValueError("missing drawable file") from None
+        spend("files", info.file_size)
         if value.endswith(apk.RASTER):
             png = apk._largest(archive, [value])
             if png is None:

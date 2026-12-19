@@ -671,6 +671,7 @@ def test_android_deep_sha_mismatch(ctx, cfg, conn, clock, tmp_path):
     with open(f, "ab") as out:
         out.write(b"x")
     assert kinds(integrity.check(cfg, conn)) == ["apk_size"]
+    assert set(kinds(integrity.check(cfg, conn, deep=True))) == {"apk_size", "apk_sha256"}
 
 
 def test_compare_legacy_snapshot_is_read_only(tmp_path):

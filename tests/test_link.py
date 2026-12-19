@@ -45,6 +45,15 @@ def rows(conn, shelf) -> list:
         "SELECT package, version_code, dir FROM android_versions WHERE shelf_id=?", (shelf.id,)))
 
 
+def test_link_space_refuses_a_selected_version_missing_from_source(cfg, conn, clock):
+    keep = owner(conn, clock).user_id
+    gone = google_only(conn, clock, "g1")
+    db.ensure_shelf(conn, keep, clock.iso())
+    db.ensure_shelf(conn, gone, clock.iso())
+    with pytest.raises(jobs.LinkConfirmationChanged):
+        jobs.link_space(cfg, conn, keep, gone, [99])
+
+
 def test_link_roles(conn, clock):
     own = owner(conn, clock)
     petr = make_account(conn, clock, email="petr@example", role="member", legacy=False)
