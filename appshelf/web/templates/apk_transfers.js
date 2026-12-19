@@ -203,32 +203,40 @@
     var task = execute(key, file).finally(function () { running.delete(key); });
     running.set(key, task); return task;
   }
-  async function pause(key) {
+  async function pause(key, message) {
     await edit(key, function (r) {
-      if (r && r.state !== 'done') { r.state = 'paused'; r.message = 'На паузе. Полученные части сохранены'; r.updated = Date.now(); }
+      if (r && r.state !== 'done') { r.state = 'paused'; r.message = message || 'На паузе. Полученные части сохранены'; r.updated = Date.now(); }
       return r;
     });
     abort(key); await notify(key);
+  }
+  async function cancelRemote(record) {
+    if (!record.session) {
+      // Ответ на создание мог не дойти: сервер найдёт загрузку по client_id.
+      return request(record, '/cancel', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({client_id: record.clientId})});
+    }
+    try { return await request(record, '/' + record.session + '/cancel', {method: 'POST'}); }
+    catch (error) {
+      if (error.status !== 409) throw error;
+      var state = await request(record, '/' + record.session);
+      if (!state.job_id) throw error;
+      return state;
+    }
   }
   async function cancel(key) {
     await pause(key);
     var record = await read(key);
     if (!record || record.state === 'done') return;
-    if (record.session) {
-      try { await request(record, '/' + record.session + '/cancel', {method: 'POST'}); }
-      catch (error) {
-        if (error.status === 409) {
-          var state = await request(record, '/' + record.session);
-          // отменять поздно: сервер уже собрал файл — запись сообщает итог, а не прежнее «На паузе…»
-          if (state.job_id) { await update(key, {state: 'done', loaded: record.size, blob: null, jobId: state.job_id, message: 'Файл передан на обработку'}); localFiles.delete(key); return; }
-        }
-        if (error.status !== 404 && error.status !== 410) throw error;
-      }
-    } else {
-      // Ответ на создание мог не дойти (отмена сразу после выбора файла): сервер найдёт загрузку по client_id.
-      var gone = await request(record, '/cancel', {method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({client_id: record.clientId})});
-      if (gone.job_id) { await update(key, {state: 'done', loaded: record.size, blob: null, jobId: gone.job_id, message: 'Файл передан на обработку'}); localFiles.delete(key); return; }
+    try { var result = await cancelRemote(record); }
+    catch (error) {
+      if (!record.session || (error.status !== 404 && error.status !== 410))
+        return pause(key, 'Не удалось отменить передачу. ' + (error.status ? error.message : 'Нет связи с сервером.') +
+          ' Передача на паузе. Повторите отмену позже.');
+    }
+    if (result && result.job_id) {
+      await update(key, {state: 'done', loaded: record.size, blob: null, jobId: result.job_id, message: 'Файл передан на обработку'});
+      localFiles.delete(key); return;
     }
     await edit(key, function () { return null; }); localFiles.delete(key); await notify(key);
   }

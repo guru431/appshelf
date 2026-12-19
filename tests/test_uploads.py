@@ -351,6 +351,16 @@ def test_resume_checks_participant_reserve_without_losing_parts(web, conn, clock
     assert post_part(web.client, url, acct.user_id, 1, b"efgh").status_code == 200
 
 
+def test_cancel_before_create_remembers_client_without_upload_id(web, conn, acct, clock):
+    shelf = db.ensure_shelf(conn, acct.user_id, clock.iso())
+    client = "c" * 32
+    assert web.client.post("/android/uploads/cancel", json={"client_id": client}).json() == {"cancelled": True}
+    row = conn.execute("SELECT * FROM android_upload_cancellations WHERE user_id=? AND client_id=?",
+                       (acct.user_id, client)).fetchone()
+    assert (row["upload_id"], row["shelf_id"], row["cancelled_at"]) == ("", shelf.id, clock.iso())
+    assert web.client.post("/android/uploads", json=payload(b"late", client_id=client)).status_code == 410
+
+
 def test_cancel_by_client_id_without_session(web, conn, acct):
     raw = b"cancel me"
     item = web.client.post("/android/uploads", json=payload(raw)).json()

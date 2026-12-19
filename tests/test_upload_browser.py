@@ -31,11 +31,17 @@ def upload_server(make_web, cfg, conn, clock, acct):
     web = make_web(local_cfg, conn)
     sign_in(web.client, local_cfg, conn, clock, acct.user_id)
     state = SimpleNamespace(hold=True, hold_first=False, accepted=Counter(), requests=Counter(), lost_ack=False,
-                            finish_lost_ack=False, finished=threading.Event(), ready=threading.Event())
+                            finish_lost_ack=False, finished=threading.Event(), ready=threading.Event(),
+                            cancel_status=None)
 
     @web.app.middleware("http")
     async def controlled_transport(request, call_next):
         path = request.url.path
+        if state.cancel_status and "/uploads/" in path:
+            if path.endswith("/cancel"):
+                return JSONResponse({"error": "conflict"}, status_code=409)
+            if request.method == "GET":
+                return JSONResponse({"error": "status unavailable"}, status_code=state.cancel_status)
         if "/parts/" in path:
             index = int(path.rsplit("/", 1)[-1])
             state.requests[index] += 1
@@ -192,6 +198,38 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
             work(server.web, conn)
             assert conn.execute("SELECT COUNT(*) FROM android_versions").fetchone()[0] == 1
+        finally:
+            server.state.hold = False
+            browser.close()
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(30)
+def test_worker_cancel_conflict_retries_failed_status_and_forgets_gone_upload(upload_server, local_chromium):
+    server = upload_server
+    playwright, executable = local_chromium
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=executable, headless=True, args=["--disable-gpu"])
+        try:
+            page = browser_context(browser, server).new_page()
+            page.set_default_timeout(5000)
+            page.goto(server.base + "/android/add#add-file")
+            form = page.locator('form[data-apk-upload]')
+            form.locator('input[type="file"]').set_input_files(
+                {"name": "pause.apk", "mimeType": "application/octet-stream", "buffer": bytes(3 * uploads.CHUNK_SIZE)})
+            form.get_by_role("button", name="Загрузить", exact=True).click()
+            page.wait_for_function("document.querySelector('form[data-apk-upload] progress').value > 0")
+            page.wait_for_function("!!navigator.serviceWorker.controller")
+            server.state.cancel_status = 503
+            form.locator('[data-upload-cancel]').click()
+            playwright.expect(form.locator('[data-upload-status]')).to_contain_text("Не удалось отменить")
+            page.reload()
+            tray = page.get_by_role("region", name="Загрузки APK")
+            playwright.expect(tray).to_contain_text("Не удалось отменить")
+            server.state.cancel_status = 410
+            tray.locator('[data-upload-cancel]').click()
+            playwright.expect(tray).to_be_hidden()
+            assert not server.state.finished.is_set()
         finally:
             server.state.hold = False
             browser.close()

@@ -27,6 +27,8 @@ NO_ROOM_PART = "На сервере сейчас нет места, чтобы �
 HEX = re.compile(r"[a-f0-9]{32}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 CANCELLED = "Эту передачу отменили на сервере"
+INSERT_CANCELLATION = ("INSERT OR IGNORE INTO android_upload_cancellations "
+                       "(user_id, client_id, upload_id, shelf_id, cancelled_at) ")
 
 
 class UploadError(Exception):
@@ -172,8 +174,7 @@ class Uploads:
             if row is not None:
                 self.cancel(c, row, now)
             else:
-                c.execute("INSERT OR IGNORE INTO android_upload_cancellations VALUES (?,?, '', ?,?)",
-                          (user_id, client_id, shelf_id, now))
+                c.execute(INSERT_CANCELLATION + "VALUES (?,?,?,?,?)", (user_id, client_id, "", shelf_id, now))
         return {"cancelled": True}
 
     def create(self, c, user_id: int, shelf_id: int, payload: dict, now: str) -> dict:
@@ -328,9 +329,9 @@ class Uploads:
             current = c.execute("SELECT job_id FROM android_uploads WHERE id=?", (row["id"],)).fetchone()
             if current is not None and current["job_id"] is not None:
                 raise UploadError(409, "Файл уже передан на обработку")
-            c.execute("INSERT OR IGNORE INTO android_upload_cancellations VALUES (?,?,?,?,?)",
+            c.execute(INSERT_CANCELLATION + "VALUES (?,?,?,?,?)",
                       (row["user_id"], row["client_id"], row["id"], row["shelf_id"], now))
-            c.execute("INSERT OR IGNORE INTO android_upload_cancellations "
+            c.execute(INSERT_CANCELLATION +
                       "SELECT user_id, client_id, upload_id, ?, ? FROM android_upload_clients WHERE upload_id=?",
                       (row["shelf_id"], now, row["id"]))
             c.execute("DELETE FROM android_uploads WHERE id=?", (row["id"],))
