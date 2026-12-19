@@ -43,7 +43,7 @@ AppShelf keeps Apple's DRM intact. Use the Apple ID that owns the app under **Me
 
 ### Android
 
-- **Choose a source.** Search RuStore, F-Droid, IzzyOnDroid, Google Play, AppGallery and APKPure. Add releases from GitHub, Codeberg or GitLab, select a 4PDA attachment, paste an HTTPS link or upload your own APK. Interrupted uploads can resume.
+- **Choose a source.** Search RuStore, F-Droid, IzzyOnDroid, Google Play, AppGallery and APKPure. Add releases from GitHub, Codeberg or GitLab, select a 4PDA attachment, paste an HTTPS link or upload your own APK up to 1 GiB. Interrupted uploads can resume.
 - **Compare builds.** See the source, size, signing key, Android requirements and CPU architecture side by side. Save device profiles in your browser to check compatibility and get F-Droid build suggestions.
 - **Review signing changes.** AppShelf runs `apksigner verify` before publishing. If the signing key changes, the new build waits for review while the existing APK stays available.
 - **Download a single APK.** Split packages, XAPK and APKS are unsupported. [Google Play downloads](docs/guide.md#google-play) require a separate connection. Paid apps stay on the purchaser's personal shelf.

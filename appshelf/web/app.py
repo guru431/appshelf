@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from fastapi import FastAPI, Form, Query, Request
+from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -33,6 +33,7 @@ APPLE_PATHS = ("/history", "/blocked", "/api/status")
 APPLE_PREFIXES = ("/apps/", "/history/", "/blocked/", "/acct/")
 NO_APPLE_ID = "409: Нет Apple ID — добавьте его на странице «Аккаунты» (/apple)"
 UPLOAD_FORM_RE = re.compile(r"/android(/public)?/(add|apps/[^/]+)/upload")  # как LocationMatch в deploy/apache-appshelf.conf
+MULTIPART_OVERHEAD = 64 * 1024  # границы, заголовки и название сверх лимита самого APK
 NEW_VERSION_DAYS = 7  # метка «новая версия» в каталоге: удалённое из App Store обновляют только отсюда
 UNPUBLISH_ARCHIVE_DOWN = "Архив недоступен — снять с публикации сейчас нельзя"
 PIN_ARCHIVE_DOWN = "Архив недоступен — изменить закрепление сейчас нельзя"
@@ -113,28 +114,50 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         spool = Path(tempfile.gettempdir())
         copy_dir = cfg.tmp_dir / "web"
         copy_dir.mkdir(parents=True, exist_ok=True)
+        copy_size = min(size, net.MAX_APK)
         if spool.stat().st_dev == copy_dir.stat().st_dev:
-            return env.disk_free(copy_dir) - 2 * size >= jobs.RESERVE
-        return min(env.disk_free(spool), env.disk_free(copy_dir)) - size >= jobs.RESERVE
+            return env.disk_free(copy_dir) - size - copy_size >= jobs.RESERVE
+        return env.disk_free(spool) - size >= jobs.RESERVE and env.disk_free(copy_dir) - copy_size >= jobs.RESERVE
 
-    @app.middleware("http")
-    async def upload_form_gate(request: Request, call_next):
-        # Запасная форма без JS (multipart): Starlette кладёт файл во TMPDIR ещё до обработчика, квоты докачки его не
-        # видят. Добавлен первым — выполняется после auth. Участнику — один такой запрос за раз; места — на спул и копию.
-        if request.method != "POST" or not UPLOAD_FORM_RE.fullmatch(request.url.path):
-            return await call_next(request)
-        who = request.state.who.id
-        if who in app.state.uploading:
-            return PlainTextResponse("Предыдущий файл ещё загружается — дождитесь его", status_code=429)
-        app.state.uploading.add(who)
-        try:
-            length = request.headers.get("content-length", "")
-            size = min(int(length), net.MAX_APK) if length.isascii() and length.isdigit() and len(length) <= 10 else net.MAX_APK
-            if not await run_in_threadpool(upload_form_fits, size):
-                return PlainTextResponse(android.NO_ROOM, status_code=507)
-            return await call_next(request)
-        finally:
-            app.state.uploading.discard(who)
+    def upload_form_gate(app):
+        # Starlette пишет multipart во временный файл до вызова обработчика. Ограничиваем поток на входе в парсер.
+        async def gate(scope, receive, send):
+            if scope["type"] != "http" or scope["method"] != "POST" or not UPLOAD_FORM_RE.fullmatch(scope["path"]):
+                return await app(scope, receive, send)
+            request = Request(scope)
+            who, uploading = request.state.who.id, request.app.state.uploading
+            if who in uploading:
+                busy = PlainTextResponse("Предыдущий файл ещё загружается — дождитесь его", status_code=429)
+                return await busy(scope, receive, send)
+            remaining = net.MAX_APK + MULTIPART_OVERHEAD
+            length = request.headers.get("content-length")
+            if length is not None:
+                if not length.isascii() or not length.isdigit():
+                    return await PlainTextResponse("Неверный Content-Length", 400)(scope, receive, send)
+                length = length.lstrip("0") or "0"
+                if len(length) > 10 or int(length) > remaining:
+                    return await PlainTextResponse(android.TOO_BIG, 413)(scope, receive, send)
+                remaining = int(length)
+
+            async def limited_receive():
+                nonlocal remaining
+                message = await receive()
+                remaining -= len(message.get("body", b""))
+                if remaining < 0:
+                    raise HTTPException(413, android.TOO_BIG)
+                return message
+
+            uploading.add(who)
+            try:
+                if not await run_in_threadpool(upload_form_fits, remaining):
+                    return await PlainTextResponse(android.NO_ROOM, 507)(scope, receive, send)
+                return await app(scope, limited_receive, send)
+            finally:
+                uploading.discard(who)
+
+        return gate
+
+    app.add_middleware(upload_form_gate)  # добавлен первым, выполняется после auth
 
     @app.middleware("http")
     async def csrf_guard(request: Request, call_next):

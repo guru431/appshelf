@@ -442,6 +442,41 @@ def test_upload_too_big_and_empty(web, conn, cfg, monkeypatch):
     assert r.status_code == 400
     assert conn.execute("SELECT COUNT(*) FROM android_jobs").fetchone()[0] == 0
     assert not list((cfg.tmp_dir / "web").glob("up-*"))
+    # Заголовки и границы multipart не входят в лимит самого APK.
+    r = web.client.post("/android/add/upload", files={"file": ("a.apk", b"x" * 10)}, follow_redirects=False)
+    assert r.status_code == 303
+
+
+@pytest.mark.parametrize("length", [str(net.MAX_APK + 1024 * 1024), "9" * 32])
+def test_oversized_form_rejected_before_disk_check_or_parsing(web, length):
+    web.free["bytes"] = jobs.RESERVE
+    result = web.client.post("/android/add/upload?person=1", headers={"Content-Length": length},
+                             files={"file": ("a.apk", b"x")})
+    assert result.status_code == 413 and "больше" in result.text
+    assert not web.app.state.uploading
+
+
+@pytest.mark.parametrize("length", [None, "100"])
+def test_form_stream_cannot_exceed_reserved_size(web, conn, monkeypatch, length):
+    from starlette.datastructures import UploadFile
+
+    monkeypatch.setattr(net, "MAX_APK", 1024)
+    written = []
+    original = UploadFile.write
+
+    async def write(file, data):
+        written.append(len(data))
+        await original(file, data)
+
+    monkeypatch.setattr(UploadFile, "write", write)
+    headers = {"Content-Type": "multipart/form-data; boundary=part"}
+    if length:
+        headers["Content-Length"] = length
+    body = iter([b'--part\r\nContent-Disposition: form-data; name="file"; filename="a.apk"\r\n\r\n',
+                 bytes(128 * 1024), b'\r\n--part--\r\n'])
+    result = web.client.post("/android/add/upload?person=1", content=body, headers=headers)
+    assert result.status_code == 413 and sum(written) <= net.MAX_APK
+    assert not web.app.state.uploading and db.take_job(conn) is None
 
 
 def test_fallback_upload_checks_disk_and_allows_one_request_per_person(web, conn, cfg):

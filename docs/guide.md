@@ -447,7 +447,7 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   Google Play, AppGallery (or its ID like `C102312137`), F-Droid, IzzyOnDroid, APKPure, RuStore (the source and
   package are taken from the address), a repository page on GitHub, codeberg.org or gitlab.com, a 4PDA attachment
   link (see "Personal 4PDA account") or a direct `https` link to an APK on a bank's or developer's site, "File" — an
-  upload of up to 1 GB. The server never follows a link into an internal network: the name is resolved before every
+  upload of up to 1 GiB. The server never follows a link into an internal network: the name is resolved before every
   request and after every redirect, and any non-global address (private, loopback, link-local, multicast) is refused
   before connecting. A source request is bounded by 5 minutes as a whole (redirects, headers, body), an APK download
   by 30 minutes.
@@ -544,8 +544,9 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   downloads fail.
 - **Apache.** In the archive's `<Directory>` — `AddType application/vnd.android.package-archive .apk` and
   `Content-Disposition: attachment` for `.apk` (with `application/zip` Chrome saves `.apk.zip`); for the upload
-  URLs of own and public shelves — `LimitRequestBody 1100000000`. Uploads go to `TMPDIR=/var/lib/appshelf/tmp`
-  (set in the `appshelf-web` unit), not to `/tmp`.
+  URLs of own and public shelves — `LimitRequestBody 1100000000`. AppShelf's fallback form accepts an APK up to
+  1 GiB and allows an extra 64 KiB for multipart fields and headers. The server returns HTTP 413 for larger requests.
+  The `appshelf-web` unit sets the temporary directory to `TMPDIR=/var/lib/appshelf/tmp`.
 
 Help and the "How to install" dialog ("?" on a card) cover Samsung Auto Blocker, Huawei Pure Mode and Play Protect. Google's developer verification
 expands gradually from 2027 on certified Android 7+ devices; timing depends on region and distribution channel.
