@@ -128,6 +128,19 @@ def test_check_yields_to_android_and_resumes_cursor_after_restart(ctx, cfg, conn
     assert conn.execute("SELECT status FROM jobs").fetchone()[0] == "done"
 
 
+def test_check_yields_after_wrap_before_retrying_an_id(ctx, conn, clock):
+    acct = owner(conn, clock)
+    ctx.tool.no_license.update({1, 2, 3})
+    progress = {}
+    with pytest.raises(removed.Interrupted):
+        removed.check(ctx.env, conn, acct, CATALOG, cursor=2, progress=progress.update,
+                      stop=lambda: progress["done"] == 2)
+    # Обошли 3 и 1. Уступили до запроса 2, поэтому его нельзя пропустить.
+    assert progress["cursor"] == 1
+    removed.check(ctx.env, conn, acct, CATALOG, cursor=progress["cursor"])
+    assert [call[1] for call in ctx.tool.calls if call[0] == "latest_version_id"] == [3, 1, 2]
+
+
 def test_worker_runs_check_job(ctx, cfg, conn, clock, monkeypatch):
     monkeypatch.setattr(removed, "load", lambda: CATALOG[:1])
     owner(conn, clock)

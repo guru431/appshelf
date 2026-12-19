@@ -373,6 +373,39 @@ def test_build_refuses_host_without_machine_id():
     assert docker.index("[ ! -s /etc/machine-id ]") < docker.index("-v /etc/machine-id:/etc/machine-id:ro")
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+@pytest.mark.parametrize("enabled,active", [(0, 0), (1, 1), (1, 0), (0, 1)])
+def test_backup_timer_rollback_restores_enablement_and_activity(enabled, active):
+    text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    functions = [re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", text).group()
+                 for name in ("configure_backup", "restore_release")]
+    script = r"""
+enabled=$1 active=$2 units_pending=0 backup_timer_pending=0 ENV_FILE=mock
+restore_previous() { :; }
+env_value() { if [ "$1" = APPSHELF_BACKUP_DIR ] && [ "$enabled" = 0 ]; then echo /backup; fi; }
+systemctl() {
+  case "$1" in
+    is-enabled) [ "$enabled" = 1 ]; return;;
+    is-active) [ "$active" = 1 ]; return;;
+    enable) enabled=1;;
+    disable) enabled=0;;
+    start) active=1;;
+    stop) active=0;;
+  esac
+  # --now частично применился и вернул ошибку.
+  if [[ "$*" == *--now* ]]; then active=$enabled; return 1; fi
+}
+""" + "\n".join(functions) + """
+if configure_backup; then exit 2; fi
+restore_release
+echo "$enabled $active"
+"""
+    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script, "test", str(enabled), str(active)],
+                            text=True, capture_output=True, timeout=5, check=True)
+    assert result.stdout.strip() == f"{enabled} {active}"
+
+
 def test_backup_timer_installed_and_enabled_only_with_backup_dir():
     install = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     service = (DEPLOY / "appshelf-backup.service").read_text(encoding="utf-8")

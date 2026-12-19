@@ -58,6 +58,11 @@ def test_account_disabled_gets_own_code(tmp_path):
     assert e.value.error == "account_disabled"
 
 
+def test_last_json_ignores_trailing_diagnostics():
+    assert ipatool._last_json('{"old": true}\n[{"id": 1}]\n[debug] done\n{broken') == [{"id": 1}]
+    assert ipatool._last_json("[debug] done\n{broken") is None
+
+
 def test_failure_without_json_reports_exit_code(tmp_path):
     tool = make_tool(tmp_path, {"download": {"code": 2}})
     with pytest.raises(IpatoolError) as e:

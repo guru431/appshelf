@@ -135,7 +135,7 @@ def _last_json(out: str):
             try:
                 return json.loads(line)
             except ValueError:
-                return None
+                continue
     return None
 
 
