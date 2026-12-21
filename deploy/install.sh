@@ -37,7 +37,7 @@ fi
 # Сверка и с fstab: пока шара не смонтирована, mountpoint неверную настройку не видит.
 check_archive_mounts() {
   local env_file="$1" fstab="$2" var dir
-  for var in APPSHELF_PUB APPSHELF_BACKUP_DIR; do
+  for var in APPSHELF_PUB APPSHELF_BACKUP_DIR APPSHELF_BACKUP_AGE_DIR; do
     dir="$(env_value "$var" "$env_file")"
     if [[ "$dir" =~ [^[:space:]] ]] && { mountpoint -q "$dir" || [[ $'\n'$fstab$'\n' == *$'\n'"${dir%/}"$'\n'* ]]; }; then
       echo "ОШИБКА: $var=$dir — сама точка монтирования; нужен подкаталог внутри шары (docs/guide.ru.md, «Что и где»)" >&2
@@ -203,7 +203,8 @@ configure_backup() {
   if systemctl is-enabled --quiet appshelf-backup.timer; then backup_enabled=1; fi
   if systemctl is-active --quiet appshelf-backup.timer; then backup_action=start; fi
   backup_timer_pending=1
-  if [[ "$(env_value APPSHELF_BACKUP_DIR "$ENV_FILE")" =~ [^[:space:]] ]]; then
+  if [[ "$(env_value APPSHELF_BACKUP_DIR "$ENV_FILE")" =~ [^[:space:]] ||
+        "$(env_value APPSHELF_BACKUP_AGE_DIR "$ENV_FILE")" =~ [^[:space:]] ]]; then
     systemctl enable --quiet --now appshelf-backup.timer
   elif [ "$backup_enabled" = 1 ] || [ "$backup_action" = start ]; then
     systemctl disable --quiet --now appshelf-backup.timer

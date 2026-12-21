@@ -135,6 +135,7 @@ def test_install_refuses_mount_point_as_archive_or_backup_dir(tmp_path):
         (["APPSHELF_PUB=/mnt/share/appshelf"], "", ""),
         (["APPSHELF_BACKUP_DIR=/mnt/mounted"], "/mnt/mounted", "APPSHELF_BACKUP_DIR"),
         (['APPSHELF_BACKUP_DIR="/mnt/backup"'], "", "APPSHELF_BACKUP_DIR"),
+        (["APPSHELF_BACKUP_AGE_DIR=/mnt/backup"], "", "APPSHELF_BACKUP_AGE_DIR"),
         (["APPSHELF_PUB=/mnt/share/appshelf", "APPSHELF_BACKUP_DIR=/mnt/backup/appshelf"], "", ""),
         ([], "", ""),
     ]

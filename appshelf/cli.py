@@ -18,6 +18,8 @@ from .android import db as android_db, fetch as android_fetch, fourpda, net, pla
 from .android.sources import Sources
 from .config import from_env
 
+DEFAULT_BACKUP_KEEP = 2
+
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="appshelf")
@@ -57,10 +59,19 @@ def main(argv=None) -> int:
     how.add_argument("--out", type=Path, help="новый или пустой каталог")
     how.add_argument("--daily", action="store_true", help="appshelf-<дата>.db в APPSHELF_BACKUP_DIR "
                                                           "(appshelf-backup.timer)")
-    bak.add_argument("--keep", type=int, default=14, help="сколько ночных снимков хранить (по умолчанию 14)")
+    bak.add_argument("--keep", type=int,
+                     help=f"сколько ночных снимков хранить (APPSHELF_BACKUP_KEEP или {DEFAULT_BACKUP_KEEP})")
     args = p.parse_args(argv)
-    if args.cmd == "backup" and args.keep < 1:
-        p.error("--keep — от 1")
+    if args.cmd == "backup":
+        if args.keep is not None and args.keep < 1:
+            p.error("--keep — от 1")
+        if args.daily and args.keep is None:
+            try:
+                args.keep = int(os.environ.get("APPSHELF_BACKUP_KEEP") or DEFAULT_BACKUP_KEEP)
+            except ValueError:
+                p.error("APPSHELF_BACKUP_KEEP — целое число от 1")
+            if args.keep < 1:
+                p.error("APPSHELF_BACKUP_KEEP — целое число от 1")
     if args.cmd == "rotate-token":
         if args.android and not (args.email or args.user_id):
             p.error("--android — только с --email или --user-id")
@@ -211,14 +222,21 @@ def backup(cfg, out: Path) -> int:
 def daily(cfg, keep: int) -> int:
     """Ночной снимок (appshelf-backup.timer). Сбой — код 2 и строка в журнале службы; удачный — ещё отметка
     status/backup.stamp для мониторинга (как nightly.stamp)."""
-    if cfg.backup_dir is None:
-        print("не задан APPSHELF_BACKUP_DIR в appshelf.env — каталог ночных снимков", file=sys.stderr)
+    encrypted_dir = os.environ.get("APPSHELF_BACKUP_AGE_DIR")
+    recipients = os.environ.get("APPSHELF_BACKUP_AGE_RECIPIENTS")
+    if encrypted_dir and not recipients:
+        print("для APPSHELF_BACKUP_AGE_DIR требуется APPSHELF_BACKUP_AGE_RECIPIENTS", file=sys.stderr)
+        return 2
+    dest = Path(encrypted_dir) if encrypted_dir else cfg.backup_dir
+    if dest is None:
+        print("не задан APPSHELF_BACKUP_DIR или APPSHELF_BACKUP_AGE_DIR в appshelf.env", file=sys.stderr)
         return 2
     try:
-        integrity.outside_archive(cfg, cfg.backup_dir)
+        integrity.outside_archive(cfg, dest)
         with jobs.hold(cfg.locks_dir / "backup.lock"):
             now = jobs.now_iso()
-            dst = integrity.daily_backup(cfg.db, cfg.backup_dir, cfg.tmp_dir / "backup", now[:10], keep)
+            dst = integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", now[:10], keep,
+                                         recipients=Path(recipients) if recipients else None)
             if not dst.is_file():
                 raise integrity.BackupError("опубликованный снимок не найден")
             cfg.status_dir.mkdir(parents=True, exist_ok=True)

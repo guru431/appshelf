@@ -5,6 +5,7 @@ import plistlib
 import shutil
 import sqlite3
 import stat
+import subprocess
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -241,10 +242,14 @@ def test_backup_refuses_non_empty_dir(monkeypatch, tmp_path, clock, capsys):
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["old.db"]
 
 
-def test_daily_backup_keeps_last_snapshots(monkeypatch, tmp_path, clock, capsys):
-    # appshelf-backup.timer: снимок за день — в APPSHELF_BACKUP_DIR, старше keep последних — прочь
+@pytest.mark.parametrize(("setting", "args", "count"), [(None, [], 2), ("1", [], 1), ("1", ["--keep", "2"], 2)])
+def test_daily_backup_keeps_last_snapshots(monkeypatch, tmp_path, clock, capsys, setting, args, count):
     dest = tmp_path / "share" / "backup"
     monkeypatch.setenv("APPSHELF_BACKUP_DIR", str(dest))
+    if setting is None:
+        monkeypatch.delenv("APPSHELF_BACKUP_KEEP", raising=False)
+    else:
+        monkeypatch.setenv("APPSHELF_BACKUP_KEEP", setting)
     cfg = cli_env(monkeypatch, tmp_path)
     cli_shelf(cfg, clock, tmp_path)
     assert cli.main(["backup", "--daily"]) == 2                     # каталога нет: шара не смонтирована?
@@ -252,11 +257,17 @@ def test_daily_backup_keeps_last_snapshots(monkeypatch, tmp_path, clock, capsys)
     assert not (cfg.status_dir / integrity.STAMP).exists()            # сбой — отметки для мониторинга нет
     dest.mkdir(parents=True)
     (dest / "notes.txt").write_text("чужой файл", encoding="utf-8")
-    for day in ("2026-10-19", "2026-10-20", "2026-10-21"):
+    release = dest / "pre-release"
+    release.mkdir()
+    (release / "appshelf.db").write_bytes(b"release snapshot")
+    days = ("2026-10-19", "2026-10-20", "2026-10-21")
+    for day in days:
         monkeypatch.setattr(jobs, "now_iso", lambda day=day: f"{day}T02:30:00+00:00")
-        assert cli.main(["backup", "--daily", "--keep", "2"]) == 0
+        assert cli.main(["backup", "--daily", *args]) == 0
     assert (cfg.status_dir / integrity.STAMP).read_text(encoding="utf-8") == "2026-10-21T02:30:00+00:00\n"
-    assert sorted(p.name for p in dest.iterdir()) == ["appshelf-2026-10-20.db", "appshelf-2026-10-21.db", "notes.txt"]
+    assert sorted(p.name for p in dest.iterdir()) == [*(f"appshelf-{day}.db" for day in days[-count:]),
+                                                     "notes.txt", "pre-release"]
+    assert (release / "appshelf.db").read_bytes() == b"release snapshot"
     assert dump(dest / "appshelf-2026-10-21.db") == dump(cfg.db)
     assert not (cfg.tmp_dir / "backup").exists()                       # локальный черновик убран
     if os.name == "posix":
@@ -271,15 +282,58 @@ def test_daily_backup_preserves_verified_snapshot_on_corruption_and_reversed_clo
     digest = hashlib.sha256(before.read_bytes()).digest()
     with pytest.raises(integrity.BackupError, match="поздней датой"):
         integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", "2026-10-20", 1)
-    monkeypatch.setattr(shutil, "copyfile", lambda source, target: target.write_bytes(b"broken"))
+    monkeypatch.setattr(shutil, "copyfileobj", lambda source, target: target.write(b"broken"))
     with pytest.raises(integrity.BackupError, match="не совпала"):
         integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", "2026-10-22", 1)
     assert list(dest.iterdir()) == [before]
     assert hashlib.sha256(before.read_bytes()).digest() == digest
 
 
+def test_encrypted_daily_backup_rotates_only_ciphertext_after_success(monkeypatch, tmp_path, clock, capsys):
+    cfg = cli_env(monkeypatch, tmp_path)
+    cli_shelf(cfg, clock, tmp_path)
+    dest = tmp_path / "backup"
+    dest.mkdir()
+    legacy = dest / "appshelf-2026-10-19.db"
+    legacy.write_bytes(b"legacy snapshot")
+    previous = dest / "appshelf-2026-10-20.db.age"
+    previous.write_bytes(b"previous encrypted snapshot")
+    recipients = tmp_path / "recipients.txt"
+    monkeypatch.delenv("APPSHELF_BACKUP_DIR", raising=False)
+    monkeypatch.setenv("APPSHELF_BACKUP_AGE_DIR", str(dest))
+    monkeypatch.setenv("APPSHELF_BACKUP_KEEP", "1")
+    monkeypatch.delenv("APPSHELF_BACKUP_AGE_RECIPIENTS", raising=False)
+    monkeypatch.setattr(jobs, "now_iso", lambda: "2026-10-21T02:30:00+00:00")
+    assert cli.main(["backup", "--daily"]) == 2
+    assert "APPSHELF_BACKUP_AGE_RECIPIENTS" in capsys.readouterr().err
+    assert set(dest.iterdir()) == {legacy, previous}
+    monkeypatch.setenv("APPSHELF_BACKUP_AGE_RECIPIENTS", str(recipients))
+
+    def encrypt(args, *, stdin, stdout, **kwargs):
+        assert args == ["age", "--encrypt", "--recipients-file", str(recipients)]
+        assert stdin.read(16) == b"SQLite format 3\x00"
+        stdout.write(b"new encrypted snapshot")
+        if not recipients.exists():
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "run", encrypt)
+    assert cli.main(["backup", "--daily"]) == 2
+    assert "через age" in capsys.readouterr().err
+    assert set(dest.iterdir()) == {legacy, previous}
+    assert not (cfg.status_dir / integrity.STAMP).exists()
+    assert not (cfg.tmp_dir / "backup").exists()
+
+    recipients.write_text("public recipients", encoding="utf-8")
+    assert cli.main(["backup", "--daily"]) == 0
+    latest = dest / "appshelf-2026-10-21.db.age"
+    assert set(dest.iterdir()) == {legacy, latest}
+    assert latest.read_bytes() == b"new encrypted snapshot"
+    assert (cfg.status_dir / integrity.STAMP).is_file()
+
+
 def test_daily_backup_needs_backup_dir_setting(monkeypatch, tmp_path, clock, capsys):
     monkeypatch.delenv("APPSHELF_BACKUP_DIR", raising=False)
+    monkeypatch.delenv("APPSHELF_BACKUP_KEEP", raising=False)
     cfg = cli_env(monkeypatch, tmp_path)
     cli_shelf(cfg, clock, tmp_path)
     assert cli.main(["backup", "--daily"]) == 2
@@ -289,6 +343,10 @@ def test_daily_backup_needs_backup_dir_setting(monkeypatch, tmp_path, clock, cap
     with pytest.raises(SystemExit):
         cli.main(["backup", "--daily", "--keep", "0"])
     assert "--keep — от 1" in capsys.readouterr().err
+    monkeypatch.setenv("APPSHELF_BACKUP_KEEP", "invalid")
+    with pytest.raises(SystemExit):
+        cli.main(["backup", "--daily"])
+    assert "APPSHELF_BACKUP_KEEP" in capsys.readouterr().err
 
 
 def test_daily_backup_after_code_rollback(monkeypatch, tmp_path, clock, capsys):
@@ -478,13 +536,13 @@ def test_simultaneous_daily_backups_share_lock_and_write_valid_snapshot(monkeypa
     first, second, release = Event(), Event(), Event()
     original = integrity.daily_backup
 
-    def pause(*args):
+    def pause(*args, **kwargs):
         if first.is_set():
             second.set()
         else:
             first.set()
             assert release.wait(2)
-        return original(*args)
+        return original(*args, **kwargs)
     monkeypatch.setattr(integrity, "daily_backup", pause)
     with ThreadPoolExecutor(max_workers=2) as pool:
         a = pool.submit(cli.main, ["backup", "--daily"])

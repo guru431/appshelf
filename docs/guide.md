@@ -751,27 +751,34 @@ once per episode.
   result and in mail): a trigger "not updated for more than 30 h" means the check did not run at all. The threshold
   is a day plus the service's `TimeoutStartSec=4h` and a margin: the check writes the stamp at the end, so with a
   lower threshold a long run would raise a false alarm.
-- `status/backup.stamp` — after a successful nightly database snapshot (when `APPSHELF_BACKUP_DIR` is set): a
+- `status/backup.stamp` — after a successful nightly database snapshot (when a backup directory is set): a
   trigger on age over 26 h means no snapshot was taken; there is no other signal of an `appshelf-backup` failure.
 
 `status/` is `0711`: monitoring sees a file's modification time by name without listing the directory.
 
 ## Backups
 
-Nightly database snapshot — `appshelf-backup.timer` (05:30, independently of the nightly check): `appshelf backup --daily` puts
-`appshelf-<date>.db` into `APPSHELF_BACKUP_DIR` and keeps the last 14. The directory should not be on the server's
-disk (for example, on the share next to the archive) and is created once in advance as `appshelf` — as a
-subdirectory inside the share, not the mount point itself (with the share gone, snapshots would land on the local
-disk; `install.sh` refuses that, for `APPSHELF_PUB` too, checking fstab as well — so a wrong setting does not pass
-while the share is unmounted); without an
-`APPSHELF_BACKUP_DIR` line in `appshelf.env`, `install.sh` does not enable the timer. The snapshot is made locally,
-passes `PRAGMA quick_check` (a damaged one never rotates older ones away) and lands in the directory as a finished
-file; a successful nightly one writes `status/backup.stamp` (see "Monitoring"). A snapshot directory inside the
-archive is refused: Apache serves the archive under `/d/`, and a snapshot holds every shelf token. A snapshot is
-taken from a database of any schema version, including one newer than the code after a rollback. File permissions
-on a share are set by the mount: the snapshot is open to the same users as the archive (Apple ID addresses and names
-are in the IPAs themselves too). If the nightly check is still running, the snapshot contains changes committed
-by the time it starts.
+`appshelf-backup.timer` runs at 05:30. It saves `appshelf-<date>.db` under `APPSHELF_BACKUP_DIR` and keeps the two
+latest nightly snapshots by default. Set `APPSHELF_BACKUP_KEEP=1` when keeping a pre-release copy alongside the
+nightly snapshot. `appshelf backup --daily --keep N` overrides the configured limit for that run.
+
+Create the directory in advance on separate storage, outside the served application archive. Give `appshelf`
+write access and restrict access to recovery operators. On a share use a subdirectory of the mount. The installer
+rejects the mount point itself and leaves the timer disabled when both backup directory settings are unset. The snapshot is
+created locally with the SQLite backup API and checked with `PRAGMA quick_check`. Successful publication and
+rotation update `status/backup.stamp`. Snapshots can be taken after a code rollback from a newer database schema.
+
+Install `age` and set `APPSHELF_BACKUP_AGE_DIR` and `APPSHELF_BACKUP_AGE_RECIPIENTS` to the destination directory
+and a file containing public recipients. Leave `APPSHELF_BACKUP_DIR` empty so versions predating encryption
+cannot publish an unencrypted snapshot on rollback. The service publishes only `.db.age` files in this mode
+and rotates that format independently. Keep the recovery identities outside the server and the share. Verify
+that an operator can decrypt a published snapshot locally before retiring the previous copies.
+
+Keep the pre-release copy at a single path in the same protected backup directory. Prepare its replacement
+separately and replace the previous copy after restoring and verifying the replacement. When using `age`, apply
+the same protection to the pre-release copy. For a recovery drill, restore both snapshots into an isolated local
+directory, run SQLite `PRAGMA integrity_check` on each, and run `appshelf check --db` with the corresponding code
+version and archive. Retire historical snapshots only after validating the new backup location and both copies.
 
 A file restore set is a database snapshot and an IPA/APK archive copy. Checking that pair confirms file consistency.
 Sign-ins and automatic updates need a separate check.

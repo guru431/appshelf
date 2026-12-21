@@ -15,6 +15,7 @@ import plistlib
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing, suppress
@@ -417,31 +418,48 @@ def backup(db: Path, out: Path) -> Path:
     return dst
 
 
-def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int) -> Path:
+def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int, *, recipients: Path | None = None) -> Path:
     """Ночной снимок (appshelf-backup.timer): dest/appshelf-<день>.db, хранятся keep последних, чужие файлы dest не
     трогаются. Снимок — локально в work, на шару — готовой копией: SQLite на CIFS пишет ненадёжно. dest должен уже
-    быть: при несмонтированной шаре его нет, и снимок не ляжет на локальный диск под пустой точкой монтирования."""
+    быть: при несмонтированной шаре его нет, и снимок не ляжет на локальный диск под пустой точкой монтирования.
+    С recipients на шару попадают только файлы .db.age, ротация затрагивает только этот формат."""
     if not dest.is_dir():
         raise BackupError(f"нет каталога {dest} — смонтирована ли шара? Каталог создаётся один раз, при установке")
-    final = dest / f"appshelf-{day}.db"
-    existing = sorted(p for p in dest.iterdir() if DAILY_RE.fullmatch(p.name))
+    suffix = ".age" if recipients is not None else ""
+    final = dest / f"appshelf-{day}.db{suffix}"
+    existing = sorted(p for p in dest.iterdir()
+                      if p.name.endswith(suffix) and DAILY_RE.fullmatch(p.name.removesuffix(suffix)))
+    if any(p.is_symlink() or not p.is_file() for p in existing):
+        raise BackupError("имя ночного снимка занято ссылкой или файлом неподдерживаемого типа")
     if existing and existing[-1].name > final.name:
         raise BackupError("в каталоге уже есть снимок с более поздней датой — проверьте часы")
-    tmp = dest / f".{final.name}.tmp"
+    tmp = None
     shutil.rmtree(work, ignore_errors=True)
     try:
         snapshot = backup(db, work)
-        shutil.copyfile(snapshot, tmp)
+        if recipients is not None:
+            encrypted = snapshot.with_suffix(".db.age")
+            try:
+                with snapshot.open("rb") as plain, encrypted.open("xb") as sealed:
+                    subprocess.run(["age", "--encrypt", "--recipients-file", str(recipients)],
+                                   stdin=plain, stdout=sealed, stderr=subprocess.DEVNULL, check=True, timeout=120)
+            except (OSError, subprocess.SubprocessError) as e:
+                raise BackupError("не удалось зашифровать ночной снимок через age") from e
+            snapshot = encrypted
+        with tempfile.NamedTemporaryFile(dir=dest, prefix=f".{final.name}.", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            with snapshot.open("rb") as src:
+                shutil.copyfileobj(src, f)
         if tmp.stat().st_size != snapshot.stat().st_size or ipa.sha256(tmp) != ipa.sha256(snapshot):
             raise BackupError("копия снимка базы не совпала с проверенным файлом")
         with suppress(OSError):  # на шаре с noperm права задаёт монтирование
             tmp.chmod(0o600)
         os.replace(tmp, final)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+        tmp = None
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     for old in sorted({*existing, final})[:-keep]:
         old.unlink()
     return final
