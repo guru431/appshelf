@@ -138,3 +138,7 @@ A single Uvicorn process serves the panel and runs the download worker. A dedica
 ## License
 
 [MIT](LICENSE)
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
