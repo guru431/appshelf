@@ -125,6 +125,7 @@ def test_failed_swap_puts_previous_code_back():
     assert text.index("restore_release ||", text.index("on_exit()")) < text.index("reinstall_package ||")
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
 def test_install_refuses_mount_point_as_archive_or_backup_dir(tmp_path):
     # Один интерпретатор Git Bash проверяет все варианты, включая ещё не смонтированные шары из fstab.

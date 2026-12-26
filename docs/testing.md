@@ -26,7 +26,7 @@
 ```
 
 - Для браузерных наборов нужен установленный Chrome или Chromium. При необходимости задай `APPSHELF_FOURPDA_BROWSER`. Для [снимков интерфейса](screenshots/README.md#повторить-съёмку) используй [capture_screenshots.py](../tools/capture_screenshots.py). Источник иконки — [web/pwa.py](../appshelf/web/pwa.py).
-- Для отдельной JDK добавь её `bin` в `PATH` только текущего процесса. Для apksigner вне `PATH` передай проверке среды `--apksigner <путь к apksigner.jar>` и задай для pytest `APPSHELF_APKSIGNER` с тем же путём. Сверяй результаты с [описанием подписанных фикстур](../tests/data/apk-signatures/README.md).
+- Для отдельной JDK добавь её `bin` в `PATH` текущего процесса. Для apksigner вне `PATH` задай абсолютный путь к `apksigner.jar` или программе в `APPSHELF_APKSIGNER`. Проверка среды и pytest читают [локальный `.env`](../.env.example). Переменная процесса имеет приоритет, а `--apksigner` переопределяет путь для одного запуска проверки среды. Сверяй результаты с [описанием подписанных фикстур](../tests/data/apk-signatures/README.md).
 - При изменении разбора сверяй формат обезличенных ответов с README нужного источника — [Play](../tests/data/play/README.md), [AppGallery](../tests/data/appgallery/README.md), [F-Droid](../tests/data/fdroid/README.md), [APKPure](../tests/data/apkpure/README.md), [Codeberg](../tests/data/codeberg/README.md), [GitLab](../tests/data/gitlab/README.md).
 
 ## Внешние сервисы

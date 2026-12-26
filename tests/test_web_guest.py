@@ -16,6 +16,11 @@ URL = "https://bank.example/app.apk"
 PIN = "482913"
 
 
+def publish_link_apk(web, conn, shelf, path):
+    fetch.store_apk(web.app.state.w.env, conn, shelf, path, source="link", source_ref=URL,
+                    expected_package=None, expected_signer="", name_hint="", icon=None)
+
+
 def test_forget_guest_access_on_one_browser_and_skip_catalog_for_pin(anon, web, shelf, monkeypatch):
     second = web.new_browser()
     enter(anon, PIN)
@@ -75,9 +80,8 @@ def test_version_links_and_qr_select_exact_build_within_shelf(web, anon, cfg, co
     assert web.client.approve(f"/android/public/apps/{PKG}/versions/{old['id']}/pin", page=web.client.get("/android/public").text,
                            follow_redirects=False).status_code == 303
     for code in (2, 3):
-        web.sources.apks[URL] = make_apk(tmp_path / f"v{code}.apk", version_code=code, version_name=f"{code}.0")
-        web.client.post("/android/public/add/link", data={"url": URL})
-        fetch.run_job(web.app.state.w.env, conn, db.take_job(conn))
+        path = make_apk(tmp_path / f"v{code}.apk", version_code=code, version_name=f"{code}.0")
+        publish_link_apk(web, conn, shelf, path)
     link = fetch.app_url(cfg, shelf, PKG)
     selected = f"{link}?version={old['id']}"
     response = anon.get(f"{link}/qr.png?version={old['id']}")
@@ -89,12 +93,10 @@ def test_version_links_and_qr_select_exact_build_within_shelf(web, anon, cfg, co
     assert anon.get(link, follow_redirects=False).headers["location"].endswith(f"/{PKG}-3.0.apk")
 
     # A version ID from another shelf or a pending signature never grants access.
-    web.client.post("/android/add/link", data={"url": URL})
-    fetch.run_job(web.app.state.w.env, conn, db.take_job(conn))
-    foreign = db.current_version(conn, db.shelf_for_user(conn, 1).id, PKG)
-    web.sources.apks[URL] = make_apk(tmp_path / "pending.apk", version_code=4, cert=b"CERT-B")
-    web.client.post("/android/public/add/link", data={"url": URL})
-    fetch.run_job(web.app.state.w.env, conn, db.take_job(conn))
+    personal = db.ensure_shelf(conn, 1, clock.iso())
+    publish_link_apk(web, conn, personal, make_apk(tmp_path / "personal.apk"))
+    foreign = db.current_version(conn, personal.id, PKG)
+    publish_link_apk(web, conn, shelf, make_apk(tmp_path / "pending.apk", version_code=4, cert=b"CERT-B"))
     pending = db.list_apps(conn, shelf.id)[0].pending
     for vid in (foreign["id"], pending["id"], -1, 999999, 1 << 100):
         for suffix in ("", "/qr.png"):
@@ -102,9 +104,7 @@ def test_version_links_and_qr_select_exact_build_within_shelf(web, anon, cfg, co
     other = fetch.app_url(cfg, shelf, "ru.other")
     assert anon.get(f"{other}?version={old['id']}", follow_redirects=False).status_code == 404
     web.client.approve(f"/android/public/apps/{PKG}/versions/{old['id']}/unpin", page=web.client.get("/android/public").text)
-    web.sources.apks[URL] = make_apk(tmp_path / "v5.apk", version_code=5)
-    web.client.post("/android/public/add/link", data={"url": URL})
-    fetch.run_job(web.app.state.w.env, conn, db.take_job(conn))
+    publish_link_apk(web, conn, shelf, make_apk(tmp_path / "v5.apk", version_code=5))
     assert anon.get(selected, follow_redirects=False).status_code == 404
     assert anon.get(f"{link}/qr.png?version={old['id']}").status_code == 404
     assert anon.get(link, follow_redirects=False).status_code == 302
@@ -124,13 +124,11 @@ def fewer_for_all(monkeypatch):
 
 
 @pytest.fixture
-def shelf(web, conn, tmp_path):
-    """Владелец положил приложение на публичную полку и задал PIN."""
-    web.sources.apks[URL] = make_apk(tmp_path / "a.apk", label="Банк")
-    web.client.post("/android/public/add/link", data={"url": URL, "name": ""})
-    fetch.run_job(web.app.state.w.env, conn, db.take_job(conn))
-    web.client.post("/android/public/pin", data={"pin": PIN})
-    return db.public_shelf(conn)
+def shelf(web, conn, tmp_path, clock):
+    public = db.ensure_public_shelf(conn, clock.iso())
+    publish_link_apk(web, conn, public, make_apk(tmp_path / "a.apk", label="Банк"))
+    pin.set_pin(conn, PIN, clock.iso())
+    return public
 
 
 @pytest.fixture
@@ -219,7 +217,8 @@ def test_not_configured_without_pin(web, anon, conn, clock):
     assert "не настроена" in web.client.get("/p").text                          # и вошедшему участнику
 
 
-def test_wrong_pin_counts_and_blocks_address(shelf, anon, conn):
+def test_wrong_pin_counts_and_blocks_address(shelf, anon, monkeypatch):
+    monkeypatch.setattr(pin, "IP_LIMIT", 3)  # test_android_pin проверяет штатный предел в 20 попыток
     r = enter(anon, "000000")
     assert r.status_code == 401 and "Неверный PIN" in r.text and f"осталось попыток: {pin.IP_LIMIT - 1}" in r.text
     assert 'name="pin"' in r.text

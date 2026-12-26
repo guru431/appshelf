@@ -64,8 +64,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apksigner", type=Path, help="path to apksigner.jar or the apksigner executable")
     args = parser.parse_args(argv)
+    from test_live import available_file, deploy_env
+
+    env = deploy_env()
     if args.apksigner:
         os.environ["APPSHELF_APKSIGNER"] = str(args.apksigner.resolve())
+    elif executable := env.get("APPSHELF_APKSIGNER"):
+        os.environ["APPSHELF_APKSIGNER"] = executable
     from appshelf.apk import verifier_command
 
     failed = False
@@ -87,15 +92,13 @@ def main(argv=None):
             print(f"{label} — {error}")
         else:
             print(f"{label} — OK")
-    from test_live import available_file, deploy_env
-    env = deploy_env()
     for key in ("APPSHELF_SSH_KEY", "APPSHELF_BUILD_SSH_KEY", "APPSHELF_SOURCES_CA"):
         if env.get(key):
             available = available_file(env[key]) is not None
             print(f"{key} — {'OK' if available else 'file unavailable'}")
             failed |= not available
     if args.apksigner:
-        print(f"APPSHELF_APKSIGNER={args.apksigner.resolve()} (set for the pytest command as well)")
+        print(f"APPSHELF_APKSIGNER={args.apksigner.resolve()} (set in .env or in the pytest environment)")
     return int(failed)
 
 

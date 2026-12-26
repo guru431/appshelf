@@ -1,7 +1,8 @@
 """Actual AOSP verifier contract, separate from synthetic pipeline fixtures.
 
-Run with APPSHELF_APKSIGNER pointing to the SDK apksigner.jar (or apksigner on PATH).
+Set APPSHELF_APKSIGNER in the environment or local .env, or install apksigner on PATH.
 """
+
 import shutil
 import struct
 import zipfile
@@ -12,6 +13,15 @@ import pytest
 
 from appshelf import apk
 from appshelf.android import db, fetch
+from test_live import deploy_env
+
+
+@pytest.fixture(scope="module", autouse=True)
+def configured_apksigner():
+    with pytest.MonkeyPatch.context() as patch:
+        if executable := deploy_env().get("APPSHELF_APKSIGNER"):
+            patch.setenv("APPSHELF_APKSIGNER", executable)
+        yield
 
 
 @pytest.mark.integration
