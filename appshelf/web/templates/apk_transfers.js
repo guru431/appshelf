@@ -104,12 +104,12 @@
   }
   function abort(key) { if (controllers.has(key)) controllers.get(key).forEach(function (control) { control.abort(); }); }
   async function execute(key, supplied) {
-    var token = random(), accepted = false;
+    var token = random();
     var record = await edit(key, function (r) {
-      if (!r || ['paused', 'done', 'error'].includes(r.state) || r.leaseUntil > Date.now()) return r;
-      accepted = true; r.lease = token; r.leaseUntil = Date.now() + 20000; return r;
+      if (!r || ['paused', 'done', 'error'].includes(r.state) || r.leaseUntil > Date.now()) return;
+      r.lease = token; r.leaseUntil = Date.now() + 20000; return r;
     });
-    if (!accepted) return;
+    if (!record) return;
     var heartbeat = setInterval(function () {
       edit(key, function (r) { if (r && r.lease === token) r.leaseUntil = Date.now() + 20000; return r; }).catch(function () {});
     }, 5000);
@@ -198,7 +198,8 @@
   function run(key, file) {
     if (running.has(key)) return running.get(key).then(async function () {
       var record = await read(key);
-      if (record && record.state === 'uploading') return run(key, file);
+      // Быстрое «Продолжить» ждёт завершения своей задачи. Чужую аренду перепроверит restore().
+      if (record && record.state === 'uploading' && !(record.leaseUntil > Date.now())) return run(key, file);
     });
     var task = execute(key, file).finally(function () { running.delete(key); });
     running.set(key, task); return task;

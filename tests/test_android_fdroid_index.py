@@ -82,6 +82,8 @@ def test_catalog_rejects_bad_index_and_does_not_use_partial_cache(monkeypatch):
         if raw == b"not zip":
             with pytest.raises(net.SourceError, match="формате"):
                 index.parse(raw)
+            with pytest.raises(net.SourceError):
+                index.index_timestamp(raw)
         else:
             assert index.parse(raw)[PKG].builds == ()
     monkeypatch.setattr(index, "MAX_INDEX", 10)
@@ -235,6 +237,58 @@ def test_failed_refresh_is_not_repeated_until_retry(tmp_path, monkeypatch):
     assert cat.info(PKG)[1].code == 2 and len(http.calls) == 2
 
 
+@pytest.mark.parametrize("source", ["fdroid", "fdroid_archive", "izzy"])
+def test_search_deadline_follows_catalog_redirects_without_changing_shared_http(source, clock):
+    from test_android_net import Resp, Server, fake_resolve
+
+    server = Server(Resp(302, {"Location": "/mirror.jar"}), Resp(200, body=catalog([build(1, "one")])))
+    connections = []
+
+    def connect(host, ip, port, ctx, timeout):
+        conn = server(host, ip, port, ctx, timeout)
+        connections.append((timeout, conn))
+        if len(connections) == 1:
+            clock.advance(87)
+        return conn
+
+    http = net.Http(resolve=fake_resolve("8.8.8.8"), connect=connect, clock=clock.monotonic)
+    src = sources.Sources(http, pause=0, clock=clock.monotonic)
+    deadline = clock.t + 90
+    updates = list(src.search_events("telegram", only=source))
+    assert any(event.result and event.result.options for event in updates)
+    assert [(timeout, conn.deadline[0]) for timeout, conn in connections] == [(10, deadline), (3, deadline)]
+    assert http.timeout == 60
+    list(src.search_events("telegram", only=source))
+    assert len(connections) == 2  # кэш общий с другими запросами
+
+
+def test_search_can_time_out_waiting_for_background_refresh():
+    from concurrent.futures import ThreadPoolExecutor
+
+    cat = index.Catalog(FakeHttp(), archive=True)
+    with ThreadPoolExecutor(1) as pool, cat._lock:
+        waiting = pool.submit(cat.search, "telegram", lambda: 0.0)
+        with pytest.raises(index.SearchTimeout):
+            waiting.result(timeout=1)
+
+
+def test_search_limits_signature_check_without_caching_its_timeout(monkeypatch, clock):
+    http = FakeHttp(raw={ARCHIVE + "entry.jar": (200, {}, catalog([build(2, "new")]))})
+    cat = index.Catalog(http, archive=True, clock=clock.monotonic)
+    timeouts = []
+
+    def verify(raw, signer, *, timeout=25):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            clock.advance(timeout)
+            raise net.SourceError("verification timeout")
+
+    monkeypatch.setattr(index, "verify", verify)
+    with pytest.raises(index.SearchTimeout):
+        cat.search("telegram", lambda: 2.0)
+    assert cat.info(PKG)[1].code == 2 and timeouts == [2, 25]
+
+
 def test_spent_search_budget_is_not_remembered_as_catalog_failure(tmp_path):
     """Поиск исчерпал свой срок до каталога: следующий вызов без этого срока обновляет каталог, а не получает отказ."""
     http = FakeHttp(raw={ARCHIVE + "entry.jar": (200, {}, catalog([build(2, "new")]))})
@@ -331,12 +385,14 @@ def test_refresh_parses_catalog_json_once(monkeypatch):
     assert cat.info(PKG)[1].code == 2 and len(calls) == 1
 
 
-def test_signed_catalog_with_broken_json_is_a_source_error():
+@pytest.mark.parametrize("body", [b'{"repo": \xff', b'{"timestamp":1800000000000,"index":[]}',
+                                  b'{"repo":{"timestamp":1e999}}'])
+def test_signed_catalog_with_broken_json_is_a_source_error(body):
     """Подпись верна, а JSON внутри битый или не UTF-8: ошибка источника с повтором позже, а не исключение наружу."""
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
         z.comment = b"appshelf-test-index"
-        z.writestr("index-v1.json", b'{"repo": \xff')
+        z.writestr("index-v1.json", body)
     cat = index.Catalog(FakeHttp(raw={ARCHIVE + "entry.jar": (200, {}, out.getvalue())}), archive=True)
-    with pytest.raises(net.SourceError, match="неизвестном формате"):
+    with pytest.raises(net.SourceError, match="формат|времени публикации"):
         cat.info(PKG)

@@ -50,7 +50,8 @@ def test_privacy_covers_apple_id_guests_mail_and_browser_and_is_linked(web):
         assert fact in text, fact
     assert "Назад" not in text                                             # с экрана согласия Google — без «Назад»
     assert '<a href="/settings">Назад</a>' in anon.get("/privacy?back=/settings").text
-    assert "Назад" not in anon.get("/privacy?back=//evil.example").text     # чужой адрес — как без back
+    for target in ("javascript:void(0)", "//evil.example", "/\\evil.example", "/\t/evil.example", "/\r\n/evil.example"):
+        assert "Назад" not in anon.get("/privacy", params={"back": target}).text
     assert 'href="/privacy?back=/settings"' in web.client.get("/settings").text
     assert 'href="/privacy?back=/login"' in anon.get("/login").text         # форма PIN — test_web_guest
 

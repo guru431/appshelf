@@ -8,6 +8,9 @@ import stat
 import subprocess
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -418,6 +421,28 @@ def ipatool_tree(tmp_path, monkeypatch):
     return cfg, code / "bin", src
 
 
+def test_build_inventory_matches_canonical_release_paths(cfg, tmp_path, clock, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    old, active = (bin_dir / "releases" / name for name in ("release.old", "release.active"))
+    for folder, age in ((old, 10), (active, 1)):
+        folder.mkdir(parents=True)
+        for binary in ("ipatool", "ipatool-auth"):
+            (folder / binary).touch()
+        os.utime(folder, (clock.t - age, clock.t - age))
+    # Имитируем симлинк current и /proc также в Windows без права создавать симлинки.
+    proc = tmp_path / "proc"
+    (proc / "123").mkdir(parents=True)
+    resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda p: active.resolve() if p.name == "current" else resolve(p))
+    monkeypatch.setattr(integrity, "Path", lambda p: proc if p == "/proc" else Path(p))
+    monkeypatch.setattr(Path, "readlink", lambda p: active.resolve() / "ipatool")
+    cfg = replace(cfg, ipatool_bin=bin_dir / ".." / "bin" / "ipatool")
+    now = datetime.fromisoformat(clock.iso())
+    current, previous = integrity.build_inventory(cfg, now)["releases"]
+    assert current["current"] and current["in_use"] and not current["previous_candidate"]
+    assert previous["previous_candidate"] and not previous["current"] and not previous["in_use"]
+
+
 def test_check_shows_ipatool_build_drift_and_age(monkeypatch, tmp_path, capsys):
     cfg, bin_dir, src = ipatool_tree(tmp_path, monkeypatch)
     store.connect(cfg.db).close()
@@ -666,6 +691,42 @@ def test_android_shelf_is_not_unknown(ctx, cfg, conn, clock, tmp_path):
         assert (rep.apks, rep.android_shelves) == (1, 1)
     assert "APK: 1, Android-полок: 1" in rep.text()
     assert_private(rep, shelf.shelf)
+
+
+@pytest.mark.parametrize("android", [True, False])
+def test_check_skips_invalid_shelf_before_reading_directory(cfg, conn, clock, android):
+    from appshelf.android import db
+
+    account = owner(conn, clock)
+    folder = cfg.archive.parent / "outside"
+    folder.mkdir()
+    (folder / "private-file").touch()
+    if android:
+        db.ensure_shelf(conn, account.user_id, clock.iso())
+        conn.execute("UPDATE android_shelves SET shelf='../outside'")
+    else:
+        conn.execute("UPDATE accounts SET legacy_pub=0, shelf='../outside'")
+    rep = integrity.check(cfg, conn, deep=True)
+    assert kinds(rep) == ["bad_dir"]
+    assert_private(rep, "private-file", "outside")
+
+
+def test_check_rejects_bad_package_before_building_apk_path(ctx, cfg, conn, clock, tmp_path):
+    android_shelf(ctx, cfg, conn, clock, tmp_path)
+    conn.execute("UPDATE android_versions SET package='../other'")
+    conn.execute("UPDATE android_apps SET package='../other'")
+    assert kinds(integrity.check(cfg, conn, deep=True)) == ["bad_dir"]
+
+
+def test_android_missing_hash_is_counted_and_restore_checks_copy(ctx, cfg, conn, clock, tmp_path):
+    shelf, root = android_shelf(ctx, cfg, conn, clock, tmp_path)
+    conn.execute("UPDATE android_versions SET sha256=''")
+    assert integrity.check(cfg, conn).no_sha256 == 0
+    report = integrity.check(cfg, conn, deep=True)
+    assert report.ok and report.no_sha256 == 1
+    restored = integrity.prepare_restore(cfg, tmp_path / "restore")
+    apk = next(root.rglob("*.apk"))
+    assert (restored / "pub" / shelf.shelf / apk.relative_to(root)).read_bytes() == apk.read_bytes()
 
 
 def test_android_orphan_and_partial(ctx, cfg, conn, clock, tmp_path):

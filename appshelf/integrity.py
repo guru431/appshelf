@@ -40,7 +40,7 @@ KINDS = {  # вид проблемы → подпись в кратком ито
     "no_job_account": "активное задание без Apple ID",
     "no_shelf": "нет каталога полки, а версии в базе есть",
     "no_dir": "нет каталога версии",
-    "bad_dir": "недопустимое имя каталога версии в базе",
+    "bad_dir": "недопустимое имя для пути в архиве",
     "no_ipa": "нет app.ipa",
     "size": "размер app.ipa не совпадает с базой",
     "no_icon": "нет icon.png",
@@ -89,7 +89,7 @@ class Report:
     deep: bool = False
     versions: int = 0
     accounts: int = 0
-    no_sha256: int = 0   # deep: версии без сохранённой SHA-256 (скачаны до версии 4 схемы)
+    no_sha256: int = 0   # deep: версии IPA и APK без сохранённой SHA-256
     apks: int = 0
     android_shelves: int = 0
     problems: list[Problem] = field(default_factory=list)
@@ -273,6 +273,9 @@ def _nonempty(path: Path) -> bool:
 
 
 def _shelf(cfg: Config, acct, versions: list, deep: bool, rep: Report) -> None:
+    if not TOKEN_RE.fullmatch(cfg.shelf_token(acct)):
+        rep.add("bad_dir", acct.id)
+        return
     root = cfg.shelf_root(acct)
     if not root.is_dir():
         if versions:
@@ -352,6 +355,9 @@ def _deep(app: Path, v, bundle: str | None, aid: int, path: str, rep: Report) ->
 
 
 def _android_shelf(cfg: Config, shelf, versions: list, deep: bool, rep: Report) -> None:
+    if not TOKEN_RE.fullmatch(shelf.shelf):
+        rep.add("bad_dir", None, shelf=shelf.id)
+        return
     root = cfg.archive / shelf.shelf
     if not root.is_dir():
         if versions:
@@ -368,7 +374,7 @@ def _android_shelf(cfg: Config, shelf, versions: list, deep: bool, rep: Report) 
 
 def _apk(root: Path, sid: int, v, deep: bool, rep: Report) -> None:
     d = v["dir"]
-    if not android_db.ANDROID_DIR_RE.fullmatch(d):  # имя из базы — к пути не приклеиваем без проверки формы
+    if not android_db.ANDROID_DIR_RE.fullmatch(d) or not apk.PACKAGE_RE.fullmatch(v["package"]):
         rep.add("bad_dir", None, d, shelf=sid)
         return
     vd = root / d
@@ -384,8 +390,11 @@ def _apk(root: Path, sid: int, v, deep: bool, rep: Report) -> None:
     else:
         if (size := f.stat().st_size) != v["size"]:
             rep.add("apk_size", None, f"{d}/{name}", f"на диске {size}, в базе {v['size']}", shelf=sid)
-        if deep and ipa.sha256(f) != v["sha256"]:
-            rep.add("apk_sha256", None, f"{d}/{name}", shelf=sid)
+        if deep:
+            if not v["sha256"]:
+                rep.no_sha256 += 1
+            elif ipa.sha256(f) != v["sha256"]:
+                rep.add("apk_sha256", None, f"{d}/{name}", shelf=sid)
     if not (vd / "icon.png").is_file():
         rep.add("no_icon", None, f"{d}/icon.png", shelf=sid)
 
@@ -722,7 +731,7 @@ def builds(cfg: Config, today: date) -> list[str]:
 
 def build_inventory(cfg: Config, now: datetime) -> dict:
     bin_dir = cfg.ipatool_bin.parent
-    release_dir = bin_dir / "releases"
+    release_dir = (bin_dir / "releases").resolve()
     current = (bin_dir / "current").resolve()
     dirs = [p for p in release_dir.glob("release.*") if p.is_dir() and not p.is_symlink()
             and all((p / name).is_file() for name in ("ipatool", "ipatool-auth"))]

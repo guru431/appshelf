@@ -257,17 +257,21 @@ def release_play_mail(c, gid: int) -> None:
 def link_roles(c, a_uid: int, b_uid: int, order: list[int]) -> tuple[int, int] | None:
     """«Связать» (spec 2026-10-28 §5): (остаётся, уходит) — решает сервер, не человек. Остаётся участник с Apple ID
     (Apple ID никогда не переходит к другому), без Apple ID у обоих — владелец, иначе тот, чья запись в cookie
-    раньше (order). Apple ID у обоих или участник один — None: их не связать (решение 2026-10-13)."""
+    раньше (order). Apple ID у обоих, участник один или уже удалён — None: их не связать."""
     if a_uid == b_uid:
         return None
-    a_apple, b_apple = has_apple(c, a_uid), has_apple(c, b_uid)
+    pair = {r["id"]: r for r in c.execute(
+        "SELECT id, role, EXISTS(SELECT 1 FROM accounts WHERE user_id=users.id) AS apple "
+        "FROM users WHERE id IN (?, ?)", (a_uid, b_uid))}
+    if len(pair) != 2:
+        return None
+    a_apple, b_apple = pair[a_uid]["apple"], pair[b_uid]["apple"]
     if a_apple and b_apple:
         return None
     if a_apple != b_apple:
         return (a_uid, b_uid) if a_apple else (b_uid, a_uid)
-    roles = {uid: get_user(c, uid).role for uid in (a_uid, b_uid)}
-    if (roles[a_uid] == OWNER) != (roles[b_uid] == OWNER):
-        return (a_uid, b_uid) if roles[a_uid] == OWNER else (b_uid, a_uid)
+    if (pair[a_uid]["role"] == OWNER) != (pair[b_uid]["role"] == OWNER):
+        return (a_uid, b_uid) if pair[a_uid]["role"] == OWNER else (b_uid, a_uid)
     return (a_uid, b_uid) if order.index(a_uid) < order.index(b_uid) else (b_uid, a_uid)
 
 

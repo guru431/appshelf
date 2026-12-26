@@ -151,7 +151,8 @@ def test_parallel_credentials_reader_waits_for_complete_switch(cfg, monkeypatch)
 
     monkeypatch.setattr(os, "replace", pause_after_backup)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        saved = pool.submit(play._save, d, "new-master", {"gsf": "new-device"})
+        new_device = {**DEVICE, "gsf": "new-device"}
+        saved = pool.submit(play._save, d, "new-master", new_device)
         try:
             assert renamed.wait(0.8)
             reading = pool.submit(read_pair)
@@ -159,7 +160,7 @@ def test_parallel_credentials_reader_waits_for_complete_switch(cfg, monkeypatch)
         finally:
             commit.set()
         saved.result(timeout=1)
-        assert reading.result(timeout=1) == ("new-master", {"gsf": "new-device"})
+        assert reading.result(timeout=1) == ("new-master", new_device)
 
 
 @pytest.fixture(autouse=True)
@@ -181,6 +182,18 @@ def client(cfg, clock):
     c = play.PlayClient(cfg, GID, "", http_factory=factory, clock=lambda: clock.t)
     c.fake = http
     return c
+
+
+@pytest.mark.parametrize("device", [[], {}, {"gsf": "abc"}, {**DEVICE, "email": None},
+                                    {**DEVICE, "consistency": 1}, {**DEVICE, "config_token": "x\r\nbad"},
+                                    {**DEVICE, "gsf": ""}, {**DEVICE, "gsf": "ошибка"}])
+def test_invalid_device_is_disconnected_before_network(client, cfg, device):
+    (play.token_dir(cfg, GID) / "device.json").write_text(json.dumps(device))
+    for read_credentials in (client._device, client._token):
+        with pytest.raises(play.PlayAuthError) as error:
+            read_credentials()
+        assert str(error.value) == play.NOT_CONNECTED
+    assert not client.fake.calls
 
 
 def test_details_fixture_free_and_paid(client):

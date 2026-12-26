@@ -101,7 +101,10 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         if ua is None or ub is None or a == b:
             return None
         with w.conn() as c:
-            return ua, ub, people.link_roles(c, a, b, [u.id for u in request.state.users])
+            roles = people.link_roles(c, a, b, [u.id for u in request.state.users])
+            if roles is None and (people.get_user(c, a) is None or people.get_user(c, b) is None):
+                return None
+            return ua, ub, roles
 
     @app.get("/apple/link", response_class=HTMLResponse)
     def link_form(request: Request, a: int = 0, b: int = 0):

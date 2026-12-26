@@ -108,6 +108,8 @@ def test_pending_and_rejected_versions_are_not_downloaded_again(ctx, cfg, conn, 
 
 def test_owner_gets_one_mail_per_pending_decision(ctx, cfg, conn, clock, tmp_path):
     shelf, _ = add_rustore(ctx, conn, clock, make_apk(tmp_path / "a.apk", version_code=5))
+    # Старые карточки могут содержать переводы строк и управляющие символы.
+    conn.execute("UPDATE android_apps SET name=?", ("\r\nПример\u202e\x01",))
     ctx.sources.got[PKG] = Got("Пример", cert_sha(b"CERT-B"), None)
 
     def offer(code):
@@ -472,13 +474,13 @@ def test_other_signer_becomes_pending(ctx, cfg, conn, clock, tmp_path):
 
 def test_name_falls_back_to_hint_then_package(ctx, conn, clock, tmp_path):
     shelf = shelf_of(conn, clock)
-    for url, path, name in (("https://a.example/1.apk", make_apk(tmp_path / "1.apk", package="ru.one", label="@0x7f120001"), "Банк"),
+    for url, path, name in (("https://a.example/1.apk", make_apk(tmp_path / "1.apk", package="ru.one", label="@0x7f120001"), "Ба\u202eнк"),
                             ("https://a.example/2.apk", make_apk(tmp_path / "2.apk", package="ru.two", label="@0x7f120001"), ""),
-                            ("https://a.example/3.apk", make_apk(tmp_path / "3.apk", package="ru.three", label="Три"), "Не то")):
+                            ("https://a.example/3.apk", make_apk(tmp_path / "3.apk", package="ru.three", label="Три\r\nслова"), "Не то")):
         ctx.sources.apks[url] = path
         run(ctx, conn, shelf, "add", clock, source="link", ref=url, name=name)
     assert {a.package: a.name for a in db.list_apps(conn, shelf.id)} == \
-        {"ru.one": "Банк", "ru.two": "ru.two", "ru.three": "Три"}
+        {"ru.one": "Банк", "ru.two": "ru.two", "ru.three": "Три слова"}
     app = db.get_app(conn, shelf.id, "ru.one")
     assert (app["source"], app["source_ref"], app["source_etag"]) == ("link", "https://a.example/1.apk", "")
 
@@ -496,14 +498,19 @@ def test_appgallery_id_card_gets_package_ref(ctx, conn, clock, tmp_path):
     """Ссылка с ID AppGallery: карточка появляется с пакетом в source_ref — ночью updateCheck по пакету."""
     shelf = shelf_of(conn, clock)
     ctx.sources.apks["C102312137"] = make_apk(tmp_path / "x.apk")
-    ctx.sources.got["C102312137"] = Got("Пример", "", None, ref=PKG)
+    page = "https://appgallery.huawei.com/app/C102312138"
+    ctx.sources.got["C102312137"] = Got("Пример", "", None, "mark-1", ref=PKG, page_url=page)
     run(ctx, conn, shelf, "add", clock, source="appgallery", ref="C102312137", name="")
     app = db.get_app(conn, shelf.id, PKG)
     assert (app["source"], app["source_ref"], app["status"]) == ("appgallery", PKG, "ok")
+    assert (app["source_page"], app["source_etag"]) == (page, "mark-1")
     ctx.sources.apks["C102312137"] = make_apk(tmp_path / "y.apk", version_code=2)       # «Сменить источник» на ID
     db.set_source(conn, shelf.id, PKG, "appgallery", "C102312137")
+    ctx.sources.got["C102312137"] = Got("Пример", "", None, "mark-2", ref=PKG)
     run(ctx, conn, shelf, "add", clock, package=PKG, source="appgallery", ref="C102312137", name="")
-    assert db.get_app(conn, shelf.id, PKG)["source_ref"] == PKG and versions(conn, shelf)["current"] == 2
+    app = db.get_app(conn, shelf.id, PKG)
+    assert app["source_ref"] == PKG and versions(conn, shelf)["current"] == 2
+    assert (app["source_page"], app["source_etag"]) == ("https://appgallery.huawei.com/app/C102312137", "mark-2")
 
 
 def add_from(ctx, conn, clock, source, apk_path, **payload):

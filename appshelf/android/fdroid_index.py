@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
+import zlib
 from copy import copy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -33,6 +34,8 @@ MAX_INDEX = 192 << 20
 TTL = 6 * 3600
 RETRY = 15 * 60  # после неудачного обновления каталога
 MAX_AGE = 14 * 86400
+VERIFY_TIMEOUT = 25
+SEARCH_EXPIRED = "поиск занял слишком долго — повторите с именем пакета"
 # Official repository key: https://f-droid.org/docs/Release_Channels_and_Signing_Keys/
 REPO_SIGNER = "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
 # Published at https://apt.izzysoft.de/fdroid/ (repository link with fingerprint).
@@ -136,7 +139,12 @@ class Catalog:
         """Каталог; устарел — обновляется. Неудача обновления помнится RETRY секунд: при устойчивом сбое (отстающее
         зеркало, не та подпись) каждое приложение и каждый поиск иначе заново качали бы index-v2 и запускали JVM.
         Сеть недоступна, а allow_stale и прежний каталог есть — прежний, с пометкой stale."""
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            # Фоновое скачивание может держать замок дольше, чем живёт поиск.
+            remaining = wait() if allow_stale else None
+            if not self._lock.acquire(timeout=max(0.0, remaining) if remaining is not None else -1):
+                raise SearchTimeout(SEARCH_EXPIRED)
+        try:
             if self._apps is None and self.cache and self.cache.exists():
                 self._load_cache()
             if self._apps is None or self.clock() >= self._until:
@@ -144,8 +152,9 @@ class Catalog:
                     error = self._error
                 else:
                     remaining = wait()
+                    deadline = self.clock() + remaining if remaining is not None else None
                     try:
-                        self._refresh(wait, remaining)
+                        self._refresh(wait, deadline)
                         if self.clock() >= self._until:
                             raise SourceError("срок действия каталога F-Droid истёк во время обновления")
                         self._error = None
@@ -153,41 +162,48 @@ class Catalog:
                     except SearchTimeout:
                         raise
                     except (FetchError, SourceError) as e:
+                        if deadline is not None and self.clock() >= deadline:
+                            raise SearchTimeout(SEARCH_EXPIRED) from e
                         error, self._error, self._retry_at = e, e, self.clock() + RETRY
                 if not isinstance(error, FetchError) or not allow_stale or self._apps is None:
                     raise error.with_traceback(None)
                 self.stale = True
             return self._apps
+        finally:
+            self._lock.release()
 
-    def _refresh(self, wait, remaining) -> None:
+    def _refresh(self, wait, deadline) -> None:
         http = copy(self.http)
         if isinstance(http, Http):
             http.timeout = min(http.timeout, 10.0)
-        if remaining is not None and isinstance(http, Http):
-            http.timeout = min(http.timeout, remaining)
+            if deadline is not None:
+                # У entry.jar, index-v2 и их редиректов один срок. Кэш общий с ночной проверкой.
+                http.deadline = http.clock() + (deadline - self.clock())
         status, _, raw = http.request("GET", self.repo + "entry.jar", max_bytes=MAX_JAR)
         if status != 200:
             raise FetchError(f"каталог F-Droid ответил {status}")
-        verify(raw, self.signer)
-        try:  # один разбор: каталог index-v1 — до 192 МиБ JSON, вторая копия удвоила бы пик
-            entry = _index_data(raw)
-        except (ValueError, KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
-            raise SourceError("каталог F-Droid ответил в неизвестном формате") from None
+        if deadline is None:
+            verify(raw, self.signer)
+        else:
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise SearchTimeout(SEARCH_EXPIRED)
+            verify(raw, self.signer, timeout=min(VERIFY_TIMEOUT, remaining))
+        entry = _index_data(raw)  # один разбор: каталог index-v1 — до 192 МиБ JSON
         timestamp = _timestamp(entry)
         if timestamp < self._timestamp or timestamp < (self.wall_clock() - MAX_AGE) * 1000 \
                 or timestamp > (self.wall_clock() + 86400) * 1000:
             raise SourceError("устаревший каталог F-Droid или откат его версии")
         if "index" in entry:
             meta = entry["index"]
-            if meta.get("name") != "/index-v2.json" or not SHA256_RE.fullmatch(str(meta.get("sha256", ""))) \
+            if not isinstance(meta, dict) or meta.get("name") != "/index-v2.json" \
+                    or not SHA256_RE.fullmatch(str(meta.get("sha256", ""))) \
                     or not isinstance(meta.get("size"), int) or not 0 < meta["size"] <= MAX_INDEX:
                 raise SourceError("неизвестный формат entry F-Droid")
             try:
-                remaining = wait()
+                wait()
             except FetchError as error:
                 raise SearchTimeout(str(error)) from error
-            if remaining is not None and isinstance(http, Http):
-                http.timeout = min(http.timeout, remaining)
             status, headers, body = http.request("GET", self.repo + "index-v2.json",
                 headers={"Accept-Encoding": "gzip"}, max_bytes=MAX_INDEX)
             if status != 200:
@@ -300,11 +316,17 @@ def _open_jar(raw: bytes) -> zipfile.ZipFile:
 
 
 def _index_data(raw: bytes) -> dict:
-    with _open_jar(raw) as jar:
-        return json.loads(jar.read(_index_entry(jar)))
+    try:
+        with _open_jar(raw) as jar:
+            data = json.loads(jar.read(_index_entry(jar)))
+        if not isinstance(data, dict):
+            raise ValueError()
+        return data
+    except (ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error):
+        raise SourceError("каталог F-Droid ответил в неизвестном формате") from None
 
 
-def verify(raw: bytes, signer: str | None = None) -> None:
+def verify(raw: bytes, signer: str | None = None, *, timeout: float = VERIFY_TIMEOUT) -> None:
     """Java's maintained JAR verifier; pinned certificate, signed JSON and full digest verification."""
     try:
         with _open_jar(raw) as jar:
@@ -315,7 +337,7 @@ def verify(raw: bytes, signer: str | None = None) -> None:
             helper = Path(__file__).resolve().parent.parent / "data" / "VerifyIndex.java"
             result = subprocess.run(["java", "-Xmx384m", "--source", "11", str(helper), str(path),
                                      signer or REPO_SIGNER, entry_name],
-                                    capture_output=True, timeout=25)
+                                    capture_output=True, timeout=timeout)
             if result.returncode != 0 or result.stdout.strip() != b"verified":
                 raise SourceError("подпись каталога F-Droid не прошла проверку доверенным ключом")
     except (OSError, subprocess.SubprocessError):
@@ -325,11 +347,7 @@ def verify(raw: bytes, signer: str | None = None) -> None:
 
 
 def index_timestamp(raw: bytes) -> int:
-    try:
-        data = _index_data(raw)
-    except (KeyError, ValueError, TypeError):
-        raise SourceError("в каталоге F-Droid нет корректного времени публикации") from None
-    return _timestamp(data)
+    return _timestamp(_index_data(raw))
 
 
 def _timestamp(data: dict) -> int:
@@ -338,16 +356,12 @@ def _timestamp(data: dict) -> int:
         if timestamp <= 0:
             raise ValueError()
         return timestamp
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         raise SourceError("в каталоге F-Droid нет корректного времени публикации") from None
 
 
 def parse(raw: bytes) -> dict[str, App]:
-    try:
-        data = _index_data(raw)
-    except (ValueError, KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
-        raise SourceError("каталог F-Droid ответил в неизвестном формате") from None
-    return _parse_v1(data)
+    return _parse_v1(_index_data(raw))
 
 
 def _parse_v1(data: dict) -> dict[str, App]:

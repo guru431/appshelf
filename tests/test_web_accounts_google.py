@@ -55,6 +55,23 @@ def test_web_link_both_apple_400_and_cookie_after_link(gweb, conn, cfg, clock):
     assert signed_uids(gweb.client, cfg, conn, clock) == [1, petr.user_id] and r.cookies.get(WHO) == "1"
 
 
+@pytest.mark.parametrize("with_apple", [False, True])
+def test_link_person_removed_after_cookie_check(gweb, conn, cfg, clock, monkeypatch, with_apple):
+    first = 1 if with_apple else google_only(conn, clock, "first")[0]
+    second, _ = google_only(conn, clock, "second")
+    for uid in (first, second):
+        sign_in(gweb.client, cfg, conn, clock, uid)
+    roles = people.link_roles
+
+    def removed(c, a, b, order):
+        c.execute("DELETE FROM google_accounts WHERE user_id=?", (second,))
+        c.execute("DELETE FROM users WHERE id=?", (second,))
+        return roles(c, a, b, order)
+
+    monkeypatch.setattr(people, "link_roles", removed)
+    assert gweb.client.get(f"/apple/link?a={first}&b={second}").status_code == 404
+
+
 def test_link_needs_both_signed_in(gweb, conn, cfg, clock):
     sign_in(gweb.client, cfg, conn, clock, 1)
     uid, _ = google_only(conn, clock)                                            # не вошёл в этом браузере

@@ -54,8 +54,10 @@ class BrowserLogin:
             raise SourceError(UNAVAILABLE) from None
 
     def _launch(self):
-        if self.browser is not None and self.browser.is_connected():
-            return
+        if self.browser is not None:
+            if self.browser.is_connected():
+                return
+            self._shutdown()
         try:
             from playwright.sync_api import sync_playwright
             executable = os.environ.get("APPSHELF_FOURPDA_BROWSER", "") or shutil.which("chromium") or shutil.which("google-chrome")
@@ -78,13 +80,13 @@ class BrowserLogin:
                     raise SourceError(UNAVAILABLE)
                 read_fd, write_fd = os.pipe()
                 try:
-                    self.display = subprocess.Popen([xvfb, "-displayfd", str(write_fd), "-screen", "0", "1024x900x24", "-nolisten", "tcp"],
-                                                    pass_fds=(write_fd,), env=env,
-                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                finally:
-                    os.close(write_fd)
-                import select
-                try:
+                    try:
+                        self.display = subprocess.Popen([xvfb, "-displayfd", str(write_fd), "-screen", "0", "1024x900x24", "-nolisten", "tcp"],
+                                                        pass_fds=(write_fd,), env=env,
+                                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    finally:
+                        os.close(write_fd)
+                    import select
                     if not select.select([read_fd], [], [], 5)[0]:
                         raise SourceError(UNAVAILABLE)
                     display = os.read(read_fd, 20).decode().strip()
@@ -115,10 +117,10 @@ class BrowserLogin:
     def _call(self, uid, token, action, data):
         self._purge()
         if action == "start":
+            self._launch()  # после разрыва связи снимает и лимит окон погибшего браузера
             self._cancel(uid)
             if len(self.pending) >= 3:
                 raise SourceError("Все окна входа заняты — попробуйте через несколько минут")
-            self._launch()
             mobile = data.get("mobile") is True
             options = {"viewport": {"width": 390 if mobile else 1000, "height": 800}, "accept_downloads": False,
                        "service_workers": "block", "locale": "ru-RU"}
@@ -226,7 +228,10 @@ class BrowserLogin:
             self.runtime = None
         if self.display:
             self.display.terminate()
-            with suppress(Exception):
+            try:
+                self.display.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.display.kill()
                 self.display.wait(timeout=3)
             self.display = None
         if self.home is not None:

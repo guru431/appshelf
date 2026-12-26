@@ -300,6 +300,14 @@ def _read_credentials(d: Path) -> tuple[str, dict]:
     _recover(d)
     aas = (d / "aas").read_text(encoding="utf-8").strip()
     dev = json.loads((d / "device.json").read_text(encoding="utf-8"))
+    if not aas or not isinstance(dev, dict):
+        raise ValueError(NOT_CONNECTED)
+    for key in ("gsf", "consistency", "email", "config_token"):
+        value = dev.get(key)
+        if not isinstance(value, str) or not value.isprintable():
+            raise ValueError(NOT_CONNECTED)
+        if (key != "email" and not value.isascii()) or (key in ("gsf", "email") and not value.strip()):
+            raise ValueError(NOT_CONNECTED)
     return aas, dev
 
 

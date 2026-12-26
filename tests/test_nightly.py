@@ -1,5 +1,8 @@
 import socket
+from contextlib import closing
 from dataclasses import replace
+
+import pytest
 
 from appshelf import jobs, nightly, notify, people, store
 from appshelf.android import db as android_db
@@ -36,6 +39,21 @@ def test_new_version_becomes_current_previous_kept_older_removed(ctx, cfg, conn,
     assert result.startswith("owner@example: обновлено 1, без изменений 0, ошибок 0")
     assert stamp(cfg) == clock.iso() and store.get_state(conn, "nightly_result") == result
     assert conn.execute("SELECT status FROM jobs WHERE kind='update'").fetchone()["status"] == "done"
+
+
+@pytest.mark.parametrize("gone", [store.AppGone, store.AccountGone])
+def test_cancelled_download_is_visible_to_other_connections(ctx, cfg, conn, clock, monkeypatch, gone):
+    ready(conn, cfg, clock)
+    ctx.tool.latest[123] = "901"
+
+    def cancel(*args):
+        raise gone(123)
+
+    monkeypatch.setattr(nightly, "fetch_version", cancel)
+    nightly.run(ctx.env, conn)
+    with closing(store.connect(cfg.db)) as reader:
+        job = reader.execute("SELECT * FROM jobs WHERE kind='update'").fetchone()
+        assert job["status"] == "cancelled" and job["finished_at"] == clock.iso() and job["error"]
 
 
 def test_same_version_downloads_nothing(ctx, cfg, conn, clock):

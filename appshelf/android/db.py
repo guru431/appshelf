@@ -182,16 +182,21 @@ def get_app(c, shelf_id: int, package: str):
     return c.execute("SELECT * FROM android_apps WHERE shelf_id=? AND package=?", (shelf_id, package)).fetchone()
 
 
+def app_name(name: str, package: str) -> str:
+    """Название из APK или формы идёт и в тему письма, в том числе из старых карточек."""
+    return " ".join(WHATS_NEW_JUNK.sub("", name.replace("\r", "\n")).split()) or package
+
+
 def put_app(c, shelf_id: int, package: str, name: str, source: str, source_ref: str, now: str,
             google_account_id: int | None = None, paid: bool = False) -> None:
     """Карточка (queued) — до первой версии; есть — не трогаем. Google Play — каким аккаунтом качать и купленное ли."""
     c.execute("INSERT OR IGNORE INTO android_apps (shelf_id, package, name, source, source_ref, status, published_at, "
               "google_account_id, paid) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
-              (shelf_id, package, name, source, source_ref, now, google_account_id, int(paid)))
+              (shelf_id, package, app_name(name, package), source, source_ref, now, google_account_id, int(paid)))
 
 
 def set_name(c, shelf_id: int, package: str, name: str) -> None:
-    c.execute("UPDATE android_apps SET name=? WHERE shelf_id=? AND package=?", (name, shelf_id, package))
+    c.execute("UPDATE android_apps SET name=? WHERE shelf_id=? AND package=?", (app_name(name, package), shelf_id, package))
 
 
 def set_paid(c, shelf_id: int, package: str, paid: bool) -> None:

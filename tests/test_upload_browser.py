@@ -93,6 +93,62 @@ def browser_context(browser, server, width=390):
 
 
 @pytest.mark.integration
+def test_worker_coalesces_wakeups_for_upload_leased_by_another_tab(upload_server, local_chromium):
+    playwright, executable = local_chromium
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = browser_context(browser, upload_server)
+            page = context.new_page()
+            page.goto(upload_server.base + "/android/add")
+            with context.expect_event("serviceworker") as started:
+                page.evaluate("() => navigator.serviceWorker.register('/pwa/upload-worker.js', {scope: '/'})")
+            page.evaluate("() => navigator.serviceWorker.ready")
+            counts = started.value.evaluate("""async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('appshelf-apk-uploads', 1);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              const key = 'another-tab', now = 1900000000000;
+              await new Promise((resolve, reject) => {
+                const tx = db.transaction('uploads', 'readwrite');
+                tx.objectStore('uploads').put({key, owner: 2, state: 'uploading', updated: now,
+                                                lease: 'tab', leaseUntil: now + 20000});
+                tx.oncomplete = resolve;
+                tx.onerror = () => reject(tx.error);
+              });
+              db.close();
+              const original = Date.now, put = IDBObjectStore.prototype.put, tx = IDBDatabase.prototype.transaction;
+              let writes = 0, attempts = 0;
+              Date.now = () => now;
+              IDBObjectStore.prototype.put = function (...args) { writes++; return put.apply(this, args); };
+              IDBDatabase.prototype.transaction = function (...args) {
+                if (args[1] === 'readwrite') attempts++;
+                return tx.apply(this, args);
+              };
+              try {
+                const tasks = [];
+                for (let i = 0; i < 4; i++) {
+                  self.dispatchEvent(Object.assign(new Event('message'), {
+                    source: {url: self.location.href}, data: {type: 'apk-upload', key},
+                    waitUntil: task => tasks.push(task)
+                  }));
+                }
+                await Promise.all(tasks);
+                return [tasks.length, attempts, writes];
+              } finally {
+                Date.now = original;
+                IDBObjectStore.prototype.put = put;
+                IDBDatabase.prototype.transaction = tx;
+              }
+            }""")
+            assert counts == [4, 1, 0]
+        finally:
+            browser.close()
+
+
+@pytest.mark.integration
 def test_owner_sees_other_local_upload_and_its_latest_progress(upload_server, local_chromium):
     playwright, executable = local_chromium
     transfer = {"id": "a" * 32, "filename": "member.apk", "person": "Мария", "mine": False,

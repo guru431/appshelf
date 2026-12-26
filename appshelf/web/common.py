@@ -221,8 +221,10 @@ def back(path: str = "/") -> RedirectResponse:
 
 
 def safe_next(target: str) -> str:
-    """Только свой путь: //host и https://host увели бы после входа на чужой сайт."""
-    return target if target.startswith("/") and not target.startswith("//") and "\\" not in target else "/"
+    """Только свой путь. Браузер убирает табуляцию и переводы строк до разбора адреса."""
+    if not target.startswith("/") or target.startswith("//") or re.search(r"[\\\x00-\x1f\x7f]", target):
+        return "/"
+    return target
 
 
 def referer_path(request: Request) -> str:

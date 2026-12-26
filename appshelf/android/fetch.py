@@ -277,7 +277,11 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
                     reference = None
                 if reference and apk.read_apk(work / "app.apk").signer != reference:
                     notice = SIGNER_DIFFERS
-            package, result = store_apk(env, c, shelf, work / "app.apk", source=source, source_ref=got.ref or ref,
+            source_ref = got.ref or ref
+            if source_ref != ref:
+                # У AppGallery исходный ID позволяет сохранить страницу, даже если API вернул только пакет.
+                source_page = source_page or links.page_url(source, ref)
+            package, result = store_apk(env, c, shelf, work / "app.apk", source=source, source_ref=source_ref,
                                         expected_package=expected_package, expected_signer=expected,
                                         name_hint=name_hint or got.name, icon=got.icon,
                                         google_account_id=account.id if account is not None else None, paid=got.paid,
@@ -290,7 +294,7 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
                 raise SourceError("Сначала проверьте новую подпись и повторите смену источника")
             if promote_source and not keep_current:
                 with store.tx(c):
-                    db.set_source(c, shelf.id, package, source, got.ref or ref, got.page_url or source_page)
+                    db.set_source(c, shelf.id, package, source, source_ref, got.page_url or source_page)
                     db.set_etag(c, shelf.id, package, got.etag or "")
                     c.execute("UPDATE android_apps SET google_account_id=?, paid=MAX(paid, ?) WHERE shelf_id=? AND package=?",
                               (account.id if account else None, int(got.paid), shelf.id, package))
@@ -308,19 +312,20 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
             app = db.get_app(c, shelf.id, package)
             if source == "fourpda" and app is not None and app["source"] == "fourpda":
                 if result == "pending" and row is not None:
-                    db.set_pending_source(c, shelf.id, package, row, got.ref or ref, source_page or app["source_page"])
+                    db.set_pending_source(c, shelf.id, package, row, source_ref, source_page or app["source_page"])
                 if result == "updated":
-                    db.set_source(c, shelf.id, package, source, ref, source_page or app["source_page"])
-            if result not in ("pending", "candidate") and got.ref and got.ref != ref and app is not None and (
+                    db.set_source(c, shelf.id, package, source, source_ref, source_page or app["source_page"])
+            if result not in ("pending", "candidate") and source_ref != ref and app is not None and (
                     app["source"], app["source_ref"]) == (source, ref):
-                db.set_source(c, shelf.id, package, source, got.ref, got.page_url or app["source_page"])
+                db.set_source(c, shelf.id, package, source, source_ref, got.page_url or source_page or app["source_page"])
             app = db.get_app(c, shelf.id, package)
-            if result not in ("pending", "candidate") and app is not None and (app["source"], app["source_ref"]) == (source, got.ref or ref):
-                page = links.page_url(source, ref, got.page_url or source_page or app["source_page"])
+            same_source = app is not None and (app["source"], app["source_ref"]) == (source, source_ref)
+            if result not in ("pending", "candidate") and same_source:
+                page = links.page_url(source, source_ref, got.page_url or source_page or app["source_page"])
                 if page:
                     c.execute("UPDATE android_apps SET source_page=? WHERE shelf_id=? AND package=?",
                               (page, shelf.id, package))
-            if got.etag and app is not None and (app["source"], app["source_ref"]) == (source, ref):
+            if got.etag and same_source:
                 db.set_etag(c, shelf.id, package, got.etag)
             if source == "play" and app is not None and not app["paid"]:
                 db.set_paid(c, shelf.id, package, got.paid)
@@ -414,8 +419,9 @@ def _pending_mail(env, c, shelf: db.Shelf, package: str) -> None:
                    else ("вашей Android-полке", "/android"))
     chain = ("Разработчик подтвердил смену ключа подписанной цепочкой." if p["rotation_min_sdk"]
              else "Цепочка смены ключа не подтверждена: установка может потребовать удаления приложения с данными.")
-    notify.once(c, db.pending_mail_key(shelf.id, package), f"appshelf: другая подпись у {app['name']}",
-                f"На {where} у «{app['name']}» ({package}) новая версия {p['version_name']} ({p['version_code']}) "
+    name = db.app_name(app["name"], package)
+    notify.once(c, db.pending_mail_key(shelf.id, package), f"appshelf: другая подпись у {name}",
+                f"На {where} у «{name}» ({package}) новая версия {p['version_name']} ({p['version_code']}) "
                 f"подписана другим ключом. {chain}\nПока решения нет, доступна прежняя версия.\n"
                 f"Сравнить и решить: {env.cfg.public_base}{page}\n", env.send, env.cfg.mail_to, env.now())
 

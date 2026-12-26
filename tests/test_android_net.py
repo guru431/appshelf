@@ -1,7 +1,6 @@
 import base64
 import json
 import socket
-import types
 
 import pytest
 
@@ -271,15 +270,39 @@ def test_socket_reads_stop_at_request_deadline():
 
 
 def test_pinned_connection_passes_deadline_to_tls_socket():
+    handshakes = []
+
+    class Socket(net._Deadline):
+        def settimeout(self, value):
+            self.timeout = value
+
+        def do_handshake(self):
+            handshakes.append(self.timeout)
+
     class Ctx:
-        def wrap_socket(self, sock, server_hostname):
-            return types.SimpleNamespace(raw=sock, host=server_hostname)
+        def wrap_socket(self, sock, server_hostname, do_handshake_on_connect=True):
+            assert (sock, server_hostname) == ("raw", "bank.example")
+            assert not do_handshake_on_connect
+            return Socket()
 
     conn = net._PinnedHTTPS("bank.example", "8.8.8.8", 443, Ctx(), 42, lambda *a: "raw")
-    conn.deadline = (300.0, lambda: 0.0)
+    conn.deadline = (300.0, lambda: 298.0)
     conn.connect()
+    assert handshakes == [2]
     assert (conn.sock.deadline, conn.sock._operation_timeout) == (conn.deadline, 42)
     assert net.Http().ctx.sslsocket_class is net._DeadlineSSLSocket
+
+
+def test_header_deadline_closes_connection_without_exposing_exception_name():
+    from unittest.mock import Mock
+
+    conn = Mock()
+    conn.getresponse.side_effect = net._Expired()
+    http = net.Http(resolve=fake_resolve("8.8.8.8"), connect=lambda *args: conn, clock=lambda: 0)
+    with pytest.raises(net.FetchError, match="не уложился в срок") as exc:
+        http.head("https://bank.example/data")
+    assert "_Expired" not in str(exc.value)
+    conn.close.assert_called_once()
 
 
 def test_connects_to_vetted_ip_with_host_for_tls():

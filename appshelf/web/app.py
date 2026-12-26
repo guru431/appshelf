@@ -279,7 +279,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
 
     @app.get("/pwa/upload-worker.js")
     def apk_upload_worker():
-        return Response("importScripts('/pwa/apk-transfers.js?v=2');", media_type="application/javascript",
+        return Response("importScripts('/pwa/apk-transfers.js?v=3');", media_type="application/javascript",
                         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
 
     @app.get("/pwa/icon-{size:int}.png")

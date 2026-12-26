@@ -130,7 +130,7 @@ A single Uvicorn process serves the panel and runs the download worker. A dedica
 | [Русское описание](README.ru.md) | Full project overview in Russian |
 | [Installation and operations](docs/guide.md) | Server setup, deployments, accounts, mail and troubleshooting |
 | [Apple](docs/guide.md#apple-catalog) · [Android](docs/guide.md#android) | Finding, saving, installing and updating apps |
-| [Integrity checks](docs/guide.md#integrity-check) · [Backups](docs/guide.md#backups) | Checking files, taking database snapshots and restoring the server |
+| [Integrity checks](docs/guide.md#integrity-check) · [Backups](docs/guide.md#backups) | Checking IPA and APK hashes, taking database snapshots and restoring the server |
 | [Screenshot gallery](docs/screenshots/README.md) | Desktop and mobile views, demo data and reproduction |
 | [ipatool fork](ipatool/README.md) · [Sign-in client](ipatool/auth/README.md) | Upstream versions, patches and builds (Russian) |
 | [Design documents](docs/superpowers/specs/) | Original design and subsequent changes (Russian) |

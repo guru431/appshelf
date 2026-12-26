@@ -185,6 +185,20 @@ def test_add_manual_keeps_history_row(conn, cfg, clock, acct):
     assert [(r["name"], r["bundle_id"]) for r in store.list_purchases(conn, 1)] == [("VK", "com.vk.vkclient")]
 
 
+def test_downloaded_rolls_back_license_and_checks_together(conn, clock, acct, monkeypatch):
+    store.add_known(conn, acct.id, 7, "App", "manual")
+    store.mark_no_license(conn, acct.id, 7, clock.iso())
+
+    def fail(*args):
+        raise RuntimeError("retry cleanup failed")
+
+    monkeypatch.setattr(store, "clear_removed_retry", fail)
+    with pytest.raises(RuntimeError, match="retry cleanup failed"):
+        store.set_downloaded(conn, acct.id, 7, "2", clock.iso())
+    assert conn.execute("SELECT source FROM purchases WHERE app_id=7").fetchone()[0] == "manual"
+    assert store.no_license_ids(conn, acct.id) == {7}
+
+
 def test_daap_takes_over_unconfirmed_link_row(conn, cfg, clock, acct):
     store.add_manual(conn, 1, 7, clock.iso())
     store.mark_no_license(conn, 1, 7, clock.iso())                     # прежний (ложный) отказ справочника

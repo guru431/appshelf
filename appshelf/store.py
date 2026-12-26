@@ -545,9 +545,10 @@ def set_purchase_version(c, aid: int, app_id: int, version: str, now: str) -> No
 def set_downloaded(c, aid: int, app_id: int, version: str, now: str) -> None:
     """Apple отдал IPA: лицензия подтверждена (manual → license, прежняя отметка «нет лицензии» — прочь), версия из
     него — в строку «Покупок» не из DAAP (свои строки DAAP обновляет сам)."""
-    c.execute("UPDATE purchases SET version=?, version_at=?, source='license' "
-              "WHERE account_id=? AND app_id=? AND source != 'daap'", (version, now, aid, app_id))
-    clear_no_license(c, aid, app_id)
+    with tx(c):
+        c.execute("UPDATE purchases SET version=?, version_at=?, source='license' "
+                  "WHERE account_id=? AND app_id=? AND source != 'daap'", (version, now, aid, app_id))
+        clear_no_license(c, aid, app_id)
 
 
 def confirm_license(c, aid: int, app_id: int, now: str) -> None:
@@ -920,6 +921,7 @@ def start_job(c, aid: int, kind: str, app_id: int, now: str) -> int | None:
 
 
 def finish_job(c, job_id: int, status: str, now: str, error: str = "") -> None:
+    """Один атомарный UPDATE. Для совместного изменения задания и приложения вызывающий открывает tx."""
     c.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=?", (status, now, error[:500], job_id))
 
 

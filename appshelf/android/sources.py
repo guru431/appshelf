@@ -98,11 +98,13 @@ class Sources:
         from .search import events
         # Обычное скачивание может ждать дольше; поиск должен вернуть хотя бы частичные
         # результаты до тайм-аута веб-сервера. Настройки общего HTTP-клиента не меняются.
+        budget = 90.0
+        deadline = self.clock() + budget
         bounded = copy(self)
         bounded.http = copy(self.http)
         if isinstance(bounded.http, Http):
             bounded.http.timeout = min(bounded.http.timeout, 10.0)
-        deadline = self.clock() + 90.0
+            bounded.http.deadline = bounded.http.clock() + budget
 
         def wait():
             self._wait(deadline=deadline)
@@ -413,9 +415,9 @@ class Sources:
             now = self.clock()
             left = max(0.0, self.pause - (now - self._last)) if self._last is not None else 0.0
             if deadline is not None and now + left >= deadline:
-                raise fdroid_index.SearchTimeout("поиск занял слишком долго — повторите с именем пакета")
+                raise fdroid_index.SearchTimeout(fdroid_index.SEARCH_EXPIRED)
             if left:
                 self.sleep(left)
             if deadline is not None and self.clock() >= deadline:
-                raise fdroid_index.SearchTimeout("поиск занял слишком долго — повторите с именем пакета")
+                raise fdroid_index.SearchTimeout(fdroid_index.SEARCH_EXPIRED)
             self._last = now + left

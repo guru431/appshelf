@@ -731,7 +731,10 @@ version id and bundle id inside the IPA — it reads the whole archive. Separate
 and for the live database (no `--db`) ipatool HOMEs without an Apple ID: the service removes only the HOMEs of
 Apple IDs this database deleted itself, never other ones.
 Android shelves likewise: the version directory, an APK of the recorded size, `icon.png`, a version awaiting a
-signature decision under a guessable directory name, and with `--deep` the APK's SHA-256. Apple IDs and Android shelves are reported by number, shelf tokens as `<токен>` or their first four
+signature decision under a guessable directory name, and with `--deep` the APK's SHA-256.
+The deep check counts IPA and APK files without a stored SHA-256 in `no_sha256`. A missing hash alone does
+not block recovery. In that case `restore-set` verifies the copy against a hash computed from the source
+file while preparing the set. Apple IDs and Android shelves are reported by number, shelf tokens as `<токен>` or their first four
 characters. `--json` gives a
 machine-readable report. Exit code: 0 — no problems, 1 — problems found, 2 — the check did not run (archive not
 mounted, no database).

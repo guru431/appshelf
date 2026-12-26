@@ -216,11 +216,15 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
     def connect(self):
         sock = self._opener(self.host, self._ip, self.port, self.timeout)
-        self.sock = self._ctx.wrap_socket(sock, server_hostname=self.host)
+        self.sock = self._ctx.wrap_socket(sock, server_hostname=self.host, do_handshake_on_connect=False)
         self.sock._operation_timeout, self.sock.deadline = self.timeout, self.deadline
+        self.sock._limit()  # установка соединения уже потратила часть общего срока
+        self.sock.do_handshake()
 
 
 class Http:
+    deadline: float | None = None  # общий срок на копии клиента для поиска
+
     def __init__(self, extra_ca: Path | None = None, *, resolve=socket.getaddrinfo, connect=None,
                  timeout: float = 60.0, proxy: str = "", proxy_name: str = "", dial=socket.create_connection,
                  clock=time.monotonic):
@@ -352,6 +356,8 @@ class Http:
         действует и на чтение тела из возвращённого ответа; по умолчанию — REQUEST_DEADLINE от начала."""
         if deadline is None:
             deadline = self.clock() + REQUEST_DEADLINE
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         for _ in range(MAX_REDIRECTS + 1):
             u = check_url(url)
             ip = None if self.proxy else self._vetted_ip(u.hostname, u.port or 443)
@@ -367,6 +373,9 @@ class Http:
             except FetchError:  # прокси не пустил (tunnel)
                 conn.close()
                 raise
+            except _Expired:
+                conn.close()
+                raise FetchError(f"{u.hostname}: источник не уложился в срок") from None
             except (OSError, http.client.HTTPException) as e:
                 conn.close()
                 raise FetchError(f"{u.hostname}: {e.__class__.__name__}: {e}") from None

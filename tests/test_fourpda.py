@@ -487,6 +487,31 @@ def test_login_browser_only_reaches_forum_and_challenge(url, allowed):
     assert called == [allowed]
 
 
+def test_browser_restart_releases_disconnected_sessions_and_display(cfg, clock, monkeypatch):
+    import subprocess
+    import sys
+    from unittest.mock import Mock
+
+    pool = BrowserLogin(cfg, clock=clock.monotonic)
+    browser, display, home, context = Mock(), Mock(), Mock(), Mock()
+    browser.is_connected.return_value = False
+    display.wait.side_effect = [subprocess.TimeoutExpired("Xvfb", 3), 0]
+    pool.browser, pool.display, pool.home = browser, display, home
+    for uid in range(3):
+        pool.pending[uid] = Pending(context, None, "old", clock.t + TTL)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    try:
+        with pytest.raises(SourceError, match="недоступно"):
+            pool.call(4, "", "start")
+        assert not pool.pending and context.close.call_count == 3
+        display.terminate.assert_called_once()
+        display.kill.assert_called_once()
+        assert display.wait.call_count == 2
+        home.cleanup.assert_called_once()
+    finally:
+        pool.close()
+
+
 def test_browser_does_not_inherit_service_secrets(cfg, monkeypatch):
     import sys
     from types import ModuleType
@@ -495,7 +520,7 @@ def test_browser_does_not_inherit_service_secrets(cfg, monkeypatch):
 
     def launch(**kwargs):
         seen.update(kwargs)
-        return SimpleNamespace(close=lambda: None)
+        return SimpleNamespace(close=lambda: None, is_connected=lambda: False)
 
     runtime = SimpleNamespace(chromium=SimpleNamespace(launch=launch), stop=lambda: None)
     package, api = ModuleType("playwright"), ModuleType("playwright.sync_api")
@@ -520,6 +545,11 @@ def test_browser_does_not_inherit_service_secrets(cfg, monkeypatch):
         assert seen["env"]["HOME"] == home and Path(home).is_dir()
         assert seen["env"]["XDG_CONFIG_HOME"] == os.path.join(home, "config")
         assert os.environ["HOME"] == "/readonly-code-directory"
+        previous = pool.home  # удерживаем ссылку, чтобы сборщик мусора не скрыл утечку
+        pool._launch()
+        assert not Path(previous.name).exists()
+        home = pool.home.name
+        assert Path(home).is_dir() and seen["env"]["HOME"] == home
     finally:
         pool.close()
     assert not Path(home).exists()
