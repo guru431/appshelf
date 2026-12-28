@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "help_parts.html" import ios_steps, dialog, help_button, tip %}
+{% from "help_parts.html" import ios_steps, dialog, help_button, tip with context %}
 {% block main %}
 {% macro devices(v) %}{{ {'iphone':'iPhone', 'ipad':'только iPad', 'iphone,ipad':'iPhone и iPad'}.get(v.device_family, 'устройства не указаны') }}{% endmacro %}
 {% macro install(v, label) -%}

@@ -224,10 +224,15 @@ def complete(w: WebCtx, request: Request, intent: Intent, info: dict, next_: str
                 drop_home(intent)
                 return login_page(w, request, email=intent.email, next_=next_, error=LOGIN_ERRORS["save_failed"],
                                   status_code=500)
-        if not store.history_refreshed_at(c, aid):
-            store.enqueue_once(c, aid, "refresh_history", None, now)
-            store.enqueue_once(c, aid, "check_removed", None, now)
-        user = people.get_user(c, uid)
+        try:
+            if not store.history_refreshed_at(c, aid):
+                store.enqueue_once(c, aid, "refresh_history", None, now)
+                store.enqueue_once(c, aid, "check_removed", None, now)
+            user = people.get_user(c, uid)
+        except store.AccountGone:
+            user = None
+        if user is None:
+            return login_page(w, request, email=intent.email, next_=next_, error=NOT_REGISTERED, status_code=403)
     if done is not None:
         done((uid, aid, user.epoch))
     # первый вход владельца — его регистрация, а не новое устройство

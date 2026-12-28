@@ -13,6 +13,8 @@ from pathlib import Path
 
 from PIL import Image
 
+from .safezip import open_zip, read_member
+
 INFO_RE = re.compile(r"^Payload/[^/]+\.app/Info\.plist$")
 ICON_RE = re.compile(r"^Payload/[^/]+\.app/AppIcon[^/]*\.png$")
 FAMILIES = {1: "iphone", 2: "ipad"}
@@ -39,20 +41,10 @@ class IpaInfo:
     built: str = ""            # YYYY-MM-DD — время Info.plist в zip; releaseDate Apple — дата первого выпуска
 
 
-def _read_member(z: zipfile.ZipFile, entry: zipfile.ZipInfo, limit: int) -> bytes:
-    if entry.file_size > limit:
-        raise IpaError("ресурс IPA превышает допустимый размер")
-    with z.open(entry) as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise IpaError("ресурс IPA превышает допустимый размер")
-    return data
-
-
 def _read_plist(z: zipfile.ZipFile, entry: zipfile.ZipInfo) -> dict:
     try:
-        value = plistlib.loads(_read_member(z, entry, MAX_PLIST))
-    except (ValueError, KeyError, OSError, zipfile.BadZipFile, OverflowError, RecursionError) as e:
+        value = plistlib.loads(read_member(z, entry, MAX_PLIST))
+    except (ValueError, KeyError, OSError, zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OverflowError, RecursionError) as e:
         raise IpaError("не удалось прочитать метаданные IPA") from e
     if not isinstance(value, dict):
         raise IpaError("метаданные IPA должны быть словарём")
@@ -60,7 +52,7 @@ def _read_plist(z: zipfile.ZipFile, entry: zipfile.ZipInfo) -> dict:
 
 
 def read_info(path: Path) -> IpaInfo:
-    with zipfile.ZipFile(path) as z:
+    with open_zip(path, IpaError) as z:
         names = z.namelist()
         info_name = next((n for n in names if INFO_RE.match(n)), None)
         if info_name is None:
@@ -112,14 +104,14 @@ def sha256(path: Path) -> str:
 
 def extract_icon(path: Path) -> bytes:
     """PNG иконки: iTunesArtwork → самая большая AppIcon*.png (часто CgBI) → нейтральная заглушка."""
-    with zipfile.ZipFile(path) as z:
+    with open_zip(path, IpaError) as z:
         icons = sorted((entry for entry in z.infolist()
                         if ICON_RE.fullmatch(entry.filename) and entry.file_size <= MAX_ICON),
                        key=lambda entry: entry.file_size, reverse=True)
-        candidates = ([z.getinfo("iTunesArtwork")] if "iTunesArtwork" in z.namelist() else []) + icons[:1]
+        candidates = ([z.getinfo("iTunesArtwork")] if "iTunesArtwork" in z.namelist() else []) + icons[:6]
         for entry in candidates:
             try:
-                return _to_png(_read_member(z, entry, MAX_ICON))
+                return _to_png(read_member(z, entry, MAX_ICON))
             except Exception:  # битая, слишком большая или незнакомая картинка — следующий источник
                 continue
     return placeholder_png()

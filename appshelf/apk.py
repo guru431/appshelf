@@ -22,8 +22,11 @@ from pathlib import Path
 
 from PIL import Image
 
+from .safezip import open_zip, read_member
+
 ATTRS = {0x01010001: "label", 0x01010002: "icon", 0x0101020c: "minSdkVersion", 0x0101021b: "versionCode",
-         0x0101021c: "versionName", 0x01010270: "targetSdkVersion", 0x01010576: "versionCodeMajor"}
+         0x0101021c: "versionName", 0x01010270: "targetSdkVersion", 0x01010576: "versionCodeMajor",
+         0x0101055b: "isFeatureSplit", 0x01010591: "isSplitRequired", 0x0101064e: "requiredSplitTypes"}
 ELEMENTS = ("manifest", "uses-sdk", "application")
 PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")  # имя пакета идёт в имена каталога и файла
 V1_RE = re.compile(r"^META-INF/[^/]+\.(RSA|DSA|EC)$", re.IGNORECASE)
@@ -69,42 +72,8 @@ class ApkInfo:
     signer: str                # SHA-256 DER сертификата, 64 hex
 
 
-def zip_directory(f) -> tuple[int, int] | None:
-    """(записей, байт) оглавления zip — до zipfile.ZipFile, который строит ZipInfo (~490 Б) на каждую запись
-    оглавления (от 46 Б) до любых проверок. EOCD и ZIP64 ищутся так же, как их находит zipfile (без комментария —
-    в конце, иначе последняя сигнатура); EOCD нет — None: не zip, решает сам zipfile."""
-    size = f.seek(0, 2)
-    start = max(size - 0xFFFF - 22, 0)
-    f.seek(start)
-    tail = f.read()
-    eocd = len(tail) - 22 if tail[-22:-18] == b"PK\x05\x06" and tail[-2:] == b"\0\0" \
-        else tail.rfind(b"PK\x05\x06")
-    if not 0 <= eocd <= len(tail) - 22:
-        return None
-    entries, cd_size = struct.unpack_from("<HI", tail, eocd + 10)
-    eocd += start
-    if eocd >= 20:
-        f.seek(eocd - 20)
-        locator = f.read(20)
-        if locator[:4] == b"PK\x06\x07":  # ZIP64: размеры — в записи перед указателем
-            record = eocd - 20 - 56
-            for pos in (struct.unpack_from("<Q", locator, 8)[0], record):
-                if 0 <= pos <= record:
-                    f.seek(pos)
-                    data = f.read(56)
-                    if data[:4] == b"PK\x06\x06":
-                        entries, cd_size = struct.unpack_from("<QQ", data, 32)
-                        break
-    return entries, cd_size
-
-
 def _open_zip(path: Path) -> zipfile.ZipFile:
-    """ZipFile после своей проверки оглавления: файл в 1 ГиБ из одних записей занял бы ~9 ГиБ памяти."""
-    with open(path, "rb") as f:
-        found = zip_directory(f)
-    if found is not None and (found[0] > MAX_ENTRIES or found[1] > MAX_CD):
-        raise ApkError("в архиве слишком много файлов — это не похоже на приложение")
-    return zipfile.ZipFile(path)
+    return open_zip(path, ApkError, MAX_ENTRIES, MAX_CD)
 
 
 def read_apk(path: Path) -> ApkInfo:
@@ -116,11 +85,11 @@ def read_apk(path: Path) -> ApkInfo:
                 raise ApkError("в архиве нет AndroidManifest.xml — это не APK (наборы XAPK, APKS, APKM не подходят)")
             if z.getinfo("AndroidManifest.xml").file_size > MAX_MANIFEST:
                 raise ApkError("манифест APK слишком большой")
-            manifest = z.read("AndroidManifest.xml")
+            manifest = read_member(z, "AndroidManifest.xml", MAX_MANIFEST)
             v1 = sorted(n for n in names if V1_RE.match(n))
             if v1 and z.getinfo(v1[0]).file_size > MAX_V1:
                 raise ApkError("файл подписи v1 в APK слишком большой")
-            pkcs7 = z.read(v1[0]) if v1 else b""
+            pkcs7 = read_member(z, v1[0], MAX_V1) if v1 else b""
     except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, EOFError):
         raise ApkError("файл не APK: это не zip-архив или он повреждён") from None
     try:
@@ -163,86 +132,64 @@ def read_apk(path: Path) -> ApkInfo:
 
 
 def verifier_command() -> list[str]:
-    """Системный AOSP verifier; .jar позволяет использовать SDK Build Tools и на Windows без shell."""
+    """Locate the AOSP library in an SDK installation or the Debian package."""
     executable = os.environ.get("APPSHELF_APKSIGNER") or shutil.which("apksigner")
     if not executable:
         raise ApkError("проверка подписи APK недоступна: установите apksigner")
-    if executable.lower().endswith(".jar"):
-        java = shutil.which("java")
-        if not java:
-            raise ApkError("проверка подписи APK недоступна: установите Java для apksigner")
-        return [java, "-jar", executable]
-    return [executable]
+    tool = Path(executable).resolve()
+    jar = tool if tool.suffix.lower() == ".jar" else tool.parent / "lib" / "apksigner.jar"
+    if not jar.exists() and tool.suffix.lower() != ".jar":
+        jar = Path("/usr/share/java/apksig.jar")
+    helper = Path(__file__).parent / "data" / "VerifyApk.java"
+    return ["java", "-Xmx512m", "-cp", str(jar), "--source", "11", str(helper)]
 
 
-def _verify_process(args: list[str]):
+@dataclass(frozen=True)
+class Signature:
+    signer: str
+    lineage: tuple[tuple[str, bool], ...] = ()
+    ranges: tuple[tuple[int, int, str], ...] = ()
+
+    def rotation(self, old: str, new: str) -> int:
+        if not self.lineage or self.lineage[-1][0] != new or (old, True) not in self.lineage[:-1]:
+            return 0
+        return next((max(28, low) for low, high, cert in self.ranges if cert == new and high >= 28), 0)
+
+
+def verify_signature(path: Path) -> Signature:
+    """AOSP verifies the entire APK. Accept only the helper's closed, DN-free format."""
     try:
-        return subprocess.run([*verifier_command(), *args], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                              timeout=120)
+        result = subprocess.run([*verifier_command(), str(path.resolve())], stdin=subprocess.DEVNULL,
+                                 capture_output=True,
+                                encoding="ascii", errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         raise ApkError("не удалось проверить подпись APK — рабочая версия сохранена") from None
-
-
-def _verified_signer(output: str, sdk: int | None = None) -> str:
-    """Подписант из вывода `apksigner verify --print-certs`. При ротации v3.1 apksigner печатает подписанта на каждый
-    диапазон платформ («Signer (minSdkVersion=33, maxSdkVersion=…)»): берём действующего на sdk, без sdk — на самой
-    старой платформе, то есть прежний ключ, которым APK встаёт поверх уже установленного."""
-    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$", output, re.MULTILINE)
-    ranges = sorted((int(low), int(high), digest) for low, high, digest in re.findall(
-        r"^Signer \(minSdkVersion=(\d+), maxSdkVersion=(\d+)\) certificate SHA-256 digest: ([0-9a-fA-F]{64})$",
-        output, re.MULTILINE))
-    if ranges:
-        lows = [low for low, _, _ in ranges]
-        unique = not signers and len(set(lows)) == len(lows)  # по одному подписанту на диапазон
-        signers = [d for low, high, d in ranges if unique and (sdk is None or low <= sdk <= high)][:1]
-    if len(signers) != 1:
-        raise ApkError("APK не содержит ровно одного проверенного подписанта")
-    return signers[0].lower()
+    if result.returncode:
+        raise ApkError("криптографическая проверка APK не пройдена — проверьте файл и установку apksig")
+    ranges, lineage = [], []
+    invalid = ApkError("APK не содержит ровно одного проверенного подписанта для каждой версии Android")
+    for line in result.stdout.splitlines():
+        if m := re.fullmatch(r"signer ([0-9]{1,10}) ([0-9]{1,10}) ([0-9a-f]{64})", line):
+            ranges.append((int(m[1]), int(m[2]), m[3]))
+        elif m := re.fullmatch(r"ancestor (true|false) ([0-9a-f]{64})", line):
+            lineage.append((m[2], m[1] == "true"))
+        else:
+            raise invalid
+    ranges.sort()
+    if not ranges or any(lo > hi or i and lo <= ranges[i-1][1] for i, (lo, hi, _) in enumerate(ranges)):
+        raise invalid
+    return Signature(ranges[0][2], tuple(lineage), tuple(ranges))
 
 
 def verify_apk(path: Path) -> str:
-    """Проверить подпись и все подписанные данные по правилам Android; вернуть реального подписанта.
-
-    Никакого fallback к извлечению сертификата: отсутствие verifier, timeout и отказ проверки закрывают публикацию.
-    Набор нескольких подписантов нельзя представить одним SHA-256 в БД, поэтому такой APK тоже отклоняется.
-    """
-    result = _verify_process(["verify", "--print-certs", str(path.resolve())])
-    if result.returncode:
-        raise ApkError("криптографическая проверка APK не пройдена — файл повреждён или подпись недействительна")
-    return _verified_signer(result.stdout)
+    return verify_signature(path).signer
 
 
 def verified_rotation(path: Path, old_signer: str, new_signer: str) -> int:
-    """После verify_apk: проверенная AOSP цепочка с разрешённым переносом данных; минимальная API либо 0.
-
-    Наличие сертификата в блоке не считается цепочкой. apksigner проверяет подписи каждого перехода; дополнительно
-    проверяем конечный ключ и принятого предка с installed-data capability. При старом verifier/неизвестном формате
-    оставляем ручную смену. Результат — подсказка, автоматического принятия нового ключа нет.
-    """
-    if not old_signer or old_signer == new_signer:
-        return 0
     try:
-        result = _verify_process(["lineage", "--in", str(path.resolve()), "--print-certs"])
-        if result.returncode:
-            return 0
-        entries = re.findall(r"^Signer #\d+ in lineage certificate SHA-256 digest: ([0-9a-fA-F]{64})$"
-                             r"([\s\S]*?)(?=^Signer #\d+ in lineage certificate DN:|\Z)",
-                             result.stdout, re.MULTILINE)
-        if len(entries) < 2 or entries[-1][0].lower() != new_signer:
-            return 0
-        if not any(cert.lower() == old_signer and re.search(r"^Has installed data capability:\s*true$", rest,
-                                                          re.MULTILINE) for cert, rest in entries[:-1]):
-            return 0
-        # v3.1 может менять используемый ключ только с API 33: проверяем фактического подписанта каждой платформы.
-        for sdk in (28, 33):
-            checked = _verify_process(["verify", "--print-certs", "--min-sdk-version", str(sdk),
-                                       "--max-sdk-version", str(sdk), str(path.resolve())])
-            if checked.returncode == 0 and _verified_signer(checked.stdout, sdk) == new_signer:
-                return sdk
+        return verify_signature(path).rotation(old_signer, new_signer)
     except ApkError:
-        pass
-    return 0
+        return 0
 
 
 def extract_icon(path: Path) -> bytes | None:
@@ -260,7 +207,7 @@ def resource_label(path: Path) -> str:
     """Название из resources.arsc, если android:label — ссылка: русское, иначе без языка, иначе любое; не ссылка, нет
     таблицы или она не разбирается — ""."""
     with _open_zip(path) as z:
-        values = _resolve(z, "label")
+        values, _ = _resolve(z, "label")
     ranked = sorted(values, key=lambda v: (v[0] != "ru", v[0] != ""))
     return next((s.strip()[:200] for _, _, s in ranked if s.strip()), "")
 
@@ -268,30 +215,31 @@ def resource_label(path: Path) -> str:
 def resource_icon(path: Path) -> bytes | None:
     """Иконка по android:icon: PNG/WebP либо скомпилированная векторная/адаптивная иконка."""
     with _open_zip(path) as z:
-        names = sorted({s for _, _, s in _resolve(z, "icon")})
+        values, table = _resolve(z, "icon")
+        names = sorted({s for _, _, s in values})
         raster = _largest(z, [s for s in names if s.endswith(RASTER)])
         if raster is not None:
             return raster
-        from .apk_icons import render_icon
-        for name in names:
-            if name.endswith(".xml"):
-                try:
-                    return render_icon(z, name)
-                except (KeyError, ValueError, TypeError, IndexError, OverflowError, struct.error, UnicodeDecodeError,
-                        zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, EOFError):
-                    continue
+        from .apk_icons import render_icon, icon_budget
+        budget = icon_budget()
+        for name in [s for s in names if s.endswith(".xml")][:6]:
+            try:
+                return render_icon(z, name, table, budget)
+            except (KeyError, ValueError, TypeError, IndexError, OverflowError, struct.error,
+                    zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, EOFError):
+                continue
         return None
 
 
 def _largest(z: zipfile.ZipFile, names: list[str]) -> bytes | None:
     """PNG самой большой по пикселям картинки из names; ни одна не читается — None."""
     best = None
-    for name in names:
+    for name in names[:32]:
         try:
             if z.getinfo(name).file_size > ICON_MAX:
                 continue
             # Формат — по содержимому, а не по имени: без formats= под ic_launcher.png открылся бы и EPS (Ghostscript)
-            img = Image.open(io.BytesIO(z.read(name)), formats=("PNG", "WEBP"))
+            img = Image.open(io.BytesIO(read_member(z, name, ICON_MAX)), formats=("PNG", "WEBP"))
             if img.width * img.height > ICON_PIXELS:
                 continue
             img.load()
@@ -306,18 +254,20 @@ def _largest(z: zipfile.ZipFile, names: list[str]) -> bytes | None:
     return out.getvalue()
 
 
-def _resolve(z: zipfile.ZipFile, attr: str) -> list[tuple[str, int, str]]:
-    """Строковые значения ресурса, на который ссылается атрибут attr <application>: [(язык, плотность, строка)]."""
+def _resolve(z: zipfile.ZipFile, attr: str):
+    """Return string resources and the indexed table for referenced icon layers."""
     try:
-        if z.getinfo("AndroidManifest.xml").file_size > MAX_MANIFEST:
-            return []
-        ref = _manifest(z.read("AndroidManifest.xml")).get("application", {}).get(attr)
-        if not isinstance(ref, Ref) or z.getinfo("resources.arsc").file_size > MAX_ARSC:
-            return []
-        return _arsc(z.read("resources.arsc"), ref.id)
-    except (KeyError, struct.error, IndexError, ValueError, UnicodeDecodeError, zipfile.BadZipFile, zlib.error,
+        ref = _manifest(read_member(z, "AndroidManifest.xml", MAX_MANIFEST)).get("application", {}).get(attr)
+        if not isinstance(ref, Ref):
+            return [], None
+        data = read_member(z, "resources.arsc", MAX_ARSC)
+        pool, types = _arsc_index(data)
+        values = _arsc_lookup(data, pool, types.get((ref.id >> 24, (ref.id >> 16) & 0xFF), ()), ref.id)
+        strings = [(lang, density, value) for lang, density, value in values if isinstance(value, str)]
+        return strings, (data, pool, types)
+    except (KeyError, struct.error, IndexError, ValueError, zipfile.BadZipFile, zlib.error,
             RuntimeError, NotImplementedError, EOFError):
-        return []
+        return [], None
 
 
 def android_version(sdk: int) -> str:
@@ -420,18 +370,6 @@ def _chunks(data: bytes, pos: int, end: int):
             raise ValueError("узел таблицы ресурсов")
         yield ctype, chead, pos, pos + size
         pos += size
-
-
-def _arsc(data: bytes, res_id: int) -> list[tuple[str, int, str]]:
-    """Строковые значения ресурса res_id из resources.arsc (ResTable_package → ResTable_type по конфигурациям):
-    [(язык, плотность, строка)]; значение не строкой (ссылка, число) — мимо."""
-    return [(lang, density, value) for lang, density, value in _arsc_values(data, res_id) if isinstance(value, str)]
-
-
-def _arsc_values(data: bytes, res_id: int) -> list[tuple[str, int, str | int | Ref]]:
-    """Typed resource values: drawable filenames, aliases and colors used by adaptive icon layers."""
-    pool, types = _arsc_index(data)
-    return _arsc_lookup(data, pool, types.get((res_id >> 24, (res_id >> 16) & 0xFF), ()), res_id)
 
 
 def _arsc_index(data: bytes) -> tuple[bytes | None, dict[tuple[int, int], list[tuple[int, int, int]]]]:

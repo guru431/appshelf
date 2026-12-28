@@ -120,6 +120,28 @@
     });
   }
   document.querySelectorAll('[data-device-form]').forEach(function (form) {
+    var detect = form.querySelector('[data-device-detect]');
+    var hints = navigator.userAgentData;
+    detect.hidden = !(hints ? hints.platform === 'Android' : /Android/.test(navigator.userAgent));
+    detect.addEventListener('click', async function () {
+      var values = {};
+      if (hints && hints.getHighEntropyValues) {
+        try { values = await hints.getHighEntropyValues(['platform','platformVersion','architecture','bitness']); }
+        catch (_) {}
+      }
+      var version = values.platformVersion;
+      if (!version && /Firefox\//.test(navigator.userAgent)) {
+        var match = navigator.userAgent.match(/Android ([\d.]+)/);
+        version = match && match[1];
+      }
+      var label = /^(7|8)\.1\b/.test(version) ? version.slice(0, 3) : (version || '').split('.')[0];
+      var choice = Array.from(form.elements.sdk.options).find(function (o) { return o.text === label; });
+      if (choice) form.elements.sdk.value = choice.value;
+      var abi = {'arm64':'arm64-v8a', 'arm32':'armeabi-v7a,armeabi', 'x8664':'x86_64', 'x8632':'x86'}[values.architecture + values.bitness];
+      if (abi) form.elements.abi.value = abi;
+      form.querySelector('[data-device-saved]').textContent = choice ?
+        'Проверьте версию и поддержку 32-битных приложений перед сохранением.' : 'Браузер не сообщил версию Android. Выберите её вручную.';
+    });
     form.addEventListener('submit', function (event) {
       event.preventDefault();
       var next = {sdk: Number(form.elements.sdk.value), abi: form.elements.abi.value};

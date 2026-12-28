@@ -470,3 +470,14 @@ def test_unresolvable_name_is_fetch_error():
         raise socket.gaierror("no such name")
     with pytest.raises(net.FetchError, match="не найден"):
         net.Http(resolve=resolve, connect=Server()).head("https://nope.example/x.apk")
+
+
+def test_unicode_request_and_bad_redirect_are_handled():
+    server = Server(Resp(302, {"Location": "https://["}))
+    http = net.Http(resolve=fake_resolve("8.8.8.8"), connect=server)
+    with pytest.raises(net.FetchError):
+        http.head("https://bank.example/Я.apk?имя=1%20")
+    assert server.requests[0][3] == "/%D0%AF.apk?%D0%B8%D0%BC%D1%8F=1%20"
+    http.resolve = lambda *a: (_ for _ in ()).throw(UnicodeError())
+    with pytest.raises(net.FetchError):
+        http.head("https://invalid.example/a")

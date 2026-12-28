@@ -11,12 +11,30 @@ import (
     "os"
     "path/filepath"
     "strings"
+    "time"
 )
 
 var errState=errors.New("Apple device state storage unavailable")
 var stateMagic=[]byte("ASADI1")
 var machineIDPath="/etc/machine-id"
 type deviceState struct { path string }
+
+func loginState(config string,secondStep bool) (*deviceState,error) {
+    staged:=&deviceState{path:filepath.Join(config,"auth-adi-state")}
+    if secondStep {
+        if info,err:=os.Stat(staged.path); err==nil {
+            age:=cookieNow().Sub(info.ModTime())
+            if age>=0 && age<10*time.Minute { return staged,nil }
+        }
+    }
+    if err:=os.Remove(staged.path); err!=nil && !os.IsNotExist(err) { return nil,err }
+    active:=&deviceState{path:filepath.Join(config,"adi-state")}
+    if err:=active.usable(); err!=nil { return nil,err }
+    if raw,err:=active.Get("anisette-v4"); err==nil {
+        if err:=staged.Set("anisette-v4",raw); err!=nil { return nil,err }
+    }
+    return staged,nil
+}
 
 func atomicWrite(path string,data []byte) error {
     file,err:=os.CreateTemp(filepath.Dir(path),".auth-*")
@@ -59,9 +77,10 @@ func (s *deviceState) Get(key string) ([]byte,error) {
 // permissions, corruption) is no reason to refuse: upstream ignores it and provisions anew, and a successful
 // login atomically replaces the file. Only a missing machine-id would make that save fail after Apple's answer.
 func (s *deviceState) usable() error {
-    if _,err:=s.Get("anisette-v4"); err==nil || os.IsNotExist(err) { return nil }
+    _,loadErr:=s.Get("anisette-v4")
+    if loadErr==nil { return nil }
     if _,err:=stateCipher(make([]byte,16)); err!=nil { return errState }
-    event("state_reset",0)
+    if !os.IsNotExist(loadErr) { event("state_reset",0) }
     return nil
 }
 func (s *deviceState) Set(key string,data []byte) error {

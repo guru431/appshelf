@@ -44,8 +44,8 @@ AppShelf keeps Apple's DRM intact. Use the Apple ID that owns the app under **Me
 ### Android
 
 - **Choose a source.** Search RuStore, F-Droid, IzzyOnDroid, Google Play, AppGallery and APKPure. Add releases from GitHub, Codeberg or GitLab, select a 4PDA attachment, paste an HTTPS link or upload your own APK up to 1 GiB. Interrupted uploads can resume.
-- **Compare builds.** See the source, size, signing key, Android requirements and CPU architecture side by side. Save device profiles in your browser to check compatibility and get F-Droid build suggestions.
-- **Review signing changes.** AppShelf runs `apksigner verify` before publishing. If the signing key changes, the new build waits for review while the existing APK stays available.
+- **Compare builds.** See the source, size, signing key, Android requirements and CPU architecture side by side. Save device profiles in your browser to check compatibility and get F-Droid build suggestions. On Android you can fill in the OS version locally when the browser provides it.
+- **Review signing changes.** AppShelf checks each APK with AOSP’s `apksig` verifier before publishing. If the signing key changes, the new build waits for review while the existing APK stays available.
 - **Download a single APK.** Split packages, XAPK and APKS are unsupported. [Google Play downloads](docs/guide.md#google-play) require a separate connection. Paid apps stay on the purchaser's personal shelf.
 
 ### People, updates and sharing
@@ -130,7 +130,7 @@ A single Uvicorn process serves the panel and runs the download worker. A dedica
 | [Русское описание](README.ru.md) | Full project overview in Russian |
 | [Installation and operations](docs/guide.md) | Server setup, deployments, accounts, mail and troubleshooting |
 | [Apple](docs/guide.md#apple-catalog) · [Android](docs/guide.md#android) | Finding, saving, installing and updating apps |
-| [Integrity checks](docs/guide.md#integrity-check) · [Backups](docs/guide.md#backups) | Checking IPA and APK hashes, taking database snapshots and restoring the server |
+| [Integrity checks](docs/guide.md#integrity-check) · [Backups](docs/guide.md#backups) | Checking IPA and APK hashes, taking daily or one-off database snapshots with optional `age` encryption and restoring the server |
 | [Screenshot gallery](docs/screenshots/README.md) | Desktop and mobile views, demo data and reproduction |
 | [ipatool fork](ipatool/README.md) · [Sign-in client](ipatool/auth/README.md) | Upstream versions, patches and builds (Russian) |
 | [Design documents](docs/superpowers/specs/) | Original design and subsequent changes (Russian) |

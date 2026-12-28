@@ -165,6 +165,10 @@ class Ipatool:
                 _kill(proc)
                 proc.communicate()
                 raise IpatoolError("timeout", f"ipatool не уложился в {timeout:.0f} с") from None
+            except BaseException:
+                _kill(proc)
+                proc.communicate()
+                raise
         data = _last_json(out)
         if proc.returncode == 0:
             if data is None:

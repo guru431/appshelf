@@ -75,14 +75,17 @@ def _number(value):
     return number
 
 
-def render_icon(archive, name):
-    if archive.getinfo("resources.arsc").file_size > apk.MAX_ARSC:
-        raise ValueError("resources too large")
-    resources = archive.read("resources.arsc")
-    pool, types = apk._arsc_index(resources)  # таблица разбирается один раз на иконку
-    # Общий бюджет иконки: байты файлов, шаги (ссылки, файлы, узлы), просмотренные чанки типов, размер SVG.
-    # Ветвящиеся слои и цепочки ссылок иначе множат работу: маленький APK держал бы обработчик часами.
-    budget = {"files": apk.ICON_MAX, "steps": MAX_STEPS, "chunks": MAX_CHUNKS, "svg": MAX_SVG}
+def icon_budget():
+    return {"files": apk.ICON_MAX, "steps": MAX_STEPS, "chunks": MAX_CHUNKS, "svg": MAX_SVG}
+
+
+def render_icon(archive, name, table=None, budget=None):
+    if table is None:
+        resources = apk.read_member(archive, "resources.arsc", apk.MAX_ARSC)
+        table = resources, *apk._arsc_index(resources)
+    resources, pool, types = table
+    if budget is None:
+        budget = icon_budget()
     found, built = {}, {}  # id → значения ресурса; файл → (узел, его доля SVG)
 
     def spend(kind, amount=1):
@@ -182,7 +185,7 @@ def render_icon(archive, name):
             href = "data:image/png;base64," + base64.b64encode(png).decode()
             spend("svg", len(href))
             return ET.Element("image", width="108", height="108", href=href)
-        tag, attrs, children = _tree(archive.read(value))
+        tag, attrs, children = _tree(apk.read_member(archive, info, apk.ICON_MAX))
         if tag == "vector":
             width, height = (_number(attrs[k]) for k in ("viewportWidth", "viewportHeight"))
             if not 0 < width <= 4096 or not 0 < height <= 4096:

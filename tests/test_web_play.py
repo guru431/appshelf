@@ -350,3 +350,16 @@ def test_connect_play_while_another_shelf_downloads(pweb, connects):
     with hold(pweb.cfg.download_lock):
         response = pweb.client.post(f"/google/{pweb.gid}/play", data={"oauth_token": OAUTH}, follow_redirects=False)
     assert response.status_code == 303 and len(connects.calls) == 1
+
+
+def test_ownership_checked_again_after_play_exchange(pweb, cfg, conn, clock, monkeypatch):
+    from appshelf import jobs
+
+    def exchange(*args, **kw):
+        with pweb.app.state.w.conn() as current:
+            jobs.remove_google(cfg, current, pweb.gid, 1)
+        return "discarded", {}
+
+    monkeypatch.setattr(play, "_exchange", exchange)
+    response = pweb.client.post(f"/google/{pweb.gid}/play", data={"oauth_token": OAUTH})
+    assert response.status_code == 404 and not play.token_dir(cfg, pweb.gid).exists()

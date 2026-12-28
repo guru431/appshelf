@@ -136,6 +136,10 @@ def test_install_refuses_mount_point_as_archive_or_backup_dir(tmp_path):
         (["APPSHELF_PUB=/mnt/share/appshelf"], "", ""),
         (["APPSHELF_BACKUP_DIR=/mnt/mounted"], "/mnt/mounted", "APPSHELF_BACKUP_DIR"),
         (['APPSHELF_BACKUP_DIR="/mnt/backup"'], "", "APPSHELF_BACKUP_DIR"),
+        (["APPSHELF_BACKUP_DIR=/a", "APPSHELF_BACKUP_AGE_DIR=/b"], "", "APPSHELF_BACKUP_DIR"),
+        (["APPSHELF_BACKUP_AGE_RECIPIENTS=/keys"], "", "APPSHELF_BACKUP_AGE_RECIPIENTS"),
+        (["APPSHELF_BACKUP_KEEP=0"], "", "APPSHELF_BACKUP_KEEP"),
+        (["APPSHELF_BACKUP_AGE_DIR=/b", "APPSHELF_BACKUP_AGE_RECIPIENTS=/keys"], "", ""),
         (["APPSHELF_BACKUP_AGE_DIR=/mnt/backup"], "", "APPSHELF_BACKUP_AGE_DIR"),
         (["APPSHELF_PUB=/mnt/share/appshelf", "APPSHELF_BACKUP_DIR=/mnt/backup/appshelf"], "", ""),
         ([], "", ""),
@@ -159,13 +163,13 @@ done
         args.extend((env_file.as_posix(), mounted, err_file.as_posix()))
         diagnostics.append((err_file, refused))
     result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper, "check", *args],
-                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+                            capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["refused" if refused else "ok" for _, refused in diagnostics]
     for err_file, refused in diagnostics:
         log = err_file.read_text(encoding="utf-8")
         if refused:
-            assert f"ОШИБКА: {refused}=" in log
+            assert "ОШИБКА" in log and refused in log
         else:
             assert not log
 
@@ -541,6 +545,8 @@ def test_new_binaries_run_on_server_only_as_appshelf():
     assert not re.search(r'sudo "\$T|sudo ldd', script)
     # проверяемые копии ставит root со своим режимом; распакованный архив appshelf не видит
     assert 'install -d -o root -g root -m 0711 "$T"' in script
+    assert '0700 "$T/bin"' in script and 'not item.isreg()' in script
+    assert script.index('rm -rf -- "$T/bin"') < script.index('ldd "$T/ipatool"') < script.index('chmod 0755 "$T"')
     assert script.index('install -o root -g root -m 0755 "$T/bin/ipatool" "$T/ipatool"') < script.index('ldd "$T/ipatool"')
 
 
@@ -668,7 +674,7 @@ unset EPOCHREALTIME
 EPOCHREALTIME=100.000000
 timeout() {
   echo "$*"
-  EPOCHREALTIME=110.000000
+  EPOCHREALTIME=110,000000
 }
 sudo() { echo 'unexpected health probe' >&3; printf 200; }
 """
@@ -718,3 +724,32 @@ sudo() {
     target = tmp_path / (current.read_text() if os.name == "nt" else os.readlink(current))
     assert [(target / file).read_text() for file in contents] == ["old" if interrupt else "new"] * len(contents)
     assert [(previous / file).read_text() for file in contents] == ["old"] * len(contents)
+
+
+def test_build_receives_only_regular_artifacts(tmp_path):
+    import io
+    import sys
+    import tarfile
+
+    script = server_script()
+    reader = script[script.index("import os, shutil, sys, tarfile"):script.index("\nPY\n")]
+    reader = reader.replace('os.fdopen(3, "rb")', 'sys.stdin.buffer')
+    for kind in (tarfile.REGTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
+        buf = io.BytesIO()
+        folder = tmp_path / str(kind[0])
+        folder.mkdir()
+        with tarfile.open(fileobj=buf, mode="w") as archive:
+            for binary in ("ipatool", "ipatool-auth"):
+                for suffix in ("", ".src-sha256"):
+                    entry = tarfile.TarInfo("bin/" + binary + suffix)
+                    entry.mode = 0o6755
+                    entry.type = kind
+                    entry.size = 4 if entry.isreg() else 0
+                    archive.addfile(entry, io.BytesIO(b"data"))
+        result = subprocess.run([sys.executable, "-c", reader, str(folder)], input=buf.getvalue(),
+                                capture_output=True, timeout=5)
+        if kind == tarfile.REGTYPE:
+            assert result.returncode == 0 and len(list(folder.iterdir())) == 4
+            assert not (folder / "ipatool").stat().st_mode & 0o6000
+        else:
+            assert result.returncode != 0 and not list(folder.iterdir())

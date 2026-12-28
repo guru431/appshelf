@@ -170,6 +170,7 @@ main > .hint { margin-left: 4px; margin-right: 4px; }
 .err { color: var(--err); }
 .done { color: var(--ok); white-space: nowrap; }
 .date { white-space: nowrap; }  /* Chrome переносит «2024-05-⏎01» после дефиса */
+.whats-new p { white-space: pre-line; }
 .whats-new { overflow-wrap: anywhere; }  /* текст источника: адреса без пробелов */
 .empty { padding: 48px 16px; color: var(--muted); text-align: center; }
 .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--fill); color: var(--muted);
@@ -277,7 +278,7 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 .action-list .danger { margin-top: 8px; border-top: 1px solid var(--line);
                        background-color: var(--raised); }  /* --err на --errtint поверх --raised — 3.96:1 в тёмной теме */
 [hidden] { display: none !important; }
-.shelf-filter select, dialog select { min-height: 44px; max-width: 100%; padding: 8px; border-radius: 10px;
+select { min-height: 44px; max-width: 100%; padding: 8px; border-radius: 10px;
                                     border: 1px solid var(--line); background: var(--raised); color: var(--fg); font: inherit; }
 .shelf-search { padding: 0; margin-bottom: 10px; border-radius: 14px; }
 .shelf-search > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 10px 12px;
@@ -292,7 +293,7 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 .shelf-filter .field input { min-height: 44px; padding-top: 8px; padding-bottom: 8px; font-size: 16px; }
 .shelf-filter .field button { flex: none; padding: 8px 12px; }
 .shelf-filter-options { display: grid; gap: 8px; }
-.shelf-filter select { width: 100%; min-width: 0; font-size: 14px; }
+.shelf-filter select { width: 100%; min-width: 0; }
 @media (min-width: 600px) { .shelf-filter-options { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 /* вход и гость: оформление — значок в углу, не над логотипом */
 .theme-entry { position: absolute; z-index: 10; top: calc(8px + env(safe-area-inset-top));
@@ -300,6 +301,8 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 .theme-entry summary { display: flex; width: 44px; padding: 0; border-radius: 50%; }
 .theme-entry summary svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .guest-main { padding-top: calc(60px + env(safe-area-inset-top)); }
+[data-apk-comparison] .bar > label { min-width: 0; max-width: 100%; }
+[data-apk-comparison] select { width: 100%; }
 .apk-comparison { width: 100%; font-size: .85rem; table-layout: fixed; }
 .apk-comparison th, .apk-comparison td { overflow-wrap: anywhere; text-align: left; vertical-align: top; padding: 4px; }
 .apk-comparison .different th { font-weight: bold; }
@@ -353,6 +356,7 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 .file-pick input:disabled + .btn { color: var(--muted); }
 /* «Есть обновление для меня» над Android-карточками (скрипт install_hints) */
 .mine-filter { margin: 0 4px 12px; font-size: 15px; }
+select, .apk-version select, .source-choice select, [data-device-form] select { font-size: 16px; }
 </style>
 </head>
 <body>
@@ -434,8 +438,8 @@ dialog .close { float: right; margin: -8px -8px 8px 8px; }
 <div class="banner">Вход в Apple ID {{ acct.email }} истёк — <a href="/login?{{ relogin }}">войти заново</a>, задания ждут.</div>
 {%- endif %}
 {% block main %}{% endblock %}</main>
-<script src="/pwa/device-profile.js?v=4"></script>
-<script>
+<script src="/pwa/device-profile.js?v=5"></script>
+<script nonce="{{ nonce }}">
 function fitSheets() {
   document.querySelectorAll('details.pop[open] > .sheet').forEach(function(sheet) {
     sheet.style.setProperty('--sheet-top', Math.ceil(sheet.getBoundingClientRect().top) + 'px');
@@ -452,8 +456,9 @@ if (stickyHeader) {
   new ResizeObserver(headerOffset).observe(stickyHeader);
 }
 </script>
-<script>
+<script nonce="{{ nonce }}">
 addEventListener('change', function (e) {
+  if (e.target.matches('[data-auto-submit]')) e.target.form.submit();
   if (!e.target.matches('[data-apk-select]')) return;
   var option = e.target.selectedOptions[0], card = e.target.closest('.app');
   card.querySelector('[data-apk-download]').href = option.value;
@@ -468,7 +473,10 @@ addEventListener('change', function (e) {
   notice.textContent = option.dataset.notice;
   notice.hidden = !notice.textContent;
   var tag = card.querySelector('[data-notice-tag]');
-  if (tag) tag.hidden = true;
+  if (tag) {
+    tag.textContent = option.dataset.noticeLabel || '';
+    tag.hidden = !tag.textContent;
+  }
   var warning = card.querySelector('[data-apk-warning]');
   warning.textContent = option.dataset.warning;
   warning.hidden = !option.dataset.warning;
@@ -487,7 +495,7 @@ addEventListener('change', function (e) {
 addEventListener('click', function (e) {
   if (e.target.matches('[data-choose-build]')) {
     var select = e.target.closest('.app').querySelector('[data-apk-select]');
-    select.selectedIndex = e.target.previousElementSibling.selectedIndex;
+    select.selectedIndex = e.target.previousElementSibling.querySelector('select').selectedIndex;
     select.dispatchEvent(new Event('change', {bubbles:true}));
     select.focus();
   }
@@ -499,22 +507,28 @@ addEventListener('click', function (e) {
   button.setAttribute('aria-expanded', String(!panel.hidden));
 });
 </script>
-<script>
+<script nonce="{{ nonce }}">
 var dialogOpener;
 addEventListener('click', function(e) {
   var opener = e.target.closest && e.target.closest('[data-dialog]');
   if (opener) {
     var dialog = document.getElementById(opener.dataset.dialog);
     if (dialog) { var pop = opener.closest('details'); dialogOpener = pop ? pop.querySelector('summary') : opener; if (pop) pop.open = false; dialog.showModal(); }
+    if (dialog && opener.hasAttribute('data-pick-apk')) dialog.querySelector('input[type=file]').focus();
   }
   var close = e.target.closest && e.target.closest('[data-close]');
   if (close) close.closest('dialog').close();
 });
 document.querySelectorAll('dialog').forEach(function(d) { d.addEventListener('close', function() { if (dialogOpener) dialogOpener.focus(); }); });
-addEventListener('change', function(e) {
-  if (!e.target.matches('select[name="source"]')) return;
-  var warning = e.target.form.querySelector('[data-source-warning]');
-  if (warning) warning.hidden = e.target.value !== 'apkpure';
+document.querySelectorAll('[data-source-warning]').forEach(function(warning) {
+  var fields = warning.closest('form').elements;
+  function updateRisk() {
+    var source = fields.source.value;
+    warning.hidden = source !== 'apkpure' && !(source === 'link' && /apkpure/i.test(fields.ref.value));
+  }
+  fields.source.addEventListener('change', updateRisk);
+  fields.ref.addEventListener('input', updateRisk);
+  updateRisk();
 });
 addEventListener('keydown', function(e) {
   if (e.key === 'Escape') document.querySelectorAll('details.pop[open]').forEach(function(d) { d.open = false; d.querySelector('summary').focus(); });
@@ -529,6 +543,16 @@ copied.setAttribute('role', 'status');
 copied.setAttribute('data-copy-status', '');
 copied.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';
 document.body.append(copied);
+document.querySelectorAll('[data-share]').forEach(function (b) {
+  if (!b.dataset.copy) b.dataset.copy = b.previousElementSibling.textContent;
+  if (!navigator.share) return;
+  var share = document.createElement('button');
+  share.type = 'button';
+  share.className = b.className;
+  share.textContent = 'Поделиться';
+  share.addEventListener('click', function () { navigator.share({url:b.dataset.copy}).catch(function () {}); });
+  b.after(share);
+});
 var manualCopy = new WeakMap();
 addEventListener('click', function (e) {   // «Скопировать ссылку»: адрес — в data-copy; буфер недоступен — показать адрес
   var b = e.target.closest && e.target.closest('[data-copy]');
@@ -558,10 +582,10 @@ addEventListener('click', function (e) {   // «Скопировать ссыл�
   }, show);
 });
 </script>
-<script src="/pwa/apk-transfers.js?v=3" data-upload-user="{{ who.id if who else '' }}"></script>
+<script src="/pwa/apk-transfers.js?v=4" data-upload-user="{{ owner.id if public and owner else who.id if who else '' }}"></script>
 {% include "apk_upload_script.html" %}
 {% if busy %}
-<script>
+<script nonce="{{ nonce }}">
 (function () {
   var seen = {{ statuses | default('null') | safe }};
   var page = {{ page_url | default(here) | tojson }};
@@ -588,7 +612,7 @@ addEventListener('click', function (e) {   // «Скопировать ссыл�
     }).catch(function () {});
   }, 3000);
   function editing() {
-    if (document.querySelector('details[open]:not(.shelf-search), dialog[open], .qr-toggle[aria-expanded="true"]')) return true;
+    if (document.querySelector('details[open]:not(.shelf-search), [data-device-profile][open], form[aria-busy="true"], [data-upload-tray]:not([hidden]), dialog[open], .qr-toggle[aria-expanded="true"]')) return true;
     if (Array.prototype.some.call(document.querySelectorAll('[data-apk-select]'), function (s) {
       return Array.prototype.some.call(s.options, function (o) { return o.selected !== o.defaultSelected; });
     })) return true;

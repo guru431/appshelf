@@ -105,7 +105,9 @@ def test_login_link_for_member(web, conn, cfg, clock):
 def test_logout_everywhere_for_member(web, conn, cfg, clock):
     p, member = member_client(web, cfg, conn, clock)
     assert member.get("/", follow_redirects=False).status_code == 200
+    token = people.create_link(conn, people.LOGIN, "", p.user_id, clock.iso())
     r = web.client.post(f"/admin/users/{p.user_id}/logout-all", follow_redirects=False)
+    assert web.new_browser().get(f"/l/{token}").status_code == 400
     assert r.status_code == 303 and r.headers["location"] == "/admin"
     assert member.get("/", follow_redirects=False).status_code == 303
 

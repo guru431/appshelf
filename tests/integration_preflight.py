@@ -71,14 +71,13 @@ def main(argv=None):
         os.environ["APPSHELF_APKSIGNER"] = str(args.apksigner.resolve())
     elif executable := env.get("APPSHELF_APKSIGNER"):
         os.environ["APPSHELF_APKSIGNER"] = executable
-    from appshelf.apk import verifier_command
+    from appshelf.apk import verify_apk
 
     failed = False
     checks = [
         ("Chromium UI and 4PDA", lambda: browser_probe(network=False)),
         ("Browser uploads over local HTTP", browser_probe),
-        ("APK signatures", lambda: subprocess.run(
-            [*verifier_command(), "version"], capture_output=True, check=True, timeout=8)),
+        ("APK signatures", lambda: verify_apk(Path(__file__).parent / "data" / "apk-signatures" / "v31-rotated-6.apk")),
         ("F-Droid signatures", lambda: [
             subprocess.run([program, *arguments], capture_output=True, check=True, timeout=8)
             for program, arguments in (("java", ["-version"]), ("javac", ["-version"]),

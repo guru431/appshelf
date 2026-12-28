@@ -77,7 +77,10 @@ class Document(HTMLParser):
             self._title = False
         if tag == "a":
             if self._link:
-                self.links.append(Link(" ".join("".join(self._parts).split())[:240], urljoin(FORUM, self._link)))
+                try:
+                    self.links.append(Link(" ".join("".join(self._parts).split())[:240], urljoin(FORUM, self._link)))
+                except ValueError:
+                    pass
             self._link, self._parts = "", []
 
     def identity(self) -> str:

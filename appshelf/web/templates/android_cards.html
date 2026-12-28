@@ -32,7 +32,7 @@
       {%- if a.package in fresh %}{% set d = v.available_at or v.downloaded_at %} <span class="tag new">новая версия · {{ d[8:10] }}.{{ d[5:7] }}</span>{% endif %}
       {%- if a.pending %} <span class="tag">подпись сменилась</span>{% endif %}
       {%- if a.paid %} <span class="tag">купленное</span>{% endif %}
-      {%- if notice %} <span class="tag" data-notice-tag>{{ notices[notice] }}</span>{% endif %}</div>
+      <span class="tag" data-notice-tag{% if not notice %} hidden{% endif %}>{{ notices.get(notice, '') }}</span></div>
     {% if a.paid %}<div class="meta">Купленное в Google Play: может потребовать Play Store для проверки лицензии.</div>{% endif %}
     <div class="meta" data-notice{% if not notice %} hidden{% endif %}>{{ notice }}</div>
     {% if edit %}
@@ -62,7 +62,8 @@
       {% for x in choices %}
         {% set link = app_url(a.package) ~ ('?version=' ~ x['id'] if x['id'] != v['id'] else '') %}
         <option value="{{ url(x['dir'], apk_name(a.package, x['version_name'])) }}"{% if x['id'] == v['id'] %} selected{% endif %}
-          data-note="{{ a.notes[x.id] }}" data-notice="{{ x.provenance }}"
+          data-note="{{ a.notes[x.id] }}" data-notice="{{ notice if x.id == v.id else x.provenance }}"
+          data-notice-label="{{ notices.get(notice if x.id == v.id else x.provenance, '') }}"
           data-icon="{{ url(x['dir'], 'icon.png') }}?v=2" data-meta="{{ version_meta(a, x) }}"
           data-warning="{{ version_warning(a, x) }}" data-link="{{ link }}"
           data-min="{{ x['min_sdk'] }}" data-target="{{ x['target_sdk'] }}" data-abis="{{ x['abis'] }}" data-rotation="{{ x['rotation_min_sdk'] }}"
@@ -83,7 +84,7 @@
           data-signer="{{ x.signer }}" data-android="{{ android_version(x.min_sdk) }}"
           data-min="{{ x.min_sdk }}" data-target="{{ x.target_sdk }}" data-rotation="{{ x.rotation_min_sdk }}"
           data-abis="{{ x.abis }}">{{ build_label(x) }}</option>{% endfor %}
-      </select><button type="button" data-choose-build class="sm secondary">Выбрать эту сборку</button></label>{% endfor %}
+      </select></label><button type="button" data-choose-build class="sm secondary">Выбрать эту сборку</button>{% endfor %}
       </div>
       <table class="apk-comparison"><thead><tr><th scope="col">Свойство</th><th scope="col">Сборка 1</th><th scope="col">Сборка 2</th></tr></thead>
       <tbody>{% for field in ('Код версии', 'Дата загрузки', 'Размер', 'Источник', 'Ключ подписи', 'Минимальная Android', 'Архитектура', 'Совместимость') %}
@@ -172,6 +173,7 @@
       <a class="btn secondary" href="{{ post_url('/android/4pda/topic') }}&amp;{{ {'url': a.source_page} | urlencode }}">Выбрать новую версию в теме</a>
       {%- endif %}
       {% if v %}<button type="button" class="secondary" data-dialog="versions-{{ a.package }}">Версии и закрепления</button>{% endif %}
+      <button type="button" class="secondary" data-dialog="source-{{ a.package }}" data-pick-apk>Загрузить APK-версию</button>
       <button type="button" class="secondary" data-dialog="source-{{ a.package }}">Сменить источник</button>
       <a class="btn danger" href="{{ post_url(prefix ~ '/apps/' ~ a.package ~ '/remove') }}">Снять с полки</a></div>
   </details>
@@ -200,9 +202,9 @@
       {% for s in ('rustore', 'appgallery', 'fdroid', 'fdroid_archive', 'izzy', 'apkpure', 'link', 'play') if s != 'play' or play_accounts %}<option value="{{ s }}"{% if selected == s %} selected{% endif %}>{{ sources[s] }}</option>{% endfor %}</select></label>
       {% if play_accounts %}<label>Аккаунт для Google Play<select name="account">{% for g in play_accounts %}
       <option value="{{ g.id }}"{{ ' selected' if failed and change.account == g.id }}>{{ g.email }}</option>{% endfor %}</select></label>{% endif %}
-      {% if a.package in paused %}<label><input name="cancel_wait" type="checkbox" required value="1">Отменить ожидание Google Play и проверить другой источник</label>{% endif %}
-      <label>Для сайта: страница магазина или ссылка на APK<input name="ref" type="url" placeholder="https://…" value="{{ change.link or change.ref if failed and selected == 'link' else a.source_ref if a.source == 'link' else '' }}"></label>
-      <label class="check" data-source-warning{% if selected != 'apkpure' %} hidden{% endif %}><input type="checkbox" name="ack" value="1"{{ ' checked' if failed and change.ack }}>Понимаю риск APKPure: без сверки с RuStore подлинность источника не подтверждена</label>
+      {% if a.package in paused %}<label class="check"><input name="cancel_wait" type="checkbox" required value="1">Отменить ожидание Google Play и проверить другой источник</label>{% endif %}
+      <label>Для сайта: страница магазина или ссылка на APK<input name="ref" inputmode="url" placeholder="https://…" value="{{ change.link or change.ref if failed and selected == 'link' else a.source_ref if a.source == 'link' else '' }}"></label>
+      <label class="check" data-source-warning{% if selected not in ('link', 'apkpure') %} hidden{% endif %}><input type="checkbox" name="ack" value="1"{{ ' checked' if failed and change.ack }}>Понимаю риск APKPure: без сверки с RuStore подлинность источника не подтверждена</label>
       <p class="install"><button>Сменить источник</button></p>
     </form>
     <h3>Добавить версию своим файлом</h3>
@@ -245,7 +247,7 @@
    диалог «Как установить» для «?» у карточки. Там же — отметка «скачано в этом браузере»: «Скачать APK» запоминает
    пакет и versionCode в localStorage, сервер о ней не знает. #}
 {% macro install_hints() %}
-<script>
+<script nonce="{{ nonce }}">
 (function () {
   var KEY = 'appshelf-apk-downloads';
   function load() { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } }

@@ -97,7 +97,9 @@ def create_user(c, name: str, role: str, invite_id: int | None, now: str) -> int
 
 
 def bump_epoch(c, uid: int) -> None:
-    c.execute("UPDATE users SET epoch = epoch + 1 WHERE id=?", (uid,))
+    with store.tx(c):
+        c.execute("UPDATE users SET epoch = epoch + 1 WHERE id=?", (uid,))
+        c.execute("DELETE FROM links WHERE user_id=? AND kind=?", (uid, LOGIN))
 
 
 def delete_user_row(c, uid: int) -> None:

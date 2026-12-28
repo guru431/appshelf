@@ -33,7 +33,7 @@
 {% else %}<p>Версии совпадают или требуют решения по подписи; новых доступных для копирования APK нет.</p>{% endif %}
 </form>
 {% if plan.count and not plan.original.paid %}
-<script>
+<script nonce="{{ nonce }}">
 const copyForm = document.getElementById('copy-versions');
 const incoming = {{ incoming | tojson }};
 const saved = {{ saved | tojson }};

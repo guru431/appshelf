@@ -997,3 +997,31 @@ def test_pending_mail_retries_at_night_then_digest_uses_acceptance(ctx, cfg, con
     assert nightly.digests(env, conn) == 1 and f"/android?person=1&q={PKG}" in mails[0][1]
     fetch.check_all(ctx.env, conn, tmp_path / "work")
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("code", [9, 10])
+def test_change_source_after_accepting_historical_key(ctx, cfg, conn, clock, tmp_path, code):
+    shelf, _ = add_rustore(ctx, conn, clock, make_apk(tmp_path / "a.apk", version_code=10))
+    ctx.sources.got[PKG] = Got("", "", None)
+    ctx.sources.apks[PKG] = make_apk(tmp_path / "b.apk", version_code=code, cert=b"CERT-B")
+    change = {"source": "fdroid", "ref": PKG, "ack": True}
+
+    def switch():
+        return run(ctx, conn, shelf, "check", clock, package=PKG, source_change=change)["status"]
+
+    assert switch() == "error"
+    assert versions(conn, shelf) == {"current": 10, "pending": code}
+    assert switch() == "error"
+    assert db.accept_pending(conn, cfg.archive / shelf.shelf, shelf.id, PKG)
+    assert switch() == "done"
+    assert db.get_app(conn, shelf.id, PKG)["source"] == "fdroid"
+    assert versions(conn, shelf) == {"current": 10, "kept": code}
+
+
+def test_repeated_worker_crash_stops_retry(conn, clock):
+    shelf = shelf_of(conn, clock)
+    db.enqueue(conn, shelf.id, "add", clock.iso())
+    for _ in range(2):
+        assert db.take_job(conn)
+        fetch.recover(conn, clock.iso())
+    assert db.take_job(conn) is None

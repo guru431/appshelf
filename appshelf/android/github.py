@@ -11,7 +11,7 @@ import urllib.parse
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
-from .net import FetchError, Http, SourceError
+from .net import FetchError, Http, SourceError, join_link, safe_project_path
 
 API = "https://api.github.com"
 HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"}
@@ -102,10 +102,24 @@ def info(http: Http, ref: str, *, wait=lambda: None) -> GithubApp:
         asset_id = int(a["id"])
         return GithubApp(repository=ref, name=ref.rsplit("/", 1)[1], version_name=d["tag_name"],
                          asset_url=a["browser_download_url"], asset_name=a["name"],
-                         mark=f"gh:{release_id}:{asset_id}:{a.get('updated_at') or ''}",
+                         mark=_mark(d["tag_name"], a["browser_download_url"]) +
+                              f"|{release_id}:{asset_id}:{a.get('updated_at') or ''}",
                          whats_new=d.get("body") if isinstance(d.get("body"), str) else "")
     except (KeyError, TypeError, ValueError):
         raise SourceError(UNKNOWN) from None
+
+
+def _mark(tag, url):
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    return "github:" + urllib.parse.quote(tag, safe="") + ":" + urllib.parse.quote(path)
+
+
+def compare_marks(stored, current):
+    # Keep the last API identity across an HTML fallback, so a later re-upload remains detectable.
+    if stored.startswith("github:") and stored.partition("|")[0] == current.partition("|")[0]:
+        if "|" not in current or "|" not in stored:
+            return (current if "|" in current else stored), False
+    return current, current != stored
 
 
 def _asset_url(url, ref: str) -> bool:
@@ -116,7 +130,7 @@ def _asset_url(url, ref: str) -> bool:
         prefix = f"/{ref}/releases/download/"
         return (u.scheme == "https" and u.hostname == "github.com" and u.port in (None, 443)
                 and u.username is None and u.password is None
-                and u.path.lower().startswith(prefix.lower()) and len(u.path) > len(prefix))
+                and safe_project_path(u.path) and u.path.lower().startswith(prefix.lower()) and len(u.path) > len(prefix))
     except ValueError:
         return False
 
@@ -166,8 +180,8 @@ def _html_info(http: Http, ref: str, wait) -> GithubApp:
     wait()
     page = _page(http, page_url)
     prefix = f"/{ref}/releases/expanded_assets/"
-    fragment = next((urllib.parse.urljoin(page_url, u) for u in page.fragments
-                     if _fragment_url(urllib.parse.urljoin(page_url, u), prefix)), "")
+    fragment = next((join_link(page_url, u) for u in page.fragments
+                     if _fragment_url(join_link(page_url, u), prefix)), "")
     if not fragment:
         raise SourceError("не удалось прочитать файлы последнего выпуска GitHub")
     raw_tag = urllib.parse.urlsplit(fragment).path[len(prefix):]
@@ -175,7 +189,7 @@ def _html_info(http: Http, ref: str, wait) -> GithubApp:
     assets = _page(http, fragment)
     candidates = []
     for href in assets.links:
-        url = urllib.parse.urljoin(fragment, href)
+        url = join_link(fragment, href)
         if not _asset_url(url, ref):
             continue
         u = urllib.parse.urlsplit(url)
@@ -191,7 +205,7 @@ def _html_info(http: Http, ref: str, wait) -> GithubApp:
     _, _, name, url = min(candidates)
     tag = urllib.parse.unquote(raw_tag)
     return GithubApp(repository=ref, name=ref.rsplit("/", 1)[1], version_name=tag,
-                     asset_url=url, asset_name=name, mark=f"gh-web:{tag}:{url}")
+                     asset_url=url, asset_name=name, mark=_mark(tag, url))
 
 
 def _fragment_url(url: str, prefix: str) -> bool:
@@ -199,6 +213,6 @@ def _fragment_url(url: str, prefix: str) -> bool:
         u = urllib.parse.urlsplit(url)
         return (u.scheme == "https" and u.hostname == "github.com" and u.port in (None, 443)
                 and u.username is None and u.password is None and not u.query and not u.fragment
-                and u.path.lower().startswith(prefix.lower()) and len(u.path) > len(prefix))
+                and safe_project_path(u.path) and u.path.lower().startswith(prefix.lower()) and len(u.path) > len(prefix))
     except ValueError:
         return False

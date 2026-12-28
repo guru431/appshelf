@@ -11,7 +11,7 @@ import re
 import urllib.parse
 
 from .github import GithubApp, _rank
-from .net import FetchError, Http, SourceError
+from .net import FetchError, Http, SourceError, safe_project_path
 
 SOURCES = ("codeberg", "gitlab")
 HOSTS = {"codeberg": "codeberg.org", "gitlab": "gitlab.com"}
@@ -20,7 +20,7 @@ API = {"codeberg": "https://codeberg.org/api/v1", "gitlab": "https://gitlab.com/
 SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\Z")
 MAX_DEPTH = 20   # GitLab: группа/подгруппы/проект
 # Файл выпуска GitLab, загруженный в описание: [имя](/uploads/<32 hex>/<файл>)
-UPLOAD_RE = re.compile(r"\]\((/uploads/[0-9a-f]{32}/[^)\s]+)\)")
+UPLOAD_RE = re.compile(r"\]\((/uploads/[0-9a-f]{32}/[^)/\s\\]+)\)")
 
 
 def parse_ref(source: str, text: str) -> str:
@@ -85,7 +85,8 @@ def _own(url, host: str, prefixes) -> bool:
         u = urllib.parse.urlsplit(url)
         path = u.path.lower()
         return (u.scheme == "https" and u.hostname == host and u.port in (None, 443) and u.username is None
-                and u.password is None and any(path.startswith(p.lower()) and len(path) > len(p) for p in prefixes))
+                and u.password is None and safe_project_path(path)
+                and any(path.startswith(p.lower()) and len(path) > len(p) for p in prefixes))
     except ValueError:
         return False
 

@@ -246,6 +246,8 @@ def restore_report(cfg: Config, db: Path, secrets_dir: Path, cookie_key: Path, *
              "cookie-key": cookie_key.is_file() and cookie_key.stat().st_size == webauth.KEY_LEN}
     if cfg.sources_ca is not None:  # корни НУЦ: без них RuStore не скачивает; в наборе — рядом с appshelf.env
         files["APPSHELF_SOURCES_CA"] = _nonempty(secrets_dir / cfg.sources_ca.name)
+    if cfg.backup_age_recipients is not None:
+        files["APPSHELF_BACKUP_AGE_RECIPIENTS"] = _nonempty(secrets_dir / cfg.backup_age_recipients.name)
     return {"code_version": package_version("appshelf"), "schema_version": schema,
             "offline_ok": report.ok and all(files.values()), "archive": report.as_dict(),
             "protected_files": files,
@@ -427,6 +429,55 @@ def backup(db: Path, out: Path) -> Path:
     return dst
 
 
+def _encrypt(snapshot: Path, recipients: Path) -> Path:
+    encrypted = snapshot.with_suffix(".db.age")
+    try:
+        with snapshot.open("rb") as plain, os.fdopen(os.open(
+                encrypted, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as sealed:
+            subprocess.run(["age", "--encrypt", "--recipients-file", str(recipients)],
+                           stdin=plain, stdout=sealed, stderr=subprocess.PIPE, check=True, timeout=120)
+    except FileNotFoundError:
+        raise BackupError("не найден исполняемый файл age") from None
+    except subprocess.TimeoutExpired:
+        raise BackupError("истекло время шифрования через age") from None
+    except subprocess.CalledProcessError as e:
+        # Never log recipient lines, file paths or key material echoed by age.
+        reason = "проверьте файл получателей" if b"recipient" in (e.stderr or b"").lower() else "ошибка шифрования"
+        raise BackupError(f"не удалось зашифровать снимок через age ({e.returncode}), {reason}") from None
+    if not encrypted.stat().st_size:
+        raise BackupError("age вернул пустой файл")
+    return encrypted
+
+
+def _publish_snapshot(snapshot: Path, final: Path):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=final.parent, prefix=f".{final.name}.", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            with snapshot.open("rb") as src:
+                shutil.copyfileobj(src, f)
+        if tmp.stat().st_size != snapshot.stat().st_size or ipa.sha256(tmp) != ipa.sha256(snapshot):
+            raise BackupError("копия снимка базы не совпала с проверенным файлом")
+        with suppress(OSError):  # на шаре с noperm права задаёт монтирование
+            tmp.chmod(0o600)
+        os.replace(tmp, final)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def encrypted_backup(cfg: Config, out: Path, recipients: Path) -> Path:
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise BackupError(f"каталог {out} не пуст — нужен новый или пустой")
+    cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cfg.tmp_dir, prefix="backup-") as work:
+        snapshot = _encrypt(backup(cfg.db, Path(work)), recipients)
+        final = out / snapshot.name
+        _publish_snapshot(snapshot, final)
+        return final
+
+
 def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int, *, recipients: Path | None = None) -> Path:
     """Ночной снимок (appshelf-backup.timer): dest/appshelf-<день>.db, хранятся keep последних, чужие файлы dest не
     трогаются. Снимок — локально в work, на шару — готовой копией: SQLite на CIFS пишет ненадёжно. dest должен уже
@@ -442,33 +493,12 @@ def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int, *, recip
         raise BackupError("имя ночного снимка занято ссылкой или файлом неподдерживаемого типа")
     if existing and existing[-1].name > final.name:
         raise BackupError("в каталоге уже есть снимок с более поздней датой — проверьте часы")
-    tmp = None
     shutil.rmtree(work, ignore_errors=True)
     try:
         snapshot = backup(db, work)
-        if recipients is not None:
-            encrypted = snapshot.with_suffix(".db.age")
-            try:
-                with snapshot.open("rb") as plain, encrypted.open("xb") as sealed:
-                    subprocess.run(["age", "--encrypt", "--recipients-file", str(recipients)],
-                                   stdin=plain, stdout=sealed, stderr=subprocess.DEVNULL, check=True, timeout=120)
-            except (OSError, subprocess.SubprocessError) as e:
-                raise BackupError("не удалось зашифровать ночной снимок через age") from e
-            snapshot = encrypted
-        with tempfile.NamedTemporaryFile(dir=dest, prefix=f".{final.name}.", suffix=".tmp", delete=False) as f:
-            tmp = Path(f.name)
-            with snapshot.open("rb") as src:
-                shutil.copyfileobj(src, f)
-        if tmp.stat().st_size != snapshot.stat().st_size or ipa.sha256(tmp) != ipa.sha256(snapshot):
-            raise BackupError("копия снимка базы не совпала с проверенным файлом")
-        with suppress(OSError):  # на шаре с noperm права задаёт монтирование
-            tmp.chmod(0o600)
-        os.replace(tmp, final)
-        tmp = None
+        _publish_snapshot(_encrypt(snapshot, recipients) if recipients else snapshot, final)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
     for old in sorted({*existing, final})[:-keep]:
         old.unlink()
     return final
@@ -751,9 +781,20 @@ def build_inventory(cfg: Config, now: datetime) -> dict:
             continue
         if path.parent in dirs:
             running.add(path.parent.name)
+    def release_size(directory):
+        # pathlib.rglob silently suppresses PermissionError.
+        total = 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    total += release_size(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+        return total
+
     releases = []
     for folder in dirs:
-        size = sum(p.stat().st_size for p in folder.rglob("*") if not p.is_symlink() and p.is_file())
+        size = release_size(folder)
         created = datetime.fromtimestamp(dates[folder.name], timezone.utc)
         releases.append({"release": folder.name, "size": size, "age_days": max(0, (now - created).days),
                          "current": folder == current, "previous_candidate": folder.name == previous,

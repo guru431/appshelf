@@ -140,8 +140,8 @@ func main() {
     if err=os.MkdirAll(config,0700); err!=nil { fail(1,"save_failed","account directory unavailable") }
     jar,err:=loadCookies(config,code!="")
     if err!=nil { fail(1,"save_failed","authentication cookies unavailable") }
-    keychain:=&deviceState{path:filepath.Join(config,"adi-state")}
-    if keychain.usable()!=nil { fail(1,"save_failed","Apple device state cannot be saved on this machine") }
+    keychain,err:=loginState(config,code!="")
+    if err!=nil || keychain.usable()!=nil { fail(1,"save_failed","Apple device state cannot be saved on this machine") }
     client:=appstore.NewAppStore(appstore.Args{Keychain:keychain,CookieJar:jar,
         Machine:fixedMachine{identity.GUID,home},OperatingSystem:operatingsystem.New()})
     event("start",0)
@@ -158,21 +158,35 @@ func main() {
     _,_=os.Stdout.Write(public)
 }
 
-func persistAccount(cpp,config string,jar *loginCookies,payload []byte) ([]byte,error) {
+func persistAccount(cpp,config string,jar *loginCookies,payload []byte) (result []byte,failure error) {
     target:=filepath.Join(config,"cookies")
     old,err:=os.ReadFile(target)
     existed:=err==nil
     if err!=nil && !os.IsNotExist(err) { return nil,err }
     if err=jar.commit(target); err!=nil { return nil,err }
+    defer func(){
+        if failure==nil { return }
+        var rollback error
+        if existed { rollback=atomicWrite(target,old) } else { rollback=os.Remove(target) }
+        failure=errors.Join(failure,rollback)
+    }()
+    state,staged:=filepath.Join(config,"adi-state"),filepath.Join(config,"auth-adi-state")
+    if _,err=os.Stat(staged); err==nil {
+        previous,readErr:=os.ReadFile(state)
+        if readErr!=nil && !os.IsNotExist(readErr) { return nil,readErr }
+        if err=os.Rename(staged,state); err!=nil { return nil,err }
+        defer func(){
+            if failure==nil { return }
+            if readErr==nil { failure=errors.Join(failure,atomicWrite(state,previous))
+            } else { failure=errors.Join(failure,os.Remove(state)) }
+        }()
+    } else if !os.IsNotExist(err) { return nil,err }
     command:=exec.Command(cpp,"--format","json","auth","import")
     command.Stdin=bytes.NewReader(payload)
     public,err:=command.Output()
-    if err!=nil {
-        var rollback error
-        if existed { rollback=atomicWrite(target,old) } else { rollback=os.Remove(target) }
-        return nil,errors.Join(err,rollback)
-    }
+    if err!=nil { return nil,err }
     var info struct { Success bool `json:"success"` }
     if json.Unmarshal(public,&info)!=nil || !info.Success { return nil,errors.New("invalid account import response") }
+    if err=os.Remove(jar.staged); err!=nil && !os.IsNotExist(err) { event("cookie_cleanup",0) }
     return public,nil
 }

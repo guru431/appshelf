@@ -215,3 +215,21 @@ def test_tools_per_account_and_for_new_login(cfg):
     new = ipatool.for_new(cfg, cfg.accounts_dir / ".new-ab12", "00:03:93:01:02:03")
     assert (new.home, new.lock, new.device_mac) == (cfg.accounts_dir / ".new-ab12", cfg.locks_dir / ".new-ab12.lock",
                                                      "00:03:93:01:02:03")
+
+
+@posix
+def test_interrupt_kills_process_group_before_unlock(tmp_path, monkeypatch):
+    tool = make_tool(tmp_path, {})
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append("communicate")
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    proc = SimpleNamespace(pid=123, communicate=interrupted)
+    monkeypatch.setattr(ipatool.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    with pytest.raises(KeyboardInterrupt):
+        tool.run(["list-purchases"], timeout=1)
+    assert calls == ["communicate", (123, ipatool.signal.SIGKILL), "communicate"]

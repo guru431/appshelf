@@ -120,3 +120,12 @@ def test_fdroid_apps_checked_at_night(conn, clock, acct):
     db.put_app(conn, shelf.id, VLC, "VLC", "fdroid", VLC, clock.iso())
     db.set_status(conn, shelf.id, VLC, "ok")
     assert [a["package"] for a in db.apps_to_check(conn)] == [VLC]
+
+
+def test_signed_catalog_refreshed_on_live_version_miss(tmp_path):
+    http = FakeHttp(raw={fdroid.API + VLC: api()}, files=repo(tmp_path, {13070100: ("arm64-v8a",)}))
+    src = source(http)
+    src.fdroid_catalog.apps()
+    http.files.update(repo(tmp_path, {13070206: ("arm64-v8a",)}))
+    source(http)  # replace the server response, leave the original in-memory catalog intact
+    assert src._recommended_fdroid(VLC)[2].code == 13070206

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "android_cards.html" import card, install_hints with context %}
-{% from "help_parts.html" import tip %}
+{% from "help_parts.html" import tip with context %}
 {% block main %}
 {% for b in banners %}<div class="banner">{{ b }}</div>{% endfor %}
 {% if guest %}
@@ -47,6 +47,7 @@
 {% if guest %}
 <details class="card"><summary>Гостевой доступ</summary>
   <p>Адрес для гостей: <a href="{{ guest.url }}">{{ guest.url }}</a> — гость вводит PIN и видит только этот список.</p>
+  <button type="button" class="sm secondary" data-copy="{{ guest.url }}" data-share>Скопировать ссылку</button>
   <p class="hint">Или покажите QR-код: камера телефона откроет адрес сразу в браузере, а не во встроенном браузере
     мессенджера, где PIN пришлось бы вводить снова. PIN в QR-код не входит.</p>
   <p><img src="data:image/png;base64,{{ guest.qr }}" alt="QR-код адреса для гостей" width="196" height="196"

@@ -8,6 +8,7 @@ TimeoutStartSec=4h + запас — отметка пишется в конце 
 эпизод."""
 from __future__ import annotations
 
+import os
 import shutil
 import traceback
 from collections import Counter
@@ -130,7 +131,10 @@ def _run_account(env: Env, c, acct, work, full: bool) -> str:
         cur = store.current_version(c, acct.id, app_id)
         try:
             latest = removed.checked_latest(tool, app_id)
-            unchanged = cur is not None and cur["external_version_id"] == latest and ipa_complete(env.cfg, acct, cur)
+            fresh = people.get_account(c, acct.id)
+            if fresh is None:
+                raise store.AccountGone(acct.id)
+            unchanged = cur is not None and cur["external_version_id"] == latest and ipa_complete(env.cfg, fresh, cur)
             with store.tx(c):
                 if not _unchanged(c, acct.id, app, cur):
                     continue
@@ -224,8 +228,9 @@ def digests(env: Env, c) -> int:
         last = store.get_state(c, key)
         if not notify.digest_enabled(c, user.id) or last[:10] > due:
             continue
-        since = store.get_state(c, pending) or max(
-            last, (now - timedelta(days=DIGEST_BACK_DAYS if last else DIGEST_DAYS)).isoformat(timespec="seconds"))
+        retry = store.get_state(c, pending)
+        window = DIGEST_BACK_DAYS if last or retry else DIGEST_DAYS
+        since = max(last, retry, (now - timedelta(days=window)).isoformat(timespec="seconds"))
         accounts = people.accounts_of(c, user.id)
         shelves = [(f"Apple ID {a.email}", APPLE_NEW, a.id) for a in accounts]
         mine = android_db.shelf_for_user(c, user.id)
@@ -251,6 +256,8 @@ def digests(env: Env, c) -> int:
             [f"  Google Play {g.email} — подключение истекло\n" for g in people.google_of(c, user.id)
              if g.play == "expired"])
         to = env.cfg.mail_to if user.role == people.OWNER else _address(c, user.id)
+        if not (parts or expired):
+            c.execute("DELETE FROM state WHERE key=?", (pending,))
         if not (parts or expired) or not to:
             store.set_state(c, result_key, "нет адреса для рассылки" if not to else "нет новых версий или запросов на вход")
             continue
@@ -303,8 +310,15 @@ def _integrity(env: Env, c) -> str:
 
 def _finish(env: Env, c, result: str) -> str:
     now = env.now()
-    store.set_state(c, "nightly_last", now)
-    store.set_state(c, "nightly_result", result)
+    with store.tx(c):
+        store.set_state(c, "nightly_last", now)
+        store.set_state(c, "nightly_result", result)
     env.cfg.status_dir.mkdir(parents=True, exist_ok=True)
-    (env.cfg.status_dir / STAMP).write_text(now + "\n", encoding="utf-8")
+    stamp = env.cfg.status_dir / STAMP
+    pending = stamp.with_suffix(".tmp")
+    try:
+        pending.write_text(now + "\n", encoding="utf-8")
+        os.replace(pending, stamp)
+    finally:
+        pending.unlink(missing_ok=True)
     return result

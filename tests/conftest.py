@@ -53,7 +53,7 @@ def synthetic_apk_verifier(request, monkeypatch):
             raise apk.ApkError("криптографическая проверка APK не пройдена")
         return SYNTHETIC_SIGNATURES[digest]
 
-    monkeypatch.setattr(apk, "verify_apk", verify)
+    monkeypatch.setattr(apk, "verify_signature", lambda path: apk.Signature(verify(path)))
     monkeypatch.setattr(apk, "verified_rotation", lambda path, old_signer, new_signer: 0)
 
 

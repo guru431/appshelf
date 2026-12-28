@@ -14,7 +14,6 @@ from .net import FetchError, Http, SourceError
 
 API = "https://f-droid.org/api/v1/packages/"
 REPO = "https://f-droid.org/repo/"
-MAX_CANDIDATES = 4
 UNKNOWN = "F-Droid ответил в неизвестном формате"
 
 
@@ -44,10 +43,10 @@ def info(http: Http, package: str) -> FdPackage:
 
 
 def candidates(pkg: FdPackage) -> list[int]:
-    """versionCode для скачивания по порядку: рекомендуемый, затем другие сборки той же версии (не больше 4)."""
+    """versionCode для скачивания по порядку: рекомендуемый, затем другие сборки той же версии."""
     name = next((n for n, code in pkg.versions if code == pkg.suggested), None)
     same = [code for n, code in pkg.versions if n == name and code != pkg.suggested]
-    return ([pkg.suggested] + same)[:MAX_CANDIDATES]
+    return [pkg.suggested] + same
 
 
 def apk_url(package: str, version_code: int) -> str:

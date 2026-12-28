@@ -29,7 +29,7 @@
 </div>
 {% endfor %}
 </div>
-<script>
+<script nonce="{{ nonce }}">
 document.getElementById('new-public').onchange = function () {
   var checked = this.checked;
   document.querySelectorAll('[data-public-new]').forEach(function (row) { row.hidden = checked && row.dataset.publicNew !== '1'; });
@@ -40,7 +40,7 @@ document.getElementById('new-public').onchange = function () {
 {% endif %}
 <section id="add-search" data-add-part aria-labelledby="add-search-title">
 <h2 id="add-search-title">Найти приложение</h2>
-<form id="source-search" method="get" action="{{ post_url(prefix ~ '/add') }}"><div class="field"><input type="search" name="q" value="{{ q }}" placeholder="Название, пакет или ссылка" aria-label="Поиск по всем источникам" maxlength="200" required><button>Найти</button><button type="button" id="stop-search" class="secondary" hidden>Остановить</button></div>
+<form id="source-search" method="get" action="{{ post_url(prefix ~ '/add') }}"><input type="hidden" name="person" value="{{ who.id }}"><div class="field"><input type="search" name="q" value="{{ q }}" placeholder="Название, пакет или ссылка" aria-label="Поиск по всем источникам" maxlength="200" required><button>Найти</button><button type="button" id="stop-search" class="secondary" hidden>Остановить</button></div>
 <label class="check"><input type="checkbox" name="all_architectures" value="1">Показывать сборки F-Droid без версии для ARM</label></form>
 <p class="hint">RuStore, F-Droid и IzzyOnDroid, Google Play, AppGallery, APKPure{% if not public %} и 4PDA вашим аккаунтом
   (<a href="/fourpda/{{ who.id }}/connect">подключение</a>){% endif %}. Сборки из разных источников могут отличаться
@@ -51,8 +51,8 @@ document.getElementById('new-public').onchange = function () {
   <div id="source-statuses" aria-live="polite"></div>
 </div>
 <div id="search-results">{% include "android_search_results.html" %}</div>
-<noscript><p class="err">Для поиска с отображением хода работы включите JavaScript.</p></noscript>
-<script>
+<noscript><p class="err">Для поиска включите JavaScript. Без него доступны «По ссылке», «Google Play» при подключённом аккаунте и «Свой файл».</p></noscript>
+<script nonce="{{ nonce }}">
 (function () {
   var form = document.getElementById('source-search'), input = form.elements.q;
   var stop = document.getElementById('stop-search'), progress = document.getElementById('search-progress');
@@ -265,12 +265,13 @@ document.getElementById('new-public').onchange = function () {
   {% if play_accounts|length > 1 %}<label>Аккаунт для ссылки Google Play<select name="account">
   {% for g in play_accounts %}<option value="{{ g.id }}"{{ ' selected' if input_account == g.id }}>{{ g.email }}</option>{% endfor %}
   </select></label>{% endif %}
-  <label class="check" data-link-apkpure{% if 'apkpure' not in link_url | lower %} hidden{% endif %}><input type="checkbox" name="ack" value="1">Понимаю риск
+  <label class="check" data-link-apkpure><input type="checkbox" name="ack" value="1">Понимаю риск
     APKPure: он распространял подменённые APK; если пакета нет в RuStore, подпись не с чем сверить</label>
   <button>Добавить</button></form>
-<script>
+<script nonce="{{ nonce }}">
 (function () {   // галочка риска APKPure — только для адреса APKPure
   var box = document.querySelector('[data-link-apkpure]'), url = box.closest('form').elements.url;
+  box.hidden = !/apkpure/i.test(url.value);
   url.addEventListener('input', function () { box.hidden = !/apkpure/i.test(url.value); });
 }());
 </script>
@@ -291,7 +292,7 @@ document.getElementById('new-public').onchange = function () {
   новую версию загрузите на карточку («⋯»).</p>
 </section>
 </div>
-<script>
+<script nonce="{{ nonce }}">
 (function () {   // сегменты «Добавить»: раздел из адреса (#add-…), затем по запросу формы, затем последний выбранный
   var root = document.querySelector('[data-add]'), nav = root.querySelector('[data-add-seg]');
   var links = Array.prototype.slice.call(nav.querySelectorAll('a')), KEY = 'appshelf-add-segment', saved = null;
@@ -339,7 +340,7 @@ document.getElementById('new-public').onchange = function () {
 <section data-pending-uploads data-upload-api="{{ post_url(prefix ~ '/uploads') }}" aria-labelledby="pending-uploads-title" hidden>
   <h2 id="pending-uploads-title">Незавершённые загрузки</h2>
   <p class="hint">Начаты в другом браузере или на другом устройстве, либо данные браузера очищены. Пока загрузка не
-    отменена, полученные части занимают место на сервере: до 7 дней, без единой части — час.{% if who and who.role == 'owner' %}
+    отменена, полученные части занимают место на сервере: до 7 дней, без единой части — час.{% if owner and (public or who.id == owner.id) %}
     Владельцу видны загрузки всех участников.{% endif %}</p>
   <p class="err" data-pending-error role="status" hidden>Не удалось получить список незавершённых загрузок.
     <button type="button" class="secondary sm" data-pending-retry>Повторить</button></p>

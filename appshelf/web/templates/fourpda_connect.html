@@ -16,7 +16,7 @@
 <div class="bar" id="fourpda-keys"><button type="button" class="secondary" data-key="Tab">Следующее поле</button><button type="button" class="secondary" data-key="Shift+Tab">Предыдущее поле</button><button type="button" class="secondary" data-key="Control+A">Выделить всё</button><button type="button" class="secondary" data-key="Backspace">⌫</button><button type="button" class="secondary" data-key="Enter">Ввод</button><button type="button" class="secondary" data-delta="-550">Вверх</button><button type="button" class="secondary" data-delta="550">Вниз</button></div>
 <div class="bar"><form id="fourpda-finish" method="post" action="{{ post_url('/fourpda/' ~ person.id ~ '/finish') }}"><input type="hidden" name="token" value="{{ token }}"><button>Подключить аккаунт</button></form>
 <form method="post" action="{{ post_url('/fourpda/' ~ person.id ~ '/cancel') }}"><input type="hidden" name="token" value="{{ token }}"><button class="secondary">Отмена</button></form></div>
-<script>
+<script nonce="{{ nonce }}">
 (function () {
   var base = {{ ('/fourpda/' ~ person.id) | tojson }}, token = {{ token | tojson }};
   var screen = document.getElementById('fourpda-screen'), keyboard = document.getElementById('fourpda-keyboard');
@@ -38,7 +38,12 @@
   async function frame() {
     try {
       var response = await fetch(base + '/screen', {headers:{'X-4PDA-Window':token}, cache:'no-store'});
-      if (!response.ok) { error.textContent = await response.text(); stopped = true; return; }
+      if (!response.ok) {
+        var type = response.headers.get('content-type') || '';
+        error.textContent = type.startsWith('text/plain') && response.status !== 401 ?
+          (await response.text()).trim().slice(0, 300) : 'Окно входа недоступно (HTTP ' + response.status + ')';
+        stopped = true; return;
+      }
       var next = URL.createObjectURL(await response.blob()), previous = blobUrl;
       blobUrl = next; screen.src = next; if (previous) URL.revokeObjectURL(previous);
     } catch (e) { error.textContent = 'Соединение прервалось. Обновите страницу подключения.'; stopped = true; }
@@ -49,6 +54,10 @@
     var width = screen.naturalWidth || 1000, height = screen.naturalHeight || 800;
     send({action:'click',x:Math.min(width-1,(e.clientX-r.left)*width/r.width),y:Math.min(height-1,(e.clientY-r.top)*height/r.height)});
   });
+  keyboard.addEventListener('compositionend', function () {
+    if (keyboard.value) send({action:'text', text:keyboard.value});
+    keyboard.value = '';
+  });
   keyboard.addEventListener('input', function (e) {
     if (e.isComposing) return;
     if (e.inputType === 'deleteContentBackward') send({action:'key',key:'Backspace'});
@@ -56,6 +65,7 @@
     keyboard.value = '';
   });
   keyboard.addEventListener('keydown', function (e) {
+    if (e.isComposing) return;
     if (['Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
       e.preventDefault(); send({action:'key',key:e.key});
     } else if (e.ctrlKey && e.key.toLowerCase() === 'a') { e.preventDefault(); send({action:'key',key:'Control+A'}); }

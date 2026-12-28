@@ -9,7 +9,7 @@ import zxingcpp
 from PIL import Image
 
 from helpers import seed_app
-from test_fourpda import local_chromium
+from test_fourpda import local_chromium, wait_until
 from test_web_context import PKG, android_app
 from appshelf.android import db, fetch, pin
 from apk_factory import make_apk, png_bytes
@@ -21,7 +21,9 @@ from helpers import sign_in
 from test_version_removal import saved_versions
 
 
-@pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.browser]
+
+
 @pytest.mark.parametrize("width, scale", [(320, 1), (880, 2)])
 def test_apple_version_dialog_qr_scans(web, conn, cfg, clock, acct, width, scale, local_chromium):
     seed_app(conn, cfg, clock, name="Atlas Trails", versions=("3.7.2", "3.8.0"))
@@ -60,7 +62,6 @@ def test_apple_version_dialog_qr_scans(web, conn, cfg, clock, acct, width, scale
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [320, 1280])
 def test_old_version_removal_confirmation_and_cancel(web, conn, cfg, saved_versions, width, local_chromium):
     from pathlib import Path
@@ -120,7 +121,6 @@ def test_old_version_removal_confirmation_and_cancel(web, conn, cfg, saved_versi
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [320, 390, 1280])
 def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tmp_path, width, local_chromium):
     from appshelf.android.fdroid_index import Build
@@ -160,12 +160,15 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.route('https://apps.example/**', route)
+            page.add_init_script("""Object.defineProperty(navigator, 'userAgentData', {value:{
+              platform:'Android', getHighEntropyValues:async () => ({platformVersion:'15.0.0',architecture:'arm',bitness:'64'})
+            }});""")
             for theme in ('light', 'dark'):
                 web.client.get(f'/theme?set={theme}')
                 page.goto('https://apps.example/android')
                 page.get_by_label('Выбрать полку', exact=True).click()
                 sheet = page.locator('.acct .sheet')
-                page.wait_for_function("document.querySelector('.acct .sheet').style.getPropertyValue('--sheet-top') !== ''")
+                wait_until(page, "document.querySelector('.acct .sheet').style.getPropertyValue('--sheet-top') !== ''")
                 assert sheet.evaluate('e => e.scrollHeight > e.clientHeight')
                 last = sheet.get_by_role('link', name='Публичная')
                 last.focus()
@@ -179,8 +182,9 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 assert page.get_by_role('link', name='Аккаунты Apple ID и Google').is_visible()
                 # в «Настройках» форма открыта под своим заголовком, без раскрывашки
                 assert page.get_by_role('heading', name='Android-устройство').is_visible()
-                page.get_by_label('Android устройства').select_option('35')
-                page.get_by_label('Архитектура устройства').select_option('arm64-v8a')
+                page.get_by_role('button', name='Определить это устройство').click()
+                assert page.get_by_label('Android устройства').input_value() == '35'
+                assert page.get_by_label('Архитектура устройства').input_value() == 'arm64-v8a'
                 page.get_by_role('button', name='Сохранить профиль', exact=True).click()
                 page.locator('[data-device-profiles]').select_option('')
                 page.locator('[name=profile_name]').fill('Моё устройство')
@@ -220,7 +224,7 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 page.goto('https://apps.example/android/add?q=device')
                 builds = page.locator('[data-fdroid-builds]')
                 page.wait_for_selector('[data-fdroid-builds]', timeout=5000)
-                page.wait_for_function("document.querySelector('[data-fdroid-builds]')?.value.includes('@7@')", timeout=5000)
+                wait_until(page, "document.querySelector('[data-fdroid-builds]')?.value.includes('@7@')", timeout=5000)
                 chosen = builds.locator(f'option[value^="{package}@8@"]').get_attribute("value")
                 builds.select_option(chosen)
                 assert builds.input_value() == chosen
@@ -270,7 +274,6 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/android/add", "/android/public"])
 @pytest.mark.parametrize("width", [320, 390, 1280])
 def test_apk_upload_progress_and_retry_after_failure(web, conn, cfg, clock, tmp_path,
@@ -362,7 +365,6 @@ def test_apk_upload_progress_and_retry_after_failure(web, conn, cfg, clock, tmp_
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("prefix", ["/android", "/android/public"])
 def test_android_upload_with_generic_file_type(web, conn, cfg, tmp_path, prefix, local_chromium):
     """Android file providers may report APKs as binary data or ZIP archives."""
@@ -422,7 +424,6 @@ def test_android_upload_with_generic_file_type(web, conn, cfg, tmp_path, prefix,
             browser.close()
 
 
-@pytest.mark.integration
 def test_pending_uploads_tray_link_and_plain_errors(web, conn, cfg, clock, acct, tmp_path, local_chromium):
     """«Добавить» lists server uploads missing from this browser; the tray keeps its nodes and links to the card."""
     from appshelf.android import uploads
@@ -472,7 +473,7 @@ def test_pending_uploads_tray_link_and_plain_errors(web, conn, cfg, clock, acct,
             form.locator('input[type="file"]').set_input_files(make_apk(tmp_path / "refused.apk"))
             form.get_by_role("button", name="Загрузить", exact=True).click()
             status = form.get_by_role("status")
-            page.wait_for_function("s => s.textContent.includes('Нет доступа')", arg=status.element_handle())
+            wait_until(page, "s => s.textContent.includes('Нет доступа')", arg=status.element_handle())
             assert "HTTP" not in status.inner_text()
             refuse.clear()
             form.get_by_role("button", name="Отменить", exact=True).click()  # без номера загрузки — по client_id
@@ -522,7 +523,6 @@ def test_pending_uploads_tray_link_and_plain_errors(web, conn, cfg, clock, acct,
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(90)  # 22 страницы в двух темах и диалоги: ~25 с на ширину, под нагрузкой — дольше 30 с
 @pytest.mark.parametrize("width", [320, 390, 1280])
 def test_shelf_layout_dialog_keyboard_and_primary_contrast(web, conn, cfg, clock, acct, width, local_chromium):
@@ -568,11 +568,11 @@ def test_shelf_layout_dialog_keyboard_and_primary_contrast(web, conn, cfg, clock
                         assert heading.bounding_box()["x"] + heading.bounding_box()["width"] <= width
                 page.goto("https://apps.example/android")
                 page.evaluate("window.scrollTo(0, 0)")
-                page.wait_for_function("window.scrollY === 0")
+                wait_until(page, "window.scrollY === 0")
                 page.screenshot(path=str(cfg.data_dir / f"browser-{width}-{theme}.png"), full_page=True)
                 page.get_by_label("Действия с Shared app", exact=True).click()
                 menu = page.locator(".more[open] .action-list")
-                page.wait_for_function("!document.querySelector('.more[open] .action-list').getAnimations().length")
+                wait_until(page, "!document.querySelector('.more[open] .action-list').getAnimations().length")
                 assert menu.evaluate("e => e.scrollWidth <= e.clientWidth")
                 for label in ("Скачать из источника · 4PDA", "Тема на 4PDA"):
                     link = menu.get_by_role("link", name=label, exact=True)
@@ -598,7 +598,7 @@ def test_shelf_layout_dialog_keyboard_and_primary_contrast(web, conn, cfg, clock
                 assert page.get_by_text("Понимаю риск APKPure: без сверки", exact=False).is_visible()
                 page.keyboard.press("Escape")
                 assert not dialog.is_visible()
-                page.wait_for_function("document.activeElement.matches('summary, [data-dialog]')")
+                wait_until(page, "document.activeElement.matches('summary, [data-dialog]')")
                 page.get_by_role("button", name="Сравнить версии и решить").click()
                 assert page.get_by_role("dialog", name="Сравнить версии · Shared app").is_visible()
                 assert page.get_by_role("dialog", name="Сравнить версии · Shared app").evaluate("d => d.scrollWidth <= d.clientWidth")
@@ -628,7 +628,6 @@ def test_shelf_layout_dialog_keyboard_and_primary_contrast(web, conn, cfg, clock
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [320, 390, 1280])
 @pytest.mark.parametrize("path", ["/android", "/android/public", "/p"])
 def test_android_version_picker_updates_download_details_and_qr(web, make_web, conn, cfg, clock, acct,
@@ -736,7 +735,6 @@ def _route_to(client):
     return route
 
 
-@pytest.mark.integration
 def test_public_search_explains_skipped_fourpda_topic(web, local_chromium):
     from urllib.parse import quote
     web.app.state.w.env.sources = Sources(FakeHttp(), sleep=lambda _: None, pause=0)
@@ -750,14 +748,13 @@ def test_public_search_explains_skipped_fourpda_topic(web, local_chromium):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.route("https://apps.example/**", _route_to(web.client))
             page.goto("https://apps.example/android/public/add?q=" + quote(topic, safe=""))
-            page.wait_for_function("document.getElementById('search-summary').textContent.startsWith('Поиск завершён')")
+            wait_until(page, "document.getElementById('search-summary').textContent.startsWith('Поиск завершён')")
             assert "4PDA: доступен только на личной полке" in page.locator("#source-statuses").inner_text()
             assert not errors
         finally:
             browser.close()
 
 
-@pytest.mark.integration
 def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
     """Порция результатов не уводит фокус с «Добавить · …» и не сдвигает строку под ним; отложенная порция
     показывается, когда фокус ушёл, а показанные строки остаются теми же узлами."""
@@ -784,7 +781,7 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
               };""")
             page.route("https://apps.example/**", _route_to(web.client))
             page.goto("https://apps.example/android/add?q=app")
-            page.wait_for_function("window.streams.length === 1")
+            wait_until(page, "window.streams.length === 1")
 
             def send(kind, data):
                 page.evaluate("([k, d]) => streams.at(-1).dispatchEvent(new MessageEvent(k, {data: d}))", [kind, json.dumps(data)])
@@ -807,7 +804,7 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
             assert keys() == ["rustore:Alpha:"]
             assert "найдено вариантов: 3" in page.locator("#search-summary").inner_text()
             page.locator("#source-search input[name=q]").focus()   # фокус ушёл — отложенная порция встаёт на место
-            page.wait_for_function("document.querySelectorAll('#search-results [data-result-key]').length === 3")
+            wait_until(page, "document.querySelectorAll('#search-results [data-result-key]').length === 3")
             assert keys() == ["rustore:Beta:", "rustore:Alpha:", "rustore:Gamma:"]
             assert page.evaluate("window.alpha.isConnected")
             retry = page.get_by_role("button", name="Повторить поиск в AppGallery")
@@ -823,7 +820,6 @@ def test_search_portions_keep_focus_and_row_in_place(web, local_chromium):
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/android", "/p"])
 def test_download_mark_remembers_version_in_this_browser(web, make_web, conn, cfg, clock, acct, path, local_chromium):
     pkg = "ru.example.mark"
@@ -902,7 +898,6 @@ PLACEHOLDER_FIT = '''e => {
 }'''
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [390, 1280])
 def test_help_tip_segments_and_removed_filter(web, conn, cfg, clock, acct, width, local_chromium, monkeypatch, tmp_path):
     """Подсказка новичку закрывается навсегда, «?» открывает «Как установить», «Добавить» помнит раздел,
@@ -1011,7 +1006,6 @@ MIN_TEXT_CONTRAST = '''root => {
 }'''
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [390, 1280])
 def test_settings_subpages_shelf_menu_theme_icon_and_dates(web, make_web, conn, cfg, clock, acct, width,
                                                            local_chromium):
@@ -1072,7 +1066,7 @@ def test_settings_subpages_shelf_menu_theme_icon_and_dates(web, make_web, conn, 
                 page.goto("https://apps.example/?os=apple")
                 page.get_by_label("Выбрать полку", exact=True).click()
                 sheet = page.locator(".acct .sheet")
-                page.wait_for_function("!document.querySelector('.acct .sheet').getAnimations().length")
+                wait_until(page, "!document.querySelector('.acct .sheet').getAnimations().length")
                 current = sheet.locator("[aria-current='true']")
                 assert "owner@example" in current.inner_text() and "Иван Петров · RU" in current.inner_text()
                 other = sheet.get_by_role("link", name="work.account@example вход истёк", exact=True)
@@ -1097,7 +1091,7 @@ def test_settings_subpages_shelf_menu_theme_icon_and_dates(web, make_web, conn, 
                 assert box["width"] >= 44 and box["height"] >= 44 and box["y"] + box["height"] <= brand["y"]
                 assert icon.get_attribute("aria-label").startswith("Оформление: ")
                 icon.click()
-                guest.wait_for_function("!document.querySelector('.theme-entry .sheet').getAnimations().length")
+                wait_until(guest, "!document.querySelector('.theme-entry .sheet').getAnimations().length")
                 assert guest.get_by_role("navigation", name="Оформление").locator("[aria-current='true']").inner_text() \
                     == ("Светлая" if theme == "light" else "Тёмная")
                 ratio, text = guest.locator("body").evaluate(MIN_TEXT_CONTRAST)
@@ -1112,7 +1106,6 @@ CHROME_IOS = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKi
               "CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1")
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [320, 390])
 def test_safari_banner_copies_address_or_selects_it(web, make_web, conn, cfg, clock, width, local_chromium):
     """Chrome для iOS: баннер «только в Safari» на каталоге и входе читаем в обеих темах, кнопка — не меньше 44 px,
@@ -1151,8 +1144,8 @@ def test_safari_banner_copies_address_or_selects_it(web, make_web, conn, cfg, cl
                     button = banner.get_by_role("button", name="Скопировать адрес", exact=True)
                     assert button.bounding_box()["height"] >= 44
                     button.click()
-                    page.wait_for_function("document.querySelector('.banner [data-copy]').textContent === 'Скопировано'")
-                    page.wait_for_function("document.querySelector('[data-copy-status]').textContent === 'Скопировано'")
+                    wait_until(page, "document.querySelector('.banner [data-copy]').textContent === 'Скопировано'")
+                    wait_until(page, "document.querySelector('[data-copy-status]').textContent === 'Скопировано'")
                     assert page.evaluate("navigator.clipboard.readText()") == "https://apps.example" + path
                     page.context.close()
             page = open_page(anon.client, "/login", clipboard=False)
@@ -1165,7 +1158,6 @@ def test_safari_banner_copies_address_or_selects_it(web, make_web, conn, cfg, cl
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("width", [320, 1280])
 def test_guest_access_qr_and_messenger_advice(web, make_web, conn, cfg, clock, width, local_chromium):
     """QR адреса /p в «Гостевом доступе» помещается на узком экране; совет про Chrome на форме PIN читаем."""
@@ -1203,7 +1195,6 @@ def test_guest_access_qr_and_messenger_advice(web, make_web, conn, cfg, clock, w
             browser.close()
 
 
-@pytest.mark.integration
 def test_bad_add_link_refresh_and_switch_segment(web, local_chromium):
     playwright, executable = local_chromium
     with playwright.sync_playwright() as runtime:

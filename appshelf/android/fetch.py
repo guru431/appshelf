@@ -90,17 +90,23 @@ def _repair(cfg, shelf, v, path):
         partial.unlink(missing_ok=True)
 
 
+def _verified(path: Path) -> tuple[apk.ApkInfo, apk.Signature]:
+    info = apk.read_apk(path)
+    signature = apk.verify_signature(path)
+    return replace(info, signer=signature.signer), signature
+
+
 def store_apk(env, c, shelf: db.Shelf, path: Path, *, source: str, source_ref: str, expected_package: str | None,
                expected_signer: str, name_hint: str, icon: bytes | None, google_account_id: int | None = None,
                paid: bool = False, signer_from: str = "", allow_older: bool = False,
-               job_id: int | None = None, provenance: str = "", keep_history: bool = False) -> tuple[str, str]:
+               job_id: int | None = None, provenance: str = "", keep_history: bool = False,
+               verified: tuple[apk.ApkInfo, apk.Signature] | None = None, promote_source: bool = False) -> tuple[str, str]:
     """APK из path — на полку: (пакет, "updated" | "saved" | "pending" | "same"). path переносится на полку или остаётся
     вызывающему. expected_package — карточка уже есть (RuStore, проверка, новая версия файлом): нет её — AppGone;
     без него карточка появляется, когда пакет стал известен (ссылка, свой файл). signer_from — чья подпись
     expected_signer, если не самого источника (APKPure сверяется с RuStore)."""
     cfg, now = env.cfg, env.now()
-    info = apk.read_apk(path)
-    info = replace(info, signer=apk.verify_apk(path))
+    info, signature = verified or _verified(path)
     live = db.get_shelf(c, shelf.id)
     if (live is None or live.user_id != shelf.user_id or live.shelf != shelf.shelf
             or live.user_id is not None and people.get_user(c, live.user_id) is None):
@@ -118,6 +124,13 @@ def store_apk(env, c, shelf: db.Shelf, path: Path, *, source: str, source_ref: s
     digest = ipa.sha256(path)
     existing = c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? AND sha256=?",
                          (shelf.id, info.package, digest)).fetchone()
+    new_key = app is not None and bool(app["signer"]) and app["signer"] != info.signer
+    if promote_source and new_key:
+        if existing is not None and existing["role"] in ("pending", "candidate"):
+            raise SourceError("Сначала проверьте новую подпись и повторите смену источника")
+        if db.rejected_apk(c, shelf.id, info.package, digest):
+            raise SourceError("Эта сборка уже была отклонена. Выберите другой источник")
+        allow_older = True
     if existing is not None and not available(cfg, shelf, existing):
         if (existing["size"] != size or existing["signer"] != info.signer
                 or not db.ANDROID_DIR_RE.fullmatch(existing["dir"])):
@@ -131,12 +144,12 @@ def store_apk(env, c, shelf: db.Shelf, path: Path, *, source: str, source_ref: s
     if (existing is not None or db.rejected_apk(c, shelf.id, info.package, digest)
             or not allow_older and "current" in roles and info.version_code <= roles["current"]):
         return info.package, "same"
-    if app and app["signer"] and app["signer"] != info.signer and "pending" in roles:
+    if new_key and "pending" in roles:
         if not allow_older:
             return info.package, "same"
         if "candidate" in roles:
             raise apk.ApkError("Сначала выберите, какой из двух APK оставить для проверки подписи")
-    rotation = apk.verified_rotation(path, app["signer"], info.signer) if app is not None else 0
+    rotation = signature.rotation(app["signer"], info.signer) if app is not None else 0
     free = env.disk_free(jobs._archive(cfg))
     if free - size < jobs.RESERVE:
         raise jobs.LowSpace(f"мало места в архиве: свободно {free / jobs.GB:.1f} ГБ, APK — {size / jobs.GB:.1f} ГБ, "
@@ -161,16 +174,15 @@ def store_apk(env, c, shelf: db.Shelf, path: Path, *, source: str, source_ref: s
     root.mkdir(exist_ok=True)
     root.chmod(0o711)  # UMask служб 0077, а в каталог полки заходит Apache (www-data)
     # другой ключ — версия ляжет pending (db.add_version): каталог со случайным именем, до решения не скачать
-    pending = app is not None and bool(app["signer"]) and app["signer"] != info.signer
-    name = db.version_dir(c, shelf.id, root, info.package, info.version_code, pending=pending)
+    name = db.version_dir(c, shelf.id, root, info.package, info.version_code, pending=new_key)
     final, partial = root / name, root / f".{name}.partial"
     shutil.rmtree(partial, ignore_errors=True)
     try:
         partial.mkdir(parents=True)
         apk_file = partial / apk_name(info.package, info.version_name)
+        image = apk.extract_icon(path) or icon or apk.resource_icon(path) or ipa.placeholder_png()
         shutil.move(path, apk_file)  # tmp локально, архив на шаре: os.replace дал бы EXDEV
-        (partial / "icon.png").write_bytes(apk.extract_icon(apk_file) or icon or apk.resource_icon(apk_file)
-                                           or ipa.placeholder_png())
+        (partial / "icon.png").write_bytes(image)
         for f in partial.iterdir():
             f.chmod(0o644)  # UMask служб 0077, а файлы отдаёт Apache (www-data)
         partial.chmod(0o755)
@@ -253,10 +265,11 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
             private = {"user_id": shelf.user_id} if source == "fourpda" else {}
             got = env.sources.fetch(source, ref, work / "app.apk", account=account,
                                     allow_paid=_own_shelf(shelf, account), **private)
+            info, signature = _verified(work / "app.apk")
             want = got.ref or (ref if source in PACKAGE_REFS else "")
             if source in fdroid_index.REPOSITORIES:
                 want, code = fdroid_index.split_ref(ref)
-                if code is not None and apk.read_apk(work / "app.apk").version_code != code:
+                if code is not None and info.version_code != code:
                     raise apk.ApkError("Код версии APK не совпал с выбранной сборкой")
                 if keep_current:
                     app, rows = db.app_removal(c, shelf.id, want)
@@ -264,7 +277,7 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
                     if current and code is not None and code > current["version_code"] and rotation_snapshot != (
                             store.removal_snapshot(shelf.id, want, app, rows)):
                         raise SourceError("Состав версий изменился. Выберите сборку заново и проверьте замену.")
-            if want and (found := apk.read_apk(work / "app.apk").package) != want:
+            if want and (found := info.package) != want:
                 # сверяли подпись и карточку этого пакета, а пришёл другой — не на полку
                 raise apk.ApkError(f"в файле приложение {found}, а в {SOURCE_NAMES[source]} — {want}")
             expected, signer_from, notice = got.expected_signer, "", ""
@@ -275,7 +288,7 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
                     reference = env.sources.rustore_signature(want)
                 except SourceError:  # метка — подсказка, не защита: RuStore не ответил — без неё
                     reference = None
-                if reference and apk.read_apk(work / "app.apk").signer != reference:
+                if reference and info.signer != reference:
                     notice = SIGNER_DIFFERS
             source_ref = got.ref or ref
             if source_ref != ref:
@@ -286,11 +299,13 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
                                         name_hint=name_hint or got.name, icon=got.icon,
                                         google_account_id=account.id if account is not None else None, paid=got.paid,
                                         signer_from=signer_from, allow_older=allow_older, job_id=job_id, provenance=notice,
+                                        verified=(info, signature), promote_source=promote_source,
                                         keep_history=promote_source and source == "play")
             if promote_source and result == "pending":
                 _pending_mail(env, c, shelf, package)
-            if promote_source and (result in ("pending", "candidate") or result == "same" and
-                                   db.get_app(c, shelf.id, package)["signer"] != apk.read_apk(work / "app.apk").signer):
+            if promote_source and result in ("pending", "candidate"):
+                if got.paid:
+                    db.set_paid(c, shelf.id, package, True)
                 raise SourceError("Сначала проверьте новую подпись и повторите смену источника")
             if promote_source and not keep_current:
                 with store.tx(c):
@@ -352,17 +367,18 @@ def check_app(env, c, shelf: db.Shelf, app, work: Path, force: bool = False, *, 
     latest = env.sources.latest(app["source"], app["source_ref"], app["source_etag"], account=account)
     with jobs.hold(env.cfg.download_lock):
         shelf = finish_move(env.cfg, c, db.get_shelf(c, shelf.id))
-        if shelf is None or not _same_source(c, shelf.id, app):
+        fresh = _same_source(c, shelf.id, app) if shelf else None
+        if fresh is None:
             raise store.AppGone(app["package"])
         if not retry_split and db.active_for(c, shelf.id, app["package"]):
             raise store.AppGone(app["package"])
-        return _publish_check(env, c, shelf, app, work, latest, account, force=force, retry_split=retry_split)
+        return _publish_check(env, c, shelf, fresh, work, latest, account, force=force, retry_split=retry_split)
 
 
-def _same_source(c, shelf_id, app) -> bool:
+def _same_source(c, shelf_id, app):
     current = db.get_app(c, shelf_id, app["package"])
     fields = ("source", "source_ref", "google_account_id", "source_etag", "published_at")
-    return current is not None and all(app[key] == current[key] for key in fields)
+    return current if current is not None and all(app[key] == current[key] for key in fields) else None
 
 
 def _publish_check(env, c, shelf, app, work, latest, account, *, force, retry_split) -> str:
@@ -611,8 +627,6 @@ def run_job(env, c, job) -> None:
                                         ack=change["ack"], promote_source=True, account=account)
             db.set_status(c, shelf.id, package, "ok", note)
             db.set_checked(c, shelf.id, package, env.now(), result)
-            if result == "pending":
-                _pending_mail(env, c, shelf, package)
         else:
             app = db.get_app(c, shelf.id, package)
             if app is None:
@@ -731,7 +745,15 @@ def finish_move(cfg, c, shelf: db.Shelf | None) -> db.Shelf | None:
 def recover(c, now: str) -> None:
     """После перезапуска appshelf-web (его tmp/web уже очищен): прерванные задания — снова в очередь, загрузки,
     чей файл пропал вместе с tmp, — ошибка с просьбой загрузить заново и у карточки (иначе «скачивается…» навсегда)."""
-    db.requeue_running(c)
+    with store.tx(c):
+        for row in c.execute("SELECT id, payload FROM android_jobs WHERE status='running'").fetchall():
+            payload = db.job_payload(row)
+            if payload.get("interrupted"):
+                db.finish_job(c, row["id"], "error", now, "Загрузка дважды прервана. Проверьте APK и повторите вручную")
+            else:
+                payload["interrupted"] = True
+                c.execute("UPDATE android_jobs SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
+        db.requeue_running(c)
     for job in c.execute("SELECT id, shelf_id, package, payload FROM android_jobs "
                          "WHERE kind='upload' AND status='queued'").fetchall():
         try:

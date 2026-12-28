@@ -16,9 +16,8 @@ from pathlib import Path
 from . import integrity, ipatool, jobs, nightly, people, store
 from .android import db as android_db, fetch as android_fetch, fourpda, net, play
 from .android.sources import Sources
-from .config import from_env
+from .config import DEFAULT_BACKUP_KEEP, from_env
 
-DEFAULT_BACKUP_KEEP = 2
 
 
 def main(argv=None) -> int:
@@ -59,30 +58,32 @@ def main(argv=None) -> int:
     how.add_argument("--out", type=Path, help="новый или пустой каталог")
     how.add_argument("--daily", action="store_true", help="appshelf-<дата>.db в APPSHELF_BACKUP_DIR "
                                                           "(appshelf-backup.timer)")
+    bak.add_argument("--age-recipients", type=Path, help="зашифровать снимок --out для получателей age")
     bak.add_argument("--keep", type=int,
                      help=f"сколько ночных снимков хранить (APPSHELF_BACKUP_KEEP или {DEFAULT_BACKUP_KEEP})")
     args = p.parse_args(argv)
     if args.cmd == "backup":
         if args.keep is not None and args.keep < 1:
             p.error("--keep — от 1")
-        if args.daily and args.keep is None:
-            try:
-                args.keep = int(os.environ.get("APPSHELF_BACKUP_KEEP") or DEFAULT_BACKUP_KEEP)
-            except ValueError:
-                p.error("APPSHELF_BACKUP_KEEP — целое число от 1")
-            if args.keep < 1:
-                p.error("APPSHELF_BACKUP_KEEP — целое число от 1")
+        if args.daily and args.age_recipients:
+            p.error("--age-recipients применяется только с --out")
     if args.cmd == "rotate-token":
         if args.android and not (args.email or args.user_id):
             p.error("--android — только с --email или --user-id")
         if args.user_id is not None and (args.user_id < 1 or not args.android):
             p.error("--user-id — положительный номер участника, только с --android")
-    cfg = from_env()
+    try:
+        cfg = from_env()
+    except ValueError as error:
+        if args.cmd == "backup":
+            print(error, file=sys.stderr)
+            return 2
+        raise
     jobs.check_user(cfg)
     if args.cmd == "check":
         return check(cfg, args)
     if args.cmd == "backup":
-        return daily(cfg, args.keep) if args.daily else backup(cfg, args.out)
+        return daily(cfg, args.keep or cfg.backup_keep) if args.daily else backup(cfg, args.out, args.age_recipients)
     if args.cmd == "restore-compare":
         try:
             report = integrity.compare_snapshots(args.before, args.after)
@@ -199,19 +200,22 @@ def read_failure(error, operation: str) -> int:
     return 2
 
 
-def backup(cfg, out: Path) -> int:
+def backup(cfg, out: Path, recipients: Path | None = None) -> int:
     try:
         integrity.outside_archive(cfg, out)
-        dst = integrity.backup(cfg.db, out)
+        dst = integrity.encrypted_backup(cfg, out, recipients) if recipients else integrity.backup(cfg.db, out)
     except (OSError, sqlite3.Error) as e:
         return read_failure(e, "снимок базы")
     except (integrity.DbError, integrity.BackupError) as e:
         print(e, file=sys.stderr)
         return 2
+    if recipients:
+        print("Перед проверкой расшифруйте снимок age в защищённый локальный каталог.")
+    check_db = "<расшифрованная-база>" if recipients else dst
     print(f"снимок базы: {dst}\n"
           f"дальше:\n"
           f"  1. скопируйте архив {cfg.archive} (например, rsync -a {cfg.archive}/ {out / 'pub'}/)\n"
-          f"  2. проверьте копию: appshelf check --db {dst} --archive {out / 'pub'} [--deep]\n"
+          f"  2. проверьте копию: appshelf check --db {check_db} --archive {out / 'pub'} [--deep]\n"
           f"  пропавшие файлы или каталоги — между снимком и копией прошла ротация версий или rotate-token: "
           f"повторите набор\n"
           f"  appshelf.env и cookie-key — отдельно, в защищённое место; Apple, Play и 4PDA подключить заново\n"
@@ -222,12 +226,7 @@ def backup(cfg, out: Path) -> int:
 def daily(cfg, keep: int) -> int:
     """Ночной снимок (appshelf-backup.timer). Сбой — код 2 и строка в журнале службы; удачный — ещё отметка
     status/backup.stamp для мониторинга (как nightly.stamp)."""
-    encrypted_dir = os.environ.get("APPSHELF_BACKUP_AGE_DIR")
-    recipients = os.environ.get("APPSHELF_BACKUP_AGE_RECIPIENTS")
-    if encrypted_dir and not recipients:
-        print("для APPSHELF_BACKUP_AGE_DIR требуется APPSHELF_BACKUP_AGE_RECIPIENTS", file=sys.stderr)
-        return 2
-    dest = Path(encrypted_dir) if encrypted_dir else cfg.backup_dir
+    dest = cfg.backup_age_dir or cfg.backup_dir
     if dest is None:
         print("не задан APPSHELF_BACKUP_DIR или APPSHELF_BACKUP_AGE_DIR в appshelf.env", file=sys.stderr)
         return 2
@@ -236,7 +235,7 @@ def daily(cfg, keep: int) -> int:
         with jobs.hold(cfg.locks_dir / "backup.lock"):
             now = jobs.now_iso()
             dst = integrity.daily_backup(cfg.db, dest, cfg.tmp_dir / "backup", now[:10], keep,
-                                         recipients=Path(recipients) if recipients else None)
+                                         recipients=cfg.backup_age_recipients)
             if not dst.is_file():
                 raise integrity.BackupError("опубликованный снимок не найден")
             cfg.status_dir.mkdir(parents=True, exist_ok=True)

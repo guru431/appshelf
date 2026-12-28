@@ -237,8 +237,22 @@ def test_select_history_and_pin(cfg, conn, clock):
     dst = put_version(cfg, conn, clock, own.user_id, "ru.x", 5)
     src = put_version(cfg, conn, clock, uid, "ru.x", 3)
     v = db.current_version(conn, src.id, "ru.x")
+    db.set_paid(conn, src.id, "ru.x", True)
     digest = jobs.link_conflicts(conn, own.user_id, uid)[1]
     jobs.link_users(cfg, conn, own.user_id, uid, confirmed_conflicts=digest, selected=[v["id"]], pins=[v["id"]])
     assert db.current_version(conn, dst.id, "ru.x")["version_code"] == 5
+    assert db.get_app(conn, dst.id, "ru.x")["paid"]
     assert conn.execute("SELECT id FROM android_versions WHERE pinned").fetchone()[0] == v["id"]
     assert len(files(cfg, dst)) == 2
+
+
+def test_link_never_hides_newer_build_in_history_or_reads_busy_target(cfg, conn, clock):
+    own, uid = owner(conn, clock), google_only(conn, clock, "x")
+    dst = put_version(cfg, conn, clock, own.user_id, "ru.x", 3)
+    put_version(cfg, conn, clock, uid, "ru.x", 4)
+    conflicts, _ = jobs.link_conflicts(conn, own.user_id, uid)
+    assert not conflicts[0]["versions"][0]["eligible"]
+    db.enqueue(conn, dst.id, "check", clock.iso(), package="ru.x")
+    db.take_job(conn)
+    with pytest.raises(jobs.AccountBusy):
+        jobs.link_users(cfg, conn, own.user_id, uid)

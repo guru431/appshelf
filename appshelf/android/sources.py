@@ -94,25 +94,39 @@ class Sources:
         return result
 
     def search_events(self, query: str, *, accounts=(), split_packages=(), user_id=None,
-                      only="", packages=(), all_architectures=False):
+                      only="", packages=(), all_architectures=False, cancel=None):
         from .search import events
         # Обычное скачивание может ждать дольше; поиск должен вернуть хотя бы частичные
         # результаты до тайм-аута веб-сервера. Настройки общего HTTP-клиента не меняются.
         budget = 90.0
         deadline = self.clock() + budget
         bounded = copy(self)
-        bounded.http = copy(self.http)
-        if isinstance(bounded.http, Http):
-            bounded.http.timeout = min(bounded.http.timeout, 10.0)
-            bounded.http.deadline = bounded.http.clock() + budget
+        bounded._deadline = deadline
+        bounded.http = bounded.search_http(self.http)
 
         def wait():
-            self._wait(deadline=deadline)
+            self._wait(deadline=deadline, cancel=cancel)
             return deadline - self.clock()
 
         bounded._wait = wait
-        return events(bounded, query, accounts=accounts, split_packages=split_packages, user_id=user_id,
-                      only=only, packages=packages, all_architectures=all_architectures)
+        updates = events(bounded, query, accounts=accounts, split_packages=split_packages, user_id=user_id,
+                         only=only, packages=packages, all_architectures=all_architectures)
+
+        def active():
+            for update in updates:
+                if cancel.is_set():
+                    break
+                yield update
+
+        return active() if cancel is not None else updates
+
+    def search_http(self, http):
+        if not isinstance(http, Http):
+            return http
+        bounded = copy(http)
+        bounded.timeout = min(http.timeout, 10.0)
+        bounded.deadline = http.clock() + max(0, self._deadline - self.clock())
+        return bounded
 
     def github_app(self, ref: str) -> github.GithubApp:
         return self.release_app("github", ref)
@@ -155,6 +169,8 @@ class Sources:
         if source in RELEASES:
             self._wait()
             mark = self.release_app(source, ref).mark
+            if source == "github":
+                return Latest(None, *github.compare_marks(stored_etag, mark))
             return Latest(None, mark, mark != stored_etag)
         if source in fdroid_index.REPOSITORIES:
             # не versionCode: рекомендуемая сборка бывает x86_64, а на полке — ARM с другим кодом
@@ -330,8 +346,15 @@ class Sources:
         нет ни одной — отказ. Качается только выбранная: у VLC иначе сначала шли x86_64 и x86 — около 80 МБ."""
         self._wait()
         pkg = fdroid.info(self.http, package)
-        app = self.fdroid_catalog.apps(self._wait).get(package)
-        trusted = [b for code in fdroid.candidates(pkg) for b in (app.builds if app else ()) if b.code == code]
+        codes = dict.fromkeys(fdroid.candidates(pkg))
+        for force in (False, True):
+            app = self.fdroid_catalog.apps(self._wait, force=force).get(package)
+            builds = {}
+            for build in app.builds if app else ():
+                builds.setdefault(build.code, []).append(build)
+            trusted = [b for code in codes for b in builds.get(code, ())]
+            if trusted:
+                break
         if not trusted:
             raise SourceError("сборки APK нет в проверенном каталоге F-Droid")
         build = min(trusted, key=lambda b: b.arm_rank)  # при равенстве — раньше в порядке кандидатов
@@ -357,7 +380,11 @@ class Sources:
             raise SourceError(ACCOUNT_GONE)
         if self.play is None:
             raise SourceError("Google Play на этом сервере не настроен")
-        return self.play.client(account)
+        client = self.play.client(account)
+        if hasattr(self, "_deadline") and hasattr(client, "http"):
+            client = copy(client)
+            client.http = self.search_http(client.http)
+        return client
 
     def play_app(self, package: str, *, account=None, allow_paid: bool = False):
         """До создания карточки: приложение доступно аккаунту и полке, доставка — одним APK. Файл не скачивается."""
@@ -409,14 +436,19 @@ class Sources:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def _wait(self, *, deadline: float | None = None) -> None:
+    def _wait(self, *, deadline: float | None = None, cancel=None) -> None:
         """Пауза между запросами к источникам: с прошлого запроса прошло меньше pause — доспать."""
         with self._pace_lock:
+            if cancel is not None and cancel.is_set():
+                raise fdroid_index.SearchTimeout(fdroid_index.SEARCH_EXPIRED)
             now = self.clock()
             left = max(0.0, self.pause - (now - self._last)) if self._last is not None else 0.0
             if deadline is not None and now + left >= deadline:
                 raise fdroid_index.SearchTimeout(fdroid_index.SEARCH_EXPIRED)
-            if left:
+            if left and cancel is not None:
+                if cancel.wait(left):
+                    raise fdroid_index.SearchTimeout(fdroid_index.SEARCH_EXPIRED)
+            elif left:
                 self.sleep(left)
             if deadline is not None and self.clock() >= deadline:
                 raise fdroid_index.SearchTimeout(fdroid_index.SEARCH_EXPIRED)

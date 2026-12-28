@@ -1,0 +1,17 @@
+name: ipatool contracts
+on:
+  push:
+    paths: ["ipatool/**", "deploy/build-ipatool-docker.sh", ".github/workflows/ipatool.yml"]
+  pull_request:
+    paths: ["ipatool/**", "deploy/build-ipatool-docker.sh", ".github/workflows/ipatool.yml"]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sudo bash deploy/build-ipatool-docker.sh

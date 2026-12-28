@@ -12,10 +12,12 @@ class VerifyIndex {
             JarEntry entry = jar.getJarEntry(args[2]);
             if (entry == null || entry.getSize() < 0 || entry.getSize() > 201326592L)
                 throw new SecurityException();
+            MessageDigest contents = MessageDigest.getInstance("SHA-256");
             try (InputStream input = jar.getInputStream(entry)) {
                 byte[] buf = new byte[65536];
                 long total = 0;
                 for (int n; (n = input.read(buf)) != -1;) {
+                    contents.update(buf, 0, n);
                     total += n;
                     if (total > 201326592L) throw new SecurityException();
                 }
@@ -27,7 +29,8 @@ class VerifyIndex {
             StringBuilder hex = new StringBuilder();
             for (byte b : digest) hex.append(String.format("%02x", b & 255));
             if (!hex.toString().equals(args[1])) throw new SecurityException();
-            System.out.println("verified");
+            System.out.write(contents.digest());
+            System.out.flush();
         } catch (Exception e) {
             System.exit(1);
         }

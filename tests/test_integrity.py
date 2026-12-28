@@ -347,8 +347,7 @@ def test_daily_backup_needs_backup_dir_setting(monkeypatch, tmp_path, clock, cap
         cli.main(["backup", "--daily", "--keep", "0"])
     assert "--keep — от 1" in capsys.readouterr().err
     monkeypatch.setenv("APPSHELF_BACKUP_KEEP", "invalid")
-    with pytest.raises(SystemExit):
-        cli.main(["backup", "--daily"])
+    assert cli.main(["backup", "--daily"]) == 2
     assert "APPSHELF_BACKUP_KEEP" in capsys.readouterr().err
 
 
@@ -814,3 +813,73 @@ def test_snapshot_comparison_reports_last_accepted_and_manual_file(conn, cfg, cl
     [app] = integrity.compare_snapshots(first, second)["applications"]
     assert app["lost_last_accepted"] and app["pending"] == ["1"] and app["current"] is None
     assert app["lost_pinned"] == ["1"] and app["lost_uploads"] == ["1"]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not shutil.which("age") or not shutil.which("age-keygen"), reason="age and age-keygen required")
+def test_real_age_daily_and_manual_backup(monkeypatch, tmp_path, clock):
+    from subprocess import run
+    dest, out, key = tmp_path / "daily", tmp_path / "manual", tmp_path / "key"
+    dest.mkdir()
+    recipients = tmp_path / "recipients.txt"
+    run(["age-keygen", "-o", str(key)], check=True, capture_output=True, timeout=5)
+    recipients.write_bytes(run(["age-keygen", "-y", str(key)], check=True, capture_output=True, timeout=5).stdout)
+    monkeypatch.delenv("APPSHELF_BACKUP_DIR", raising=False)
+    monkeypatch.setenv("APPSHELF_BACKUP_AGE_DIR", str(dest))
+    monkeypatch.setenv("APPSHELF_BACKUP_AGE_RECIPIENTS", str(recipients))
+    monkeypatch.setattr(jobs, "now_iso", clock.iso)
+    cfg = cli_env(monkeypatch, tmp_path)
+    cli_shelf(cfg, clock, tmp_path)
+    assert cli.main(["backup", "--daily"]) == 0
+    assert cli.main(["backup", "--out", str(out), "--age-recipients", str(recipients)]) == 0
+    for folder in (dest, out):
+        [sealed] = folder.iterdir()
+        assert sealed.name.endswith(".db.age")
+        if os.name == "posix":
+            assert stat.S_IMODE(sealed.stat().st_mode) == 0o600
+        db = tmp_path / (folder.name + ".db")
+        run(["age", "--decrypt", "-i", str(key), "-o", str(db), str(sealed)], check=True, timeout=5)
+        with closing(integrity.open_ro(db)) as c:
+            assert c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            assert c.execute("SELECT COUNT(*) FROM versions").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("plain,encrypted,recipients", [("a", "b", "c"), ("a", " ", "c"), (" ", "b", " ")])
+def test_backup_config_fails_closed(monkeypatch, tmp_path, plain, encrypted, recipients):
+    cli_env(monkeypatch, tmp_path)
+    for name, value in (("DIR", plain), ("AGE_DIR", encrypted), ("AGE_RECIPIENTS", recipients)):
+        monkeypatch.setenv("APPSHELF_BACKUP_" + name, value)
+    with pytest.raises(ValueError, match="APPSHELF_BACKUP"):
+        config.from_env()
+    assert cli.main(["backup", "--daily"]) == 2
+
+
+def test_restore_report_checks_recipients(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("APPSHELF_BACKUP_AGE_DIR", str(tmp_path / "daily"))
+    monkeypatch.setenv("APPSHELF_BACKUP_AGE_RECIPIENTS", str(tmp_path / "recipients.txt"))
+    args, protected = restore_set(monkeypatch, tmp_path)
+    (protected / "cookie-key").write_bytes(b"k" * 32)
+    assert cli.main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["protected_files"]["APPSHELF_BACKUP_AGE_RECIPIENTS"]
+    (protected / "recipients.txt").write_text("public recipients")
+    assert cli.main(args) == 0
+
+
+@pytest.mark.skipif(os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0,
+                    reason="release directory modes need an unprivileged POSIX process")
+def test_inventory_refuses_unreadable_release(cfg, tmp_path, clock):
+    binary = tmp_path / "bin"
+    folder = binary / "releases" / "release.test"
+    folder.mkdir(parents=True)
+    for name in ("ipatool", "ipatool-auth"):
+        (folder / name).write_bytes(b"fixture")
+    cfg = replace(cfg, ipatool_bin=binary / "ipatool")
+    now = datetime.fromisoformat(clock.iso())
+    # No read bit for the test process (equivalent to 0711 owned by root).
+    folder.chmod(0o111)
+    try:
+        with pytest.raises(PermissionError):
+            integrity.build_inventory(cfg, now)
+    finally:
+        folder.chmod(0o755)
+    assert integrity.build_inventory(cfg, now)["size"] == 14

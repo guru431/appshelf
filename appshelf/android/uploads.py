@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -22,6 +23,23 @@ USER_RESERVED = GB  # один участник не занимает всё м�
 TTL = timedelta(days=7)
 EMPTY_TTL = timedelta(hours=1)  # без единой части загрузка брошена; затихшая на этот срок держит только полученное
 LOCK = threading.RLock()  # One web process; also shared with user deletion and recovery.
+IDLE = threading.Condition(LOCK)
+WRITING: dict[str, int] = {}
+
+
+@contextmanager
+def writing(upload_id, size):
+    """Called under LOCK after validation. Keep the reservation but release LOCK for disk I/O."""
+    WRITING[upload_id] = size
+    LOCK.release()
+    try:
+        yield
+    finally:
+        LOCK.acquire()
+        del WRITING[upload_id]
+        IDLE.notify_all()
+
+
 NO_ROOM = "На сервере сейчас мало места для этого файла. Отправка продолжится позже"
 NO_ROOM_PART = "На сервере сейчас нет места, чтобы продолжить загрузку. Полученные части сохранены; отправка продолжится позже"
 HEX = re.compile(r"[a-f0-9]{32}")
@@ -45,7 +63,7 @@ class Uploads:
 
     def room(self, need: int, message: str) -> None:
         """Квоты — учётные, а на том же диске база: после записи остаётся запас, как у скачиваний (jobs.RESERVE)."""
-        if self.disk_free(self.cfg.data_dir) - need < jobs.RESERVE:
+        if self.disk_free(self.cfg.data_dir) - need - sum(WRITING.values()) < jobs.RESERVE:
             raise UploadError(507, message)
 
     def folder(self, upload_id: str) -> Path:
@@ -61,7 +79,7 @@ class Uploads:
                       "NOT EXISTS (SELECT 1 FROM users WHERE id=android_upload_cancellations.user_id)", (cutoff,))
             # Квитанции из снимка SQLite не содержат локальных файлов докачки.
             for (upload_id,) in c.execute("SELECT id FROM android_uploads WHERE job_id IS NULL").fetchall():
-                if not self.folder(upload_id).is_dir():
+                if upload_id not in WRITING and not self.folder(upload_id).is_dir():
                     c.execute("DELETE FROM android_uploads WHERE id=?", (upload_id,))
             for row in c.execute("SELECT u.* FROM android_uploads u WHERE "
                                  "(u.updated_at < ? OR (u.job_id IS NULL AND u.parts='{}' AND u.updated_at < ?) "
@@ -70,20 +88,22 @@ class Uploads:
                                  "OR (u.package<>'' AND NOT EXISTS (SELECT 1 FROM android_apps a "
                                  "WHERE a.shelf_id=u.shelf_id AND a.package=u.package)))",
                                  (cutoff, empty)).fetchall():
-                if self.active(c, row):
+                if row["id"] in WRITING or self.active(c, row):
                     continue
                 shutil.rmtree(self.folder(row["id"]), ignore_errors=True)
                 c.execute("DELETE FROM android_uploads WHERE id=?", (row["id"],))
             if self.root.is_dir():
                 known = {r[0] for r in c.execute("SELECT id FROM android_uploads")}
                 for folder in self.root.iterdir():
-                    if folder.is_dir() and HEX.fullmatch(folder.name) and folder.name not in known:
+                    if folder.is_dir() and HEX.fullmatch(folder.name) and folder.name not in known and folder.name not in WRITING:
                         store.rmtree_logged(folder)  # сбой удаления не останавливает обработчик заданий
 
     def remove_user(self, c, user_id: int) -> None:
         with LOCK:
             for row in c.execute("SELECT * FROM android_uploads WHERE user_id=?", (user_id,)).fetchall():
-                if self.active(c, row):
+                IDLE.wait_for(lambda: row["id"] not in WRITING)
+                row = c.execute("SELECT * FROM android_uploads WHERE id=?", (row["id"],)).fetchone()
+                if row is None or self.active(c, row):
                     continue
                 shutil.rmtree(self.folder(row["id"]), ignore_errors=True)
                 c.execute("DELETE FROM android_uploads WHERE id=?", (row["id"],))
@@ -131,7 +151,7 @@ class Uploads:
         if row["job_id"] is not None:
             folder = self.folder(row["id"])
             return row["size"] if folder.is_dir() and any(folder.iterdir()) else 0
-        if moment - datetime.fromisoformat(row["updated_at"]) < EMPTY_TTL:
+        if row["id"] in WRITING or moment - datetime.fromisoformat(row["updated_at"]) < EMPTY_TTL:
             return row["size"]
         return self.received(row)
 
@@ -141,8 +161,8 @@ class Uploads:
             self.cleanup(c, now)
             rows = c.execute("SELECT u.*, p.name AS person, s.user_id IS NULL AS public FROM android_uploads u "
                              "JOIN users p ON p.id=u.user_id JOIN android_shelves s ON s.id=u.shelf_id "
-                             "WHERE u.job_id IS NULL AND (? OR u.user_id=?) ORDER BY u.created_at",
-                             (everyone, user_id)).fetchall()
+                             "WHERE u.job_id IS NULL AND (? OR (u.user_id=? AND s.user_id=?)) ORDER BY u.created_at",
+                             (everyone, user_id, user_id)).fetchall()
         return [{"id": r["id"], "filename": r["filename"], "name": r["name"], "package": r["package"],
                  "size": r["size"], "received": self.received(r), "updated_at": r["updated_at"], "expires_at": self.expires(r),
                  "person": r["person"], "mine": r["user_id"] == user_id, "public": bool(r["public"])} for r in rows]
@@ -237,6 +257,7 @@ class Uploads:
 
     def part(self, c, row, index: int, raw: bytes, digest: str, now: str) -> dict:
         with LOCK:
+            IDLE.wait_for(lambda: row["id"] not in WRITING)
             row = self.get(c, row["id"], row["user_id"], row["shelf_id"], now)
             if row["job_id"] is not None:
                 return self.view(row)
@@ -264,11 +285,12 @@ class Uploads:
             folder = self.folder(row["id"])
             temp, dest = folder / f"{index}.tmp", folder / f"{index}.part"
             try:
-                with temp.open("wb") as stream:
-                    stream.write(raw)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temp, dest)
+                with writing(row["id"], len(raw)):
+                    with temp.open("wb") as stream:
+                        stream.write(raw)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temp, dest)
                 parts[key] = digest
                 c.execute("UPDATE android_uploads SET parts=?,updated_at=? WHERE id=?",
                           (json.dumps(parts, sort_keys=True), now, row["id"]))
@@ -278,6 +300,7 @@ class Uploads:
 
     def finish(self, c, row, now: str) -> dict:
         with LOCK:
+            IDLE.wait_for(lambda: row["id"] not in WRITING)
             row = self.get(c, row["id"], row["user_id"], row["shelf_id"], now)
             if row["job_id"] is not None:
                 return self.view(row)
@@ -292,19 +315,21 @@ class Uploads:
             self.room(row["size"], NO_ROOM_PART)
             queued = False
             try:
-                with temp.open("wb") as output:
-                    for index in range(count):
-                        path = folder / f"{index}.part"
-                        raw = path.read_bytes() if path.is_file() else b""
-                        if hashlib.sha256(raw).hexdigest() != parts[str(index)]:
-                            del parts[str(index)]
-                            c.execute("UPDATE android_uploads SET parts=?,updated_at=? WHERE id=?",
-                                      (json.dumps(parts), now, row["id"]))
-                            raise UploadError(409, "Сохранённая часть повреждена. Продолжите загрузку: повторится только эта часть")
-                        output.write(raw)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.replace(temp, dest)
+                with writing(row["id"], row["size"]):
+                    with temp.open("wb") as output:
+                        for index in range(count):
+                            path = folder / f"{index}.part"
+                            raw = path.read_bytes() if path.is_file() else b""
+                            if hashlib.sha256(raw).hexdigest() != parts[str(index)]:
+                                del parts[str(index)]
+                                with LOCK:
+                                    c.execute("UPDATE android_uploads SET parts=?,updated_at=? WHERE id=?",
+                                              (json.dumps(parts), now, row["id"]))
+                                raise UploadError(409, "Сохранённая часть повреждена. Продолжите загрузку: повторится только эта часть")
+                            output.write(raw)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(temp, dest)
                 with store.tx(c):
                     if (not c.execute("SELECT 1 FROM users WHERE id=?", (row["user_id"],)).fetchone()
                             or not c.execute("SELECT 1 FROM android_shelves WHERE id=?", (row["shelf_id"],)).fetchone()
@@ -325,7 +350,12 @@ class Uploads:
             return self.view(self.get(c, row["id"], row["user_id"], row["shelf_id"], now))
 
     def cancel(self, c, row, now: str) -> None:
-        with LOCK, store.tx(c):
+        with LOCK:
+            IDLE.wait_for(lambda: row["id"] not in WRITING)
+            self._cancel(c, row, now)
+
+    def _cancel(self, c, row, now):
+        with store.tx(c):
             current = c.execute("SELECT job_id FROM android_uploads WHERE id=?", (row["id"],)).fetchone()
             if current is not None and current["job_id"] is not None:
                 raise UploadError(409, "Файл уже передан на обработку")
@@ -335,5 +365,4 @@ class Uploads:
                       "SELECT user_id, client_id, upload_id, ?, ? FROM android_upload_clients WHERE upload_id=?",
                       (row["shelf_id"], now, row["id"]))
             c.execute("DELETE FROM android_uploads WHERE id=?", (row["id"],))
-        with LOCK:
-            shutil.rmtree(self.folder(row["id"]), ignore_errors=True)
+        shutil.rmtree(self.folder(row["id"]), ignore_errors=True)

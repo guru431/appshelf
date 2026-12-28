@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import re
 import ipaddress
 import json as jsonlib
 import socket
@@ -59,6 +60,25 @@ class Meta:
     last_modified: str
     length: int | None    # длина файла целиком (у ответа 206 — из Content-Range)
     content_type: str
+
+
+def safe_project_path(path: str) -> bool:
+    """Check path segments before and after URL decoding, including escaped separators."""
+    for _ in range(3):
+        if "\\" in path or re.search(r"%2f|%5c", path, re.I) or any(p in (".", "..") for p in path.split("/")):
+            return False
+        decoded = urllib.parse.unquote(path)
+        if decoded == path:
+            return True
+        path = decoded
+    return False
+
+
+def join_link(base, href):
+    try:
+        return urllib.parse.urljoin(base, href)
+    except ValueError:
+        return ""
 
 
 def check_url(url: str) -> urllib.parse.SplitResult:
@@ -342,7 +362,7 @@ class Http:
         except ValueError:
             try:
                 addrs = [info[4][0] for info in self.resolve(host, port, 0, socket.SOCK_STREAM)]
-            except OSError:
+            except (OSError, UnicodeError):
                 raise FetchError(f"адрес {host} не найден") from None
         if not addrs:
             raise FetchError(f"адрес {host} не найден")
@@ -366,8 +386,9 @@ class Http:
                 raise FetchError(f"{u.hostname}: источник не уложился в срок")
             conn = self.connect(u.hostname, ip, u.port or 443, self.ctx, min(self.timeout, left))
             conn.deadline = (deadline, self.clock)
-            target = (u.path or "/") + (f"?{u.query}" if u.query else "")
             try:
+                target = urllib.parse.quote((u.path or "/") + (f"?{u.query}" if u.query else ""),
+                                            safe="/%:@!?$&'()*+,;=-._~[]")
                 conn.request(method, target, body, {"User-Agent": USER_AGENT, **headers})
                 resp = conn.getresponse()
             except FetchError:  # прокси не пустил (tunnel)
@@ -376,14 +397,14 @@ class Http:
             except _Expired:
                 conn.close()
                 raise FetchError(f"{u.hostname}: источник не уложился в срок") from None
-            except (OSError, http.client.HTTPException) as e:
+            except (OSError, UnicodeError, http.client.HTTPException) as e:
                 conn.close()
                 raise FetchError(f"{u.hostname}: {e.__class__.__name__}: {e}") from None
             location = resp.getheader("Location")
             if not follow or resp.status not in REDIRECTS or not location:
                 return resp, conn, url
             _close(resp, conn)
-            url = urllib.parse.urljoin(url, location)
+            url = join_link(url, location)
             redirected = check_url(url)
             if (u.hostname, u.port or 443) != (redirected.hostname, redirected.port or 443):
                 headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}

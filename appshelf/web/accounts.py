@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
@@ -222,12 +223,21 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
                 if not owner:
                     proxy = current.proxy  # выбрал владелец раньше
 
-                def connected(country):
-                    with store.tx(c):
-                        people.set_proxy(c, g.id, proxy)
-                        people.set_play(c, g.id, "ok", w.now(), country)
+            @contextmanager
+            def save_guard():
+                with w.conn() as c, jobs.google_guard(w.cfg, c, g.id, g.user_id) as fresh:
+                    if (fresh.sub, fresh.email, fresh.proxy, fresh.play, fresh.play_since) != (
+                            current.sub, current.email, current.proxy, current.play, current.play_since):
+                        raise jobs.GoogleOwnershipChanged()
+                    yield
 
-                play.connect(w.cfg, g.id, current.email, oauth_token.strip(), proxy, on_saved=connected)
+            def connected(country):
+                with w.conn() as c, store.tx(c):
+                    people.set_proxy(c, g.id, proxy)
+                    people.set_play(c, g.id, "ok", w.now(), country)
+
+            play.connect(w.cfg, g.id, current.email, oauth_token.strip(), proxy,
+                         on_saved=connected, save_guard=save_guard)
         except jobs.GoogleOwnershipChanged:
             return PlainTextResponse("not found", status_code=404)
         except jobs.AccountBusy:

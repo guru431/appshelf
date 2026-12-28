@@ -5,11 +5,11 @@
   <div class="field"><input type="search" name="q" value="{{ q }}" placeholder="Название или идентификатор" aria-label="Найти на полке">
   <button class="secondary">Найти</button></div>
   <div class="shelf-filter-options">
-  <select name="filter" aria-label="Состояние приложений" onchange="this.form.submit()">
+  <select name="filter" aria-label="Состояние приложений" data-auto-submit>
   {% for value, label in filter_options %}
     <option value="{{ value }}"{% if filter_mode == value %} selected{% endif %}>{{ label }}</option>
   {% endfor %}</select>
-  {% if sources %}<select name="source" aria-label="Источник" onchange="this.form.submit()"><option value="">Все источники</option>
+  {% if sources %}<select name="source" aria-label="Источник" data-auto-submit><option value="">Все источники</option>
   {% for value, label in sources.items() %}<option value="{{ value }}"{% if source_filter == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>{% endif %}
   </div>
 </form>

@@ -217,3 +217,36 @@ def test_direct_fourpda_topic_only_queries_personal_forum(monkeypatch):
     result = src.search_all(topic, user_id=7)
     assert seen == [topic] and [(o.source, o.ref) for o in result.options] == [("fourpda", topic)]
     assert not src.http.calls
+
+
+def test_cancel_before_request_and_ignore_stale_flag_on_failure(monkeypatch):
+    from threading import Event
+    src = setup_search(monkeypatch)
+    calls, cancel = [], Event()
+    monkeypatch.setattr(rustore, "search", lambda *a: calls.append(True))
+    stream = src.search_events("Example", only="rustore", cancel=cancel)
+    assert next(stream).state == "running"
+    cancel.set()
+    assert not list(stream) and not calls
+    src.fdroid_catalog.stale = True
+    src.fdroid_catalog.search = lambda *a: (_ for _ in ()).throw(net.SourceError("invalid signature"))
+    result = list(src.search_events("Example", only="fdroid"))[-1].result
+    assert "invalid signature" in result.errors[0]
+
+
+def test_search_bounds_play_and_forum_without_changing_shared_clients(monkeypatch):
+    from appshelf.android import search
+    src = setup_search(monkeypatch)
+    src.clock = lambda: 10
+    http = net.Http(timeout=60, clock=lambda: 42)
+    src.fourpda = SimpleNamespace(http=http)
+    src.play = SimpleNamespace(client=lambda account: SimpleNamespace(http=http))
+
+    def capture(bounded, *args, **kwargs):
+        for request in [bounded.search_http(src.fourpda.http), bounded._play(SimpleNamespace()).http]:
+            assert request.timeout == 10 and request.deadline == 132
+        return iter(())
+
+    monkeypatch.setattr(search, "events", capture)
+    list(src.search_events("Example"))
+    assert http.timeout == 60 and http.deadline is None

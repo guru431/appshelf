@@ -43,7 +43,23 @@ trap '"${BUILD[@]}" "sudo -n rm -rf -- $W" || true' EXIT
   # 0711: appshelf исполняет проверяемые копии, но не видит распакованного архива
   sudo install -d -o root -g root -m 0711 "$T"
   trap "sudo rm -rf -- $T $B/.current.new" EXIT
-  sudo tar --no-same-owner -xf - -C "$T"
+  # Не переносим в файловую систему ни пути, ни права, ни ссылки из tar.
+  sudo install -d -o root -g root -m 0700 "$T/bin"
+  python3 - "$T/bin" 3<&0 <<\PY
+import os, shutil, sys, tarfile
+expected = {"bin/" + app + ext for app in ("ipatool", "ipatool-auth") for ext in ("", ".src-sha256")}
+with tarfile.open(fileobj=os.fdopen(3, "rb"), mode="r|") as archive:
+    for item in archive:
+        if item.name == "bin" and item.isdir():
+            continue
+        if item.name not in expected or not item.isreg() or item.issparse() or not 0 < item.size <= 256 << 20:
+            sys.exit("Invalid build artifact")
+        expected.remove(item.name)
+        with open(os.path.join(sys.argv[1], os.path.basename(item.name)), "xb") as out:
+            shutil.copyfileobj(archive.extractfile(item), out)
+if expected:
+    sys.exit("Missing build artifact")
+PY
   want=$(cat "$R/ipatool/UPSTREAM" "$R"/ipatool/patches/*.patch | sha256sum)
   want_auth=$(cat "$R/ipatool/auth/UPSTREAM" "$R"/ipatool/auth/*.go | sha256sum)
   if [ "${want%% *}" != "$(cat "$T/bin/ipatool.src-sha256")" ] ||
@@ -54,6 +70,9 @@ trap '"${BUILD[@]}" "sudo -n rm -rf -- $W" || true' EXIT
   # root: appshelf бинарник только исполняет — подменённый ipatool перехватывал бы пароли Apple ID
   sudo install -o root -g root -m 0755 "$T/bin/ipatool" "$T/ipatool"
   sudo install -o root -g root -m 0755 "$T/bin/ipatool-auth" "$T/ipatool-auth"
+  sudo install -o root -g root -m 0644 "$T/bin/ipatool.src-sha256" "$T/ipatool.src-sha256"
+  sudo install -o root -g root -m 0644 "$T/bin/ipatool-auth.src-sha256" "$T/ipatool-auth.src-sha256"
+  sudo rm -rf -- "$T/bin"
   # ELF с хоста сборки — не от root: в работе их исполняет appshelf, а ldd на чужом ELF тоже исполняет его код.
   # Библиотеки — сервера, а не хоста сборки. ipatool без аргументов печатает справку, не создавая ~/.ipatool.
   if sudo -u appshelf ldd "$T/ipatool" | grep -q "not found"; then
@@ -75,12 +94,10 @@ trap '"${BUILD[@]}" "sudo -n rm -rf -- $W" || true' EXIT
     exit 1
   fi
   sudo chmod -R u=rwX,go=rX "$S"
-  sudo install -o root -g root -m 0644 "$T/bin/ipatool.src-sha256" "$T/ipatool.src-sha256"
-  sudo install -o root -g root -m 0644 "$T/bin/ipatool-auth.src-sha256" "$T/ipatool-auth.src-sha256"
-  sudo rm -rf -- "$T/bin"
   # Бинарники разрешают путь к соседу и кэшу от /proc/self/exe. Каждый запущенный процесс остаётся в своём выпуске.
   sudo install -d -o root -g root -m 0755 "$B/releases"
   G="$(sudo mktemp -d "$B/releases/release.XXXXXXXX")"
+  sudo chmod 0755 "$T"
   sudo mv -T -- "$T" "$G"
   sudo ln -s -- "releases/${G##*/}" "$B/.current.new"
   sudo sync -f "$B"

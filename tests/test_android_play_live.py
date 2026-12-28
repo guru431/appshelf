@@ -4,7 +4,7 @@ import pytest
 
 from test_live import ENV, remote
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.live]
 
 PACKAGE = "com.fsck.k9"     # K-9 Mail: бесплатное, Play отдаёт одним APK (живая проверка 2026-10-29)
 SCRIPT = ("from appshelf import config, people, store; from appshelf.android import play; cfg = config.from_env(); "

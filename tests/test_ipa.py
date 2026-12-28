@@ -106,3 +106,26 @@ def test_oversized_artwork_and_cgbi_fall_back(tmp_path, monkeypatch):
     monkeypatch.setattr(ipa, "MAX_ICON", 1024)
     app = make_ipa(tmp_path / "large.ipa", artwork=b"x" * 2048, app_icon=invalid)
     assert ipa.extract_icon(app) == ipa.placeholder_png()
+
+
+def test_icon_uses_smaller_decodable_candidate(tmp_path):
+    import zipfile
+    path = make_ipa(tmp_path / "icons.ipa", app_icon=b"x"*500)
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("Payload/Example.app/AppIcon40x40.png", png_bytes(size=(12, 12)))
+    assert Image.open(io.BytesIO(ipa.extract_icon(path))).size == (12, 12)
+
+
+def test_refuse_unsupported_member_compression_before_open(tmp_path, monkeypatch):
+    import zipfile
+    from appshelf.safezip import read_member
+    path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_BZIP2) as z:
+        z.writestr("metadata", b"sample")
+    with zipfile.ZipFile(path) as z:
+        monkeypatch.setattr(z, "open", lambda *a: pytest.fail("unexpected decoder"))
+        with pytest.raises(zipfile.BadZipFile):
+            read_member(z, "metadata", 100)
+    path.write_bytes(path.read_bytes() + b"x")
+    with pytest.raises(zipfile.BadZipFile, match="comment"):
+        ipa.read_info(path)

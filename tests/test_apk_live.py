@@ -11,7 +11,7 @@ from appshelf.android import net, rustore
 from appshelf.android.sources import Sources
 from test_live import deploy_env
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.live]
 
 
 def test_rustore_sber_apk_live(tmp_path):

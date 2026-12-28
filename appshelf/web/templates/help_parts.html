@@ -54,7 +54,7 @@
   <h2 id="tip-{{ key }}">{{ title }}</h2>
   {{ caller() }}
 </aside>
-<script>
+<script nonce="{{ nonce }}">
 (function (tip) {
   var key = 'appshelf-tip-' + tip.dataset.tip;
   try { if (localStorage.getItem(key)) tip.hidden = true; } catch (e) {}

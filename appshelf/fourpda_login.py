@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -33,6 +34,7 @@ class Pending:
     page: object
     token: str
     expires: float
+    timer: Timer | None = None
 
 
 class BrowserLogin:
@@ -46,7 +48,14 @@ class BrowserLogin:
 
     def call(self, uid, token, action, **data):
         try:
-            return self.executor.submit(self._call, uid, token, action, data).result(timeout=35)
+            deadline = self.clock() + 35
+            future = self.executor.submit(self._call, uid, token, action, data, deadline)
+            try:
+                return future.result(timeout=35)
+            except TimeoutError:
+                if action == "start" and not future.cancel():
+                    future.add_done_callback(lambda f: self._expire_later(uid, f.result()) if not f.exception() else None)
+                raise
         except SourceError:
             raise
         except Exception:
@@ -58,6 +67,7 @@ class BrowserLogin:
             if self.browser.is_connected():
                 return
             self._shutdown()
+        stage = "playwright-import"
         try:
             from playwright.sync_api import sync_playwright
             executable = os.environ.get("APPSHELF_FOURPDA_BROWSER", "") or shutil.which("chromium") or shutil.which("google-chrome")
@@ -75,6 +85,7 @@ class BrowserLogin:
                            XDG_CACHE_HOME=os.path.join(self.home.name, "cache"),
                            XDG_DATA_HOME=os.path.join(self.home.name, "data"))
             if sys.platform == "linux" and not env.get("DISPLAY"):
+                stage = "xvfb-executable"
                 xvfb = shutil.which("Xvfb")
                 if not xvfb:
                     raise SourceError(UNAVAILABLE)
@@ -87,20 +98,24 @@ class BrowserLogin:
                     finally:
                         os.close(write_fd)
                     import select
+                    stage = "xvfb-timeout"
                     if not select.select([read_fd], [], [], 5)[0]:
                         raise SourceError(UNAVAILABLE)
                     display = os.read(read_fd, 20).decode().strip()
                 finally:
                     os.close(read_fd)
+                stage = "xvfb-display"
                 if not display.isdecimal():
                     raise SourceError(UNAVAILABLE)
                 env["DISPLAY"] = ":" + display
+            stage = "chromium-launch"
             if self.runtime is None:
                 self.runtime = sync_playwright().start()
             self.browser = self.runtime.chromium.launch(executable_path=executable or None, headless=False, env=env,
                                                        chromium_sandbox=True,
                                                        args=["--disable-gpu", "--disable-dev-shm-usage"], timeout=15000)
-        except Exception:
+        except Exception as error:
+            logging.getLogger(__name__).warning("4PDA launch stage=%s error=%s", stage, type(error).__name__)
             self._shutdown()
             raise SourceError(UNAVAILABLE) from None
 
@@ -114,9 +129,11 @@ class BrowserLogin:
         else:
             route.continue_()
 
-    def _call(self, uid, token, action, data):
+    def _call(self, uid, token, action, data, deadline):
         self._purge()
         if action == "start":
+            if self.clock() >= deadline:
+                raise SourceError(UNAVAILABLE)
             self._launch()  # после разрыва связи снимает и лимит окон погибшего браузера
             self._cancel(uid)
             if len(self.pending) >= 3:
@@ -133,10 +150,15 @@ class BrowserLogin:
                 context.on("page", lambda p: p.close() if len(context.pages) > 1 else None)
                 page = context.new_page()
                 page.set_default_timeout(10000)
-                page.goto(fourpda.FORUM + "?act=auth", wait_until="domcontentloaded", timeout=20000)
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    raise SourceError(UNAVAILABLE)
+                page.goto(fourpda.FORUM + "?act=auth", wait_until="domcontentloaded", timeout=min(20000, remaining * 1000))
+                if self.clock() >= deadline:
+                    raise SourceError(UNAVAILABLE)
                 token = secrets.token_urlsafe(24)
-                self.pending[uid] = Pending(context, page, token, self.clock() + TTL)
                 timer = Timer(TTL, self._expire_later, args=(uid, token))
+                self.pending[uid] = Pending(context, page, token, self.clock() + TTL, timer)
                 timer.daemon = True
                 timer.start()
                 return token
@@ -212,6 +234,8 @@ class BrowserLogin:
     def _cancel(self, uid):
         pending = self.pending.pop(uid, None)
         if pending:
+            if pending.timer:
+                pending.timer.cancel()
             pending.context.close()
 
     def _shutdown(self):

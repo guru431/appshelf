@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 GB = 1024 ** 3
+DEFAULT_BACKUP_KEEP = 2
 DEFAULT_IPATOOL = Path("/var/_sh/appshelf/bin/ipatool")
 TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 PROXY_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
@@ -28,6 +29,9 @@ class Config:
     pub_dir: Path | None = None  # архив IPA; может быть сетевой шарой (APPSHELF_PUB), база и tmp — локально
     owner_email: str = ""        # APPSHELF_OWNER: Apple ID владельца, в нижнем регистре
     backup_dir: Path | None = None  # APPSHELF_BACKUP_DIR: ночные снимки базы (appshelf backup --daily)
+    backup_age_dir: Path | None = None
+    backup_age_recipients: Path | None = None
+    backup_keep: int = DEFAULT_BACKUP_KEEP
     sources_ca: Path | None = None  # APPSHELF_SOURCES_CA: PEM доп. корней (НУЦ) — только для загрузчика источников APK
     google_client_id: str = ""      # GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET: клиент OAuth входа через Google; секрет —
     google_client_secret: str = field(default="", repr=False)  # только в appshelf.env и запросе к token endpoint
@@ -117,6 +121,16 @@ def from_env(env=None) -> Config:
     base = env.get("APPSHELF_PUBLIC_BASE", "")
     if not base.startswith(("https://", "http://")):
         raise ValueError("APPSHELF_PUBLIC_BASE в appshelf.env — адрес сайта, например https://apps.example.com")
+    plain = env.get("APPSHELF_BACKUP_DIR", "").strip()
+    encrypted = env.get("APPSHELF_BACKUP_AGE_DIR", "").strip()
+    recipients = env.get("APPSHELF_BACKUP_AGE_RECIPIENTS", "").strip()
+    if plain and encrypted:
+        raise ValueError("задайте только один из APPSHELF_BACKUP_DIR и APPSHELF_BACKUP_AGE_DIR")
+    if bool(encrypted) != bool(recipients):
+        raise ValueError("APPSHELF_BACKUP_AGE_DIR и APPSHELF_BACKUP_AGE_RECIPIENTS задаются вместе")
+    keep = env.get("APPSHELF_BACKUP_KEEP", "").strip() or str(DEFAULT_BACKUP_KEEP)
+    if not re.fullmatch(r"[0-9]{1,9}", keep) or int(keep) < 1:
+        raise ValueError("APPSHELF_BACKUP_KEEP — положительное целое число до 9 цифр")
     return Config(
         data_dir=Path(env.get("APPSHELF_DATA", "/var/lib/appshelf")),
         pub_token=token,
@@ -127,7 +141,10 @@ def from_env(env=None) -> Config:
         mail_to=env.get("MAIL_TO", ""),
         pub_dir=Path(env["APPSHELF_PUB"]) if env.get("APPSHELF_PUB") else None,
         owner_email=env.get("APPSHELF_OWNER", "").strip().lower(),
-        backup_dir=Path(env["APPSHELF_BACKUP_DIR"]) if env.get("APPSHELF_BACKUP_DIR") else None,
+        backup_dir=Path(plain) if plain else None,
+        backup_age_dir=Path(encrypted) if encrypted else None,
+        backup_age_recipients=Path(recipients) if recipients else None,
+        backup_keep=int(keep),
         sources_ca=Path(env["APPSHELF_SOURCES_CA"]) if env.get("APPSHELF_SOURCES_CA") else None,
         google_client_id=env.get("GOOGLE_CLIENT_ID", "").strip(),
         google_client_secret=env.get("GOOGLE_CLIENT_SECRET", "").strip(),

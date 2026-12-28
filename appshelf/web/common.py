@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import re
+import secrets
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,26 @@ from .. import google, jobs, people, store, webauth
 from ..android import pin
 from ..config import GB, Config
 from .login import Limiter, LoginFlow
+
+CSP = ("default-src 'self'; script-src 'self'{nonce}; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+
+
+def origin_of(value):
+    try:
+        u = urlsplit(value)
+        if u.scheme in ("https", "http") and u.hostname and u.username is None:
+            port = u.port if u.port is not None else (443 if u.scheme == "https" else 80)
+            return u.scheme, u.hostname, port
+    except ValueError:
+        pass
+    return None
+
+
+def public_upload(path):
+    return path.startswith("/android/public/uploads") or (
+        path.startswith("/android/public/") and path.endswith("/upload"))
+
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 TEMPLATES.env.filters["gb"] = lambda size: f"{size / GB:.1f}"  # размер полки в ГБ — как в подтверждении удаления
@@ -151,7 +172,11 @@ class WebCtx:
         ctx["iphone"] = "iPhone" in ua
         if ctx.get("cancel") in ("/?os=apple", "/android", "/android/public"):
             ctx["cancel"] = ctx["post_url"](ctx["cancel"])
+        nonce = ctx["nonce"] = secrets.token_urlsafe(24)
+        ctx["owner"] = next((u for u in users if u.role == people.OWNER), None)
         response = TEMPLATES.TemplateResponse(request, name, ctx, status_code=status_code)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = CSP.format(nonce=f" 'nonce-{nonce}'")
         if nav.startswith("a_"):
             response.set_cookie("appshelf_os", "android", max_age=10 * 365 * 86400,
                                 samesite="lax", secure=self.secure)
@@ -164,9 +189,8 @@ def mutation_kind(path: str) -> str:
     if path in ("/", "/api/status", "/history", "/blocked") or path.startswith(("/apps/", "/history/", "/blocked/")):
         return "account"
     if (path in ("/api/android/status", "/android", "/android/public", "/android/public/add",
-                 "/android/public/add/from-shelf") or path.startswith("/android/public/uploads")
-            or (path.startswith("/android/") and not path.startswith("/android/public"))
-            or path.startswith("/fourpda/add")):
+                 "/android/public/add/from-shelf") or public_upload(path)
+            or (path.startswith("/android/") and not path.startswith("/android/public"))):
         return "person"
     return ""
 
@@ -174,7 +198,7 @@ def mutation_kind(path: str) -> str:
 def mutation_url(path: str, acct, who, users=None) -> str:
     kind = mutation_kind(path)
     target = acct if kind == "account" else who
-    if urlsplit(path).path == "/android/public/add/from-shelf":
+    if urlsplit(path).path == "/android/public/add/from-shelf" or public_upload(urlsplit(path).path):
         target = next((u for u in users or [] if u.role == people.OWNER), None)
     if not kind or target is None:
         return path
@@ -230,9 +254,10 @@ def safe_next(target: str) -> str:
 def referer_path(request: Request) -> str:
     """Своя страница, с которой пришли (тема, выбор полки) — вернуться на неё. Referer чужого сайта — каталог:
     его путь у нас ничего не значит."""
-    ref = urlsplit(request.headers.get("referer", ""))
-    if ref.netloc.lower() != urlsplit(request.app.state.w.cfg.public_base).netloc.lower():
+    value = request.headers.get("referer", "")
+    if origin_of(value) != origin_of(request.app.state.w.cfg.public_base):
         return "/"
+    ref = urlsplit(value)
     return safe_next((ref.path or "/") + (f"?{ref.query}" if ref.query else ""))
 
 

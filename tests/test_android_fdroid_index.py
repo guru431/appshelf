@@ -396,3 +396,32 @@ def test_signed_catalog_with_broken_json_is_a_source_error(body):
     cat = index.Catalog(FakeHttp(raw={ARCHIVE + "entry.jar": (200, {}, out.getvalue())}), archive=True)
     with pytest.raises(net.SourceError, match="формат|времени публикации"):
         cat.info(PKG)
+
+
+def test_signed_bytes_and_timeout(monkeypatch):
+    raw = catalog([build(2, "new")])
+    monkeypatch.undo()
+    monkeypatch.setattr(index.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=b"x"*32))
+    with pytest.raises(net.SourceError, match="подписанные данные"):
+        index.verify(raw)
+
+    def timeout(*args, **kw):
+        raise index.subprocess.TimeoutExpired("java", kw["timeout"])
+
+    monkeypatch.setattr(index.subprocess, "run", timeout)
+    cat = index.Catalog(FakeHttp(raw={ARCHIVE + "entry.jar": (200, {}, raw)}), archive=True)
+    with pytest.raises(net.FetchError, match="время проверки"):
+        cat.apps(lambda: 90.0, allow_stale=True)
+    assert cat._error is None
+
+
+def test_legacy_cache_needs_fresh_signed_entry(tmp_path):
+    raw = catalog([build(2, "new")])
+    http = FakeHttp(raw={ARCHIVE + "entry.jar": (200, {}, raw)})
+    original = index.Catalog(http, archive=True, cache_dir=tmp_path)
+    original.info(PKG)
+    prior = json.loads(original.cache.read_bytes())
+    del prior["verified_entry"]
+    original.cache.write_text(json.dumps(prior), encoding="utf-8")
+    restarted = index.Catalog(http, archive=True, cache_dir=tmp_path)
+    assert restarted.info(PKG)[1].code == 2 and len(http.calls) == 2

@@ -43,7 +43,7 @@ def test_latest_chooses_apk_for_arm_and_tracks_asset_changes():
     assert (app.repository, app.name, app.version_name, app.asset_name) == (
         REF, "android-client", "v1.2", "client-arm64-v8a.apk")
     assert app.asset_url == d["assets"][3]["browser_download_url"]
-    assert app.mark == "gh:100:4:2026-10-01T12:00:00Z"
+    assert app.mark.endswith("|100:4:2026-10-01T12:00:00Z")
     assert http.calls == [("request", "GET", LATEST, github.HEADERS)]
     d["assets"][3]["updated_at"] = "2026-10-02T12:00:00Z"
     assert github.info(FakeHttp(raw={LATEST: response(d)}), REF).mark != app.mark
@@ -98,7 +98,11 @@ def test_api_rate_limit_falls_back_to_same_repository_release_html():
     pauses = []
     app = github.info(http, REF, wait=lambda: pauses.append(True))
     assert (app.asset_name, app.version_name) == ("client-arm64.apk", "v1.2")
-    assert app.mark == f"gh-web:v1.2:https://github.com{base}client-arm64.apk"
+    assert app.mark == f"github:v1.2:{base}client-arm64.apk"
+    prior = app.mark + "|100:4:1"
+    assert github.compare_marks(prior, app.mark) == (prior, False)
+    assert github.compare_marks(app.mark, prior) == (prior, False)
+    assert github.compare_marks(prior, prior + "2")[1]
     assert len(pauses) == 2
     assert [c[2] for c in http.calls] == [LATEST, page, fragment]
 
@@ -110,3 +114,13 @@ def test_html_fallback_does_not_follow_foreign_fragment():
     with pytest.raises(net.SourceError, match="файлы последнего"):
         github.info(http, REF)
     assert len(http.calls) == 2
+
+
+@pytest.mark.parametrize("part", ["..", "%2e.", "%2E%2e", "%2f", "%5c", "%252e%252e"])
+def test_release_paths_deny_ambiguous_segments(part):
+    from appshelf.android import forge
+    prefix = f"/{REF}/releases/download/"
+    url = f"https://github.com{prefix}tag/{part}/app.apk"
+    assert not github._asset_url(url, REF)
+    assert not github._fragment_url(url, prefix)
+    assert not forge._own(url, "github.com", (prefix,))

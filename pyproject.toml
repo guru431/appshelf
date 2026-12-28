@@ -39,6 +39,8 @@ addopts = "-n 6 --dist loadfile -m 'not integration and not manual'"
 timeout = 30
 markers = [
     "integration: локальные проверки (Chromium, JDK, apksigner, Git Bash, файлы), внешние магазины и сервер по SSH — docs/testing.md",
+    "live: внешние магазины или SSH (вместе с integration)",
+    "browser: локальный Chromium (вместе с integration)",
     "manual: запускается руками",
 ]
 # tmp_path — только у упавших тестов: три прогона по умолчанию в pytest-of-<user> забивали C: (2026-10-21)

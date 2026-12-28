@@ -9,7 +9,7 @@
 {% if files %}
 <label>Имя файла<input type="search" id="attachment-name"></label>
 <label class="check"><input id="attachment-new" type="checkbox">Только новее выбранного</label>
-<script>
+<script nonce="{{ nonce }}">
 function filterAttachments() {
   var q = document.getElementById('attachment-name').value.trim().toLowerCase();
   var recent = document.getElementById('attachment-new').checked;

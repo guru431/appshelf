@@ -144,7 +144,7 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None, onl
             session = src.fourpda.load(user_id) if src.fourpda is not None else None
             if session is None:
                 return None
-            return request(lambda: fourpda.Client(src.fourpda.http, session).search(direct_topic or query))
+            return request(lambda: fourpda.Client(src.search_http(src.fourpda.http), session).search(direct_topic or query))
 
         found = yield from run("fourpda", "поиск тем — 4pda.to", lookup,
                                missing="подключите свой аккаунт 4PDA в «Аккаунтах»")
@@ -194,7 +194,7 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None, onl
         detail = f"загрузка каталога — {DOMAINS[source]}" if getattr(catalog, "_apps", True) is None else "поиск в каталоге"
         architecture = {"all_architectures": True} if all_architectures else {}
         found = yield from run(source, detail, lambda: catalog.search(query, src._wait, **architecture))
-        if (not only or source == only) and getattr(catalog, "stale", False):
+        if found is not None and getattr(catalog, "stale", False):
             errors[source] = f"{NAMES[source]}: показан устаревший кэш; перед скачиванием каталог будет проверен заново"
             yield Update("status", source, "error", "устаревший кэш — источник недоступен")
         for app in found or ():

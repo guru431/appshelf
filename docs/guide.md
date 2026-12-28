@@ -92,7 +92,8 @@ Sign-in and multiple Apple IDs: [docs/superpowers/specs/2026-10-08-multi-apple-i
   to external addresses (see "Mail").
 - Android needs AOSP `apksigner` and a Java JDK (`apksigner default-jdk-headless` on Debian, installed by
   `deploy/install.sh`). They verify APK signatures and the signed F-Droid catalog before publication.
-  Set `APPSHELF_APKSIGNER` to a verifier executable or its `.jar` when configuring it manually.
+  AppShelf uses the AOSP `ApkVerifier` API from Debian's `libapksig-java` or the SDK Build Tools JAR.
+  For a manual installation set `APPSHELF_APKSIGNER` to `apksigner.jar` or the SDK launcher with the JAR under `lib/`. Use Build Tools 35 or newer.
 - The 4PDA sign-in window needs Chromium and Xvfb (`sudo bash deploy/setup-fourpda.sh` on Debian).
   Deployment installs Playwright; for a manual setup, install the extra with `pip install '.[fourpda]'`.
 
@@ -240,7 +241,8 @@ with another person's Apple ID, an invite, a fallback link — adds that person 
 Shelf menu in the header switches between everyone's shelves (each shows its sign-in state). This is how a shared Apple ID is used: it stays a
 separate person, and signing in with it alone opens only its shelf. "Remove from this device" (the "Accounts" page)
 removes one person from the browser, "Sign out" in Settings removes all; "Sign out on all devices" revokes one
-person everywhere.
+person everywhere and revokes that person's unused login links. Signing out clears that person's local APK transfers
+from the browser when its storage is available. The server keeps unfinished chunks until cancellation or expiry.
 
 The header's Shelf menu selects the current shelf, with "Аккаунты и полки…" (Accounts and shelves) and "Добавить
 Apple ID" (Add Apple ID) at the bottom. Settings contains accounts, connections, people, theme (System / Light /
@@ -340,7 +342,8 @@ signed-in people; the choice is in the section's Shelf menu: "Личные" (Per
 person is deleted, and signing in with any of their accounts opens all of the first person's shelves. The server
 decides who stays: the person with an Apple ID; if neither has one — the owner, otherwise whoever signed in to this
 browser first. For matching packages, the receiving shelf keeps its history by default. You can import unique
-accepted builds with the same signer and choose one pin per app. The server checks both histories, available space
+accepted builds with the same signer up to the receiving shelf’s current version code and choose one pin per app.
+Importing a paid build keeps the whole card private. The server checks both histories, available space
 and the copied files. Restore the APK or remove the empty receiving card before linking. Changed versions require
 fresh confirmation. A link cannot be undone. Two
 people who each have an Apple ID cannot be linked, and an Apple ID never moves to another person: a shared Apple ID
@@ -459,7 +462,8 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   continue the browser waits. The fallback form works without JavaScript and when IndexedDB is unavailable. It takes
   one file per person at a time with the same space check. The "Незавершённые загрузки" (Unfinished uploads) list on
   "Add" opens the right form for your own upload and lets you cancel abandoned transfers (the owner sees all of them).
-  To continue after the page is closed the browser
+  On an existing card, choose "⋯ → Загрузить APK-версию" to upload a build. Public uploads use the owner's quota
+  even if a different personal shelf is active. To continue after the page is closed the browser
   keeps a copy of the file until completion or cancellation; if it has no room, choose the same APK again — the
   server's chunks are kept. The service worker sends in the background while the browser allows it. If Android puts
   Firefox to sleep, the upload continues when you return to the site. After assembly the APK passes the usual
@@ -487,7 +491,7 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   `<site address>/apk/<shelf token>/<package>.apk`: without parameters it follows the latest version; selecting an older
   build adds `?version=<id>`. It opens without signing in (like the files themselves); changing the shelf token
   (`rotate-token`, a new PIN of the public shelf) disables it too.
-- **Signature.** Before publication, `apksigner` verifies the APK signature and its content integrity; a failed
+- **Signature.** Before publication, AOSP `apksig` verifies the APK signature and its content integrity. A failed
   check preserves the working version. The first version sets the expected certificate. A different signer
   remains pending: "Сравнить версии и решить" compares versions, sources, full fingerprints and verification
   results. Accept it with confirmation, or reject the build. Without confirmed compatibility, installation
@@ -522,6 +526,10 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   protection, so the next successful update may delete that APK.
   Layout:
   `<archive>/<Android shelf token>/<package>-<versionCode>/{<package>-<version>.apk, icon.png}`.
+- **Switching sources.** A new signing key requires review even for an older or equal version. After accepting the
+  build, repeat the switch. Such a build stays in history and the current APK remains available.
+- **Detect this device.** In an Android browser, choose "Определить это устройство" to fill in the OS version
+  and architecture if available. Check the fields before saving. Detection runs locally.
 - **Device compatibility.** The optional "Android-устройство" (Android device) profile (Settings; Android pages show
   one line about it) stores Android and supported ABIs only in
   this browser. Choosing a saved APK updates its known compatibility, including minimum Android, old target SDK
@@ -546,7 +554,8 @@ Play — free apps that come as one APK, AppGallery, F-Droid, APKPure).
   `Content-Disposition: attachment` for `.apk` (with `application/zip` Chrome saves `.apk.zip`); for the upload
   URLs of own and public shelves — `LimitRequestBody 1100000000`. AppShelf's fallback form accepts an APK up to
   1 GiB and allows an extra 64 KiB for multipart fields and headers. The server returns HTTP 413 for larger requests.
-  The `appshelf-web` unit sets the temporary directory to `TMPDIR=/var/lib/appshelf/tmp`.
+  The Apache template limits ordinary requests to 128 KiB and raw APK chunks to 1 MiB. Update the virtual host
+  when upgrading. The `appshelf-web` unit sets the temporary directory to `TMPDIR=/var/lib/appshelf/tmp`.
 
 Help and the "How to install" dialog ("?" on a card) cover Samsung Auto Blocker, Huawei Pure Mode and Play Protect. Google's developer verification
 expands gradually from 2027 on certified Android 7+ devices; timing depends on region and distribution channel.
@@ -777,6 +786,13 @@ cannot publish an unencrypted snapshot on rollback. The service publishes only `
 and rotates that format independently. Keep the recovery identities outside the server and the share. Verify
 that an operator can decrypt a published snapshot locally before retiring the previous copies.
 
+For a one-off encrypted database snapshot, run
+`appshelf backup --out <empty-directory> --age-recipients <public-recipients-file>`.
+Only `appshelf.db.age` is published. The application archive is copied and protected separately.
+Decrypt the database with `age --decrypt -i <identity> -o <local-db> <snapshot>` before running `check`.
+The installer and services reject conflicting or incomplete backup settings. With nightly encryption enabled,
+include the public recipients file alongside `appshelf.env` under `--secrets-dir` for `restore-report`.
+
 Keep the pre-release copy at a single path in the same protected backup directory. Prepare its replacement
 separately and replace the previous copy after restoring and verifying the replacement. When using `age`, apply
 the same protection to the pre-release copy. For a recovery drill, restore both snapshots into an isolated local
@@ -852,7 +868,8 @@ These developer references are in Russian.
 
 [GitHub Actions](../.github/workflows/tests.yml) runs the fast suite on Linux, including `flock`, process groups
 and file permissions. A separate `debian:trixie` job checks APK and F-Droid signatures with apksigner and the JDK
-from apt, as on the server. It catches changes to the apksigner output format.
+from apt and exercises an age round trip. CI also runs local deployment, recovery, public history and Chrome tests.
+[Native client contracts](../.github/workflows/ipatool.yml) run when ipatool or its build script changes.
 
 ## License
 

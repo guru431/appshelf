@@ -17,8 +17,10 @@ from fastapi.responses import JSONResponse
 from apk_factory import make_apk
 from appshelf.android import uploads
 from helpers import sign_in
-from test_fourpda import local_chromium
+from test_fourpda import local_chromium, wait_until
 from test_web_android import work
+
+pytestmark = [pytest.mark.integration, pytest.mark.browser]
 
 
 @pytest.fixture
@@ -45,6 +47,8 @@ def upload_server(make_web, cfg, conn, clock, acct):
         if "/parts/" in path:
             index = int(path.rsplit("/", 1)[-1])
             state.requests[index] += 1
+            if getattr(state, "no_room", False):
+                return JSONResponse({"error": "Server storage full"}, status_code=507)
             if index >= 2 or (index == 0 and state.hold_first):
                 while state.hold:
                     await asyncio.sleep(0.01)
@@ -92,7 +96,6 @@ def browser_context(browser, server, width=390):
     return context
 
 
-@pytest.mark.integration
 def test_worker_coalesces_wakeups_for_upload_leased_by_another_tab(upload_server, local_chromium):
     playwright, executable = local_chromium
     with playwright.sync_playwright() as runtime:
@@ -148,7 +151,6 @@ def test_worker_coalesces_wakeups_for_upload_leased_by_another_tab(upload_server
             browser.close()
 
 
-@pytest.mark.integration
 def test_owner_sees_other_local_upload_and_its_latest_progress(upload_server, local_chromium):
     playwright, executable = local_chromium
     transfer = {"id": "a" * 32, "filename": "member.apk", "person": "Мария", "mine": False,
@@ -189,7 +191,6 @@ def test_owner_sees_other_local_upload_and_its_latest_progress(upload_server, lo
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(45)
 @pytest.mark.parametrize("width,theme", [(320, "light"), (320, "dark"), (1280, "dark")])
 def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path, local_chromium, width, theme):
@@ -211,9 +212,9 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
             page.goto(server.base + "/android/add#add-file")  # сегмент «Файл»
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(apk)
             page.locator("form[data-apk-upload]").get_by_role("button", name="Загрузить", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
+            wait_until(page, "document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
             page.get_by_role("button", name="Пауза", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
+            wait_until(page, "document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
             row = conn.execute("SELECT id,parts FROM android_uploads").fetchone()
             saved = json.loads(row["parts"])
             assert saved.keys() == {"1"}
@@ -242,12 +243,12 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
               }); db.close();
             }""", offset)
             resume.click()
-            page.wait_for_function("document.querySelector('[aria-label=\"Загрузки APK\"] [data-upload-status]').textContent.includes('Файл отличается')")
+            wait_until(page, "document.querySelector('[aria-label=\"Загрузки APK\"] [data-upload-status]').textContent.includes('Файл отличается')")
             server.state.hold = False
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(apk)
             page.locator("form[data-apk-upload]").get_by_role("button", name="Загрузить", exact=True).click()
             assert server.state.finished.wait(12)
-            page.wait_for_function("document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden", timeout=10000)
+            wait_until(page, "document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden", timeout=10000)
             assert not errors
             assert server.state.lost_ack
             assert all(server.state.accepted[int(index)] == 1 for index in saved)
@@ -259,7 +260,6 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(30)
 def test_worker_cancel_conflict_retries_failed_status_and_forgets_gone_upload(upload_server, local_chromium):
     server = upload_server
@@ -274,8 +274,8 @@ def test_worker_cancel_conflict_retries_failed_status_and_forgets_gone_upload(up
             form.locator('input[type="file"]').set_input_files(
                 {"name": "pause.apk", "mimeType": "application/octet-stream", "buffer": bytes(3 * uploads.CHUNK_SIZE)})
             form.get_by_role("button", name="Загрузить", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] progress').value > 0")
-            page.wait_for_function("!!navigator.serviceWorker.controller")
+            wait_until(page, "document.querySelector('form[data-apk-upload] progress').value > 0")
+            wait_until(page, "!!navigator.serviceWorker.controller")
             server.state.cancel_status = 503
             form.locator('[data-upload-cancel]').click()
             playwright.expect(form.locator('[data-upload-status]')).to_contain_text("Не удалось отменить")
@@ -291,7 +291,6 @@ def test_worker_cancel_conflict_retries_failed_status_and_forgets_gone_upload(up
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(30)
 def test_malformed_hash_and_pending_reply_do_not_break_uploads(upload_server, conn, tmp_path, local_chromium):
     server = upload_server
@@ -313,7 +312,7 @@ def test_malformed_hash_and_pending_reply_do_not_break_uploads(upload_server, co
             assert not errors
             page.unroute("**/android/uploads?*")
             page.locator('[data-pending-retry]').click()
-            page.wait_for_function("document.querySelector('[data-pending-error]').hidden")
+            wait_until(page, "document.querySelector('[data-pending-error]').hidden")
             page.get_by_role("link", name="Файл", exact=True).click()
             form = page.locator('form[data-apk-upload]')
             form.locator('input[type="file"]').set_input_files(apk)
@@ -325,7 +324,6 @@ def test_malformed_hash_and_pending_reply_do_not_break_uploads(upload_server, co
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(30)
 def test_inconsistent_parts_waits_for_explicit_retry(upload_server, conn, tmp_path, local_chromium):
     server = upload_server
@@ -364,7 +362,6 @@ def test_inconsistent_parts_waits_for_explicit_retry(upload_server, conn, tmp_pa
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(45)
 def test_service_worker_upload_continues_without_open_page(upload_server, conn, tmp_path, local_chromium):
     server = upload_server
@@ -379,7 +376,7 @@ def test_service_worker_upload_continues_without_open_page(upload_server, conn, 
             page.goto(server.base + "/android/add#add-file")  # сегмент «Файл»
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(apk)
             page.locator("form[data-apk-upload]").get_by_role("button", name="Загрузить", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
+            wait_until(page, "document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
             assert page.evaluate("navigator.serviceWorker.controller !== null")
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 0
             page.get_by_role("button", name="Пауза", exact=True).click()
@@ -390,7 +387,7 @@ def test_service_worker_upload_continues_without_open_page(upload_server, conn, 
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
             page = context.new_page()
             page.goto(server.base + "/android")
-            page.wait_for_function("document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden")
+            wait_until(page, "document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden")
             work(server.web, conn)
             assert conn.execute("SELECT COUNT(*) FROM android_versions").fetchone()[0] == 1
         finally:
@@ -398,7 +395,6 @@ def test_service_worker_upload_continues_without_open_page(upload_server, conn, 
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(45)
 def test_tray_reports_finished_transfer_with_link_to_shelf(upload_server, conn, acct, tmp_path, local_chromium):
     """Передача, продолженная из лотка, не исчезает молча: строка сообщает итог и ведёт на полку, фокус не теряется."""
@@ -416,9 +412,9 @@ def test_tray_reports_finished_transfer_with_link_to_shelf(upload_server, conn, 
             form = page.locator("form[data-apk-upload]")
             form.locator('input[type="file"]').set_input_files(apk)
             form.get_by_role("button", name="Загрузить", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
+            wait_until(page, "document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
             page.get_by_role("button", name="Пауза", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
+            wait_until(page, "document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
             page.reload()
             region = page.get_by_role("region", name="Загрузки APK")
             server.state.hold = False
@@ -434,14 +430,13 @@ def test_tray_reports_finished_transfer_with_link_to_shelf(upload_server, conn, 
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
             page.keyboard.press("Enter")
             page.wait_for_url(server.base + f"/android?person={acct.user_id}")
-            page.wait_for_function("document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden")
+            wait_until(page, "document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden")
             assert not errors
         finally:
             server.state.hold = False
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.timeout(45)
 def test_quota_fallback_reselects_file_without_reuploading_saved_parts(upload_server, conn, tmp_path, local_chromium):
     server = upload_server
@@ -463,10 +458,10 @@ def test_quota_fallback_reselects_file_without_reuploading_saved_parts(upload_se
             form = page.locator("form[data-apk-upload]")
             form.locator('input[type="file"]').set_input_files(apk)
             form.get_by_role("button", name="Загрузить", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
+            wait_until(page, "document.querySelector('form[data-apk-upload] progress').value > 0", timeout=10000)
             assert "Файл не сохранён в браузере" in form.inner_text()
             page.get_by_role("button", name="Пауза", exact=True).click()
-            page.wait_for_function("document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
+            wait_until(page, "document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('На паузе')")
             row = conn.execute("SELECT parts FROM android_uploads").fetchone()
             accepted = json.loads(row["parts"])
             page.reload()
@@ -478,7 +473,7 @@ def test_quota_fallback_reselects_file_without_reuploading_saved_parts(upload_se
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(renamed)
             page.locator("form[data-apk-upload]").get_by_role("button", name="Загрузить", exact=True).click()
             assert server.state.finished.wait(12)
-            page.wait_for_function("document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('test finish response lost')")
+            wait_until(page, "document.querySelector('form[data-apk-upload] [data-upload-status]').textContent.includes('test finish response lost')")
             page.reload()   # лоток узнаёт у сервера, что сборка уже принята, и сообщает итог, а не исчезает молча
             page.get_by_role("region", name="Загрузки APK").get_by_role("link", name="Открыть полку", exact=True).wait_for()
             assert all(server.state.accepted[int(index)] == 1 for index in accepted)
@@ -488,7 +483,6 @@ def test_quota_fallback_reselects_file_without_reuploading_saved_parts(upload_se
             browser.close()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("failure", [
     "indexedDB.open = () => { throw new DOMException('Denied', 'SecurityError'); }",
     "IDBObjectStore.prototype.put = () => { throw new DOMException('Full', 'QuotaExceededError'); }",
@@ -514,4 +508,44 @@ def test_unavailable_indexeddb_submits_selected_file_as_multipart(upload_server,
             assert conn.execute("SELECT COUNT(*) FROM android_jobs WHERE kind='upload'").fetchone()[0] == 1
         finally:
             context.close()
+            browser.close()
+
+
+def test_no_space_resume_csp_and_logout(upload_server, tmp_path, local_chromium):
+    server = upload_server
+    server.state.no_room = True
+    apk = make_apk(tmp_path / "space.apk", files={"assets/padding": random.Random(72).randbytes(3 * 1024 * 1024)})
+    playwright, executable = local_chromium
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=executable, headless=True)
+        try:
+            page = browser_context(browser, server).new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script("""Object.defineProperty(navigator, 'serviceWorker', {value:undefined});
+              window.violations = [];
+              addEventListener('securitypolicyviolation', e => violations.push(e.violatedDirective));""")
+            page.goto(server.base + "/android/add#add-file")
+            form = page.locator("form[data-apk-upload]")
+            form.locator("input[type=file]").set_input_files(apk)
+            form.get_by_role("button", name="Загрузить", exact=True).click()
+            playwright.expect(form).to_contain_text("Server storage full")
+            assert 0 < sum(server.state.requests.values()) <= 2 and max(server.state.requests.values()) == 1
+            assert not page.evaluate("window.violations")
+            server.state.no_room = False
+            form.get_by_role("button", name="Продолжить", exact=True).click()
+            playwright.expect(form).to_contain_text("Пауза")
+            form.get_by_role("button", name="Пауза", exact=True).click()
+            playwright.expect(form).to_contain_text("На паузе")
+            page.goto(server.base + "/settings")
+            page.locator('form[action="/logout"] button').click()
+            page.wait_for_url("**/login**")
+            assert page.evaluate("""() => new Promise(resolve => {
+                const req = indexedDB.open('appshelf-apk-uploads');
+                req.onsuccess = () => {
+                    const count = req.result.transaction('uploads').objectStore('uploads').count();
+                    count.onsuccess = () => resolve(count.result);
+                };
+            })""") == 0
+        finally:
+            server.state.hold = False
             browser.close()

@@ -460,3 +460,28 @@ def test_proxy_name_resolved_from_config(cfg, clock):
     assert seen == [{"proxy": "socks5h://u:p@de.example:1080", "proxy_name": "de"}, {}]
     with pytest.raises(play.PlayError, match="прокси «us» не настроен"):
         play.PlayClient(cfg, GID, "us", http_factory=factory, clock=lambda: clock.t)
+
+
+def test_late_auth_reply_cannot_reconnect_removed_credentials(client, cfg, monkeypatch):
+    def late(*args):
+        play.disconnect(cfg, GID)
+        return 200, {"Auth": "ignored"}
+
+    monkeypatch.setattr(play, "_auth", late)
+    with pytest.raises(play.PlayAuthError):
+        client._token()
+    assert GID not in play._TOKENS and not play.token_dir(cfg, GID).exists()
+
+
+def test_connect_rolls_back_credential_pair_when_database_write_fails(cfg):
+    connect_files(cfg)
+    d = play.token_dir(cfg, GID)
+    before = play._read_credentials(d)
+
+    def rejected(country):
+        raise OSError("database unavailable")
+
+    http = connect_http(exchange_ok())
+    with pytest.raises(OSError):
+        play.connect(cfg, GID, "user@example.com", OAUTH, "", http_factory=lambda *a, **kw: http, on_saved=rejected)
+    assert play._read_credentials(d) == before

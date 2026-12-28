@@ -233,7 +233,7 @@ def test_icon_reference_chains_are_resolved_from_one_table_pass_within_budget(tm
     chunks, walks = apk._chunks, []
     monkeypatch.setattr(apk, "_chunks", lambda data, pos, end: walks.append(pos) or chunks(data, pos, end))
     assert apk.resource_icon(path) is None
-    assert len([w for w in walks if w == 12]) == 2  # заголовок таблицы: _resolve в resource_icon и render_icon
+    assert len([w for w in walks if w == 12]) == 1  # один индекс на все варианты иконки
     monkeypatch.setattr(apk, "_chunks", chunks)
     short = make_apk(tmp_path / "short.apk", icon_ref=ICON, files={"res/a.xml": drawable_xml(tree)},
                      resources={**resources, **{color + p * hops: [("", 0, 0xFF102030)] for p in range(paths)}})
@@ -279,8 +279,8 @@ def test_huge_icon_entry_skipped(tmp_path, monkeypatch):
     path = make_apk(tmp_path / "a.apk", files={"res/mipmap-mdpi/ic_launcher.png": png_bytes(48),
                                                "res/mipmap-xxhdpi/ic_launcher.png": huge})
     import zipfile
-    read, names = zipfile.ZipFile.read, []
-    monkeypatch.setattr(zipfile.ZipFile, "read", lambda z, name, *a: names.append(name) or read(z, name, *a))
+    read, names = zipfile.ZipFile.open, []
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda z, name, *a, **kw: names.append(name.filename) or read(z, name, *a, **kw))
     assert Image.open(io.BytesIO(apk.extract_icon(path))).size == (48, 48)
     assert "res/mipmap-xxhdpi/ic_launcher.png" not in names
     only_huge = make_apk(tmp_path / "h.apk", files={"res/mipmap-xxhdpi/ic_launcher.png": huge})
@@ -332,8 +332,8 @@ def test_huge_v1_signature_file_refused_unread(tmp_path, monkeypatch):
     """Файл подписи v1 — бомба (сжатые нули): без предела read_apk распаковал бы его целиком в память."""
     path = make_apk(tmp_path / "a.apk", files={"META-INF/A.RSA": b"\0" * (apk.MAX_V1 + 1)})
     import zipfile
-    read, names = zipfile.ZipFile.read, []
-    monkeypatch.setattr(zipfile.ZipFile, "read", lambda z, name, *a: names.append(name) or read(z, name, *a))
+    read, names = zipfile.ZipFile.open, []
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda z, name, *a, **kw: names.append(name.filename) or read(z, name, *a, **kw))
     with pytest.raises(apk.ApkError, match="подпис"):
         apk.read_apk(path)
     assert "META-INF/A.RSA" not in names
@@ -380,3 +380,20 @@ def test_icon_with_too_many_pixels_skipped(tmp_path, monkeypatch):
 def test_android_version():
     assert apk.android_version(26) == "8" and apk.android_version(99) == "API 99"
     assert [apk.android_version(s) for s in (21, 23, 24, 28, 29, 35, 36)] == ["5", "6", "7", "9", "10", "15", "16"]
+
+
+@pytest.mark.parametrize("res_id,attribute", [(0x0101055b, "isFeatureSplit"), (0x01010591, "isSplitRequired"),
+                                                (0x0101064e, "requiredSplitTypes")])
+def test_obfuscated_split_attributes(tmp_path, monkeypatch, res_id, attribute):
+    import apk_factory
+    monkeypatch.setitem(apk_factory.ATTR_IDS, "renamed", res_id)
+    axml = apk_factory._axml
+
+    def manifest(attrs, children, utf8):
+        target = children[-1][1] if attribute == "isSplitRequired" else attrs
+        target.append((True, "renamed", "bool", True))
+        return axml(attrs, children, utf8)
+
+    monkeypatch.setattr(apk_factory, "_axml", manifest)
+    with pytest.raises(apk.ApkError, match="split APK"):
+        apk.read_apk(make_apk(tmp_path / "part.apk"))

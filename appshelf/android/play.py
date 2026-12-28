@@ -311,7 +311,7 @@ def _read_credentials(d: Path) -> tuple[str, dict]:
     return aas, dev
 
 
-def _save(d: Path, aas: str, dev: dict, *, _locked: bool = False) -> None:
+def _save(d: Path, aas: str, dev: dict, *, _locked: bool = False, on_saved=None) -> None:
     """Переключение целого комплекта под общим замком, с durable backup до commit и recovery при следующем чтении."""
     d.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with nullcontext() if _locked else _credentials_lock(d):
@@ -327,7 +327,13 @@ def _save(d: Path, aas: str, dev: dict, *, _locked: bool = False) -> None:
                 os.replace(d, old)
                 _sync_dir(d.parent)
             os.replace(tmp, d)
-            _sync_dir(d.parent)
+            try:
+                _sync_dir(d.parent)
+                if on_saved is not None:
+                    on_saved("")
+            except BaseException:
+                os.replace(d, tmp)
+                raise
         except BaseException:
             if not d.exists() and old.exists():
                 os.replace(old, d)
@@ -340,22 +346,21 @@ def _save(d: Path, aas: str, dev: dict, *, _locked: bool = False) -> None:
 
 
 def connect(cfg, gid: int, email: str, oauth_token: str, proxy: str, *, http_factory=net.Http,
-            clock=time.time, on_saved: Callable[[str], None] | None = None) -> str:
+            clock=time.time, on_saved: Callable[[str], None] | None = None, save_guard=nullcontext) -> str:
     """oauth_token (со страницы Google, ~10 минут, один раз) → мастер-токен в token_dir/aas. Адрес из ответа ≠
     email — PlayError, и ничего не сохранено. Возвращает страну аккаунта; ответы Play её не называют — ''."""
-    with _credentials_lock(token_dir(cfg, gid)):
-        country = _connect_locked(cfg, gid, email, oauth_token, proxy, http_factory=http_factory, clock=clock)
-        if on_saved is not None:
-            try:
-                on_saved(country)
-            except PlayAccountGone:
-                _remove_credentials_locked(token_dir(cfg, gid))
-                forget(gid)
-                raise
-        return country
+    aas, dev = _exchange(cfg, email, oauth_token, proxy, http_factory=http_factory, clock=clock)
+    with save_guard(), _credentials_lock(token_dir(cfg, gid)):
+        try:
+            _save(token_dir(cfg, gid), aas, dev, _locked=True, on_saved=on_saved)
+        except PlayAccountGone:
+            _remove_credentials_locked(token_dir(cfg, gid))
+            forget(gid)
+            raise
+    return ""
 
 
-def _connect_locked(cfg, gid, email, oauth_token, proxy, *, http_factory, clock):
+def _exchange(cfg, email, oauth_token, proxy, *, http_factory, clock):
     http = _http(cfg, proxy, http_factory)
     dev = _checkin(http, clock())
     status, reply = _auth(http, {**_base_params(dev, email), "service": "ac2dm", "add_account": "1",
@@ -371,9 +376,7 @@ def _connect_locked(cfg, gid, email, oauth_token, proxy, *, http_factory, clock)
         raise PlayError("это другой Google-аккаунт: на странице Google войдите тем же аккаунтом")
     dev["config_token"] = _upload_config(http, dev)
     dev["email"] = account
-    _save(token_dir(cfg, gid), aas, dev, _locked=True)
-    forget(gid)
-    return ""
+    return aas, dev
 
 
 # --- клиент ------------------------------------------------------------------------
@@ -410,13 +413,11 @@ class PlayClient:
         return self._dev
 
     def _token(self, force: bool = False) -> str:
-        with _credentials_lock(token_dir(self.cfg, self.gid)):
-            return self._token_locked(force)
-
-    def _token_locked(self, force: bool) -> str:
         now = self.clock()
+        directory = token_dir(self.cfg, self.gid)
         try:
-            aas, self._dev = _read_credentials(token_dir(self.cfg, self.gid))
+            with _credentials_lock(directory):
+                aas, self._dev = _read_credentials(directory)
         except (OSError, ValueError):
             raise PlayAuthError(NOT_CONNECTED) from None
         dev = self._dev
@@ -430,18 +431,24 @@ class PlayClient:
                                           "Token": aas, "oauth2_foreground": "1", "token_request_options": "CAA4AVAB",
                                           "check_email": "1", "system_partition": "1", "service": PLAY_SCOPE},
                               dev["gsf"])
-        if status == 403 and reply.get("Error") == "BadAuthentication":
-            forget(self.gid)
-            raise PlayAuthError(NOT_CONNECTED)
-        token = reply.get("Auth", "")
-        if status != 200 or reply.get("Error") or not token:
-            raise PlayError(f"Google не выдал токен Play ({status})")
-        expiry = reply.get("Expiry", "")
-        ttl = reply.get("ExpiresInDurationSec", "")
-        until = int(expiry) if expiry.isdigit() else now + (int(ttl) if ttl.isdigit() else 3600)
-        with _LOCK:
-            _TOKENS[self.gid] = (token, until, generation)
-        return token
+        with _credentials_lock(directory):
+            try:
+                if _read_credentials(directory) != (aas, dev):
+                    raise PlayError("Подключение Google Play изменилось, повторите запрос")
+            except (OSError, ValueError):
+                raise PlayAuthError(NOT_CONNECTED) from None
+            if status == 403 and reply.get("Error") == "BadAuthentication":
+                forget(self.gid)
+                raise PlayAuthError(NOT_CONNECTED)
+            token = reply.get("Auth", "")
+            if status != 200 or reply.get("Error") or not token:
+                raise PlayError(f"Google не выдал токен Play ({status})")
+            expiry = reply.get("Expiry", "")
+            ttl = reply.get("ExpiresInDurationSec", "")
+            until = int(expiry) if expiry.isdigit() else now + (int(ttl) if ttl.isdigit() else 3600)
+            with _LOCK:
+                _TOKENS[self.gid] = (token, until, generation)
+            return token
 
     def _fdfe(self, method: str, endpoint: str, query: dict | None = None, body: bytes | None = None,
               content_type: str = "") -> tuple[int, bytes, str]:

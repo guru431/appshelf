@@ -10,19 +10,20 @@ import time
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from .. import ipatool, jobs, notify, removed, store, webauth
+from .. import ipatool, jobs, notify, people, removed, store, webauth
 from ..android import net, play
 from ..android.sources import Sources
 from ..config import GB, Config, from_env
 from ..nightly import result_for
 from . import accounts, admin, android, google_signin, pwa, signin
 from .common import ACCT_COOKIE, THEMES, WebCtx, back, back_to, filter_shelf, mutation_kind, parse_app_id, qr_png, safe_next
+from .common import CSP, origin_of, public_upload
 from .login import Limiter, LoginFlow
 
 PUBLIC = ("/healthz", "/login", "/login/code", "/login/cancel", "/p", "/p/forget", "/theme",
@@ -90,6 +91,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
     @asynccontextmanager
     async def lifespan(app):
         if start_worker:
+            await run_in_threadpool(worker.recover)
             worker.start()
         yield
         fourpda_browser.close()
@@ -107,7 +109,12 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
     async def app_gone(request, error):
         return gone(request, "Полка или приложение больше не существует.")
 
-    site = urlsplit(cfg.public_base).netloc.lower()
+    @app.exception_handler(store.AccountGone)
+    async def account_gone(request, error):
+        return w.page(request, "confirm.html", "catalog", 404, refused=True, cancel="/apple",
+                      question="Apple ID больше не существует.")
+
+    site = origin_of(cfg.public_base)
     app.state.uploading = set()  # участники, чей файл сейчас идёт запасной формой
 
     def upload_form_fits(size: int) -> bool:
@@ -122,21 +129,25 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
     def upload_form_gate(app):
         # Starlette пишет multipart во временный файл до вызова обработчика. Ограничиваем поток на входе в парсер.
         async def gate(scope, receive, send):
-            if scope["type"] != "http" or scope["method"] != "POST" or not UPLOAD_FORM_RE.fullmatch(scope["path"]):
+            if scope["type"] != "http" or scope["method"] != "POST":
                 return await app(scope, receive, send)
             request = Request(scope)
-            who, uploading = request.state.who.id, request.app.state.uploading
-            if who in uploading:
-                busy = PlainTextResponse("Предыдущий файл ещё загружается — дождитесь его", status_code=429)
-                return await busy(scope, receive, send)
-            remaining = net.MAX_APK + MULTIPART_OVERHEAD
+            path = scope["path"]
+            upload = UPLOAD_FORM_RE.fullmatch(path)
+            if re.fullmatch(r"/android/(public/)?uploads/[^/]+/parts/[^/]+", path):
+                return await app(scope, receive, send)  # raw body capped by limited_body(CHUNK_SIZE)
+            if not upload and not re.fullmatch(r"/fourpda/[^/]+/import", path) and any(
+                    value.lower().lstrip().startswith("multipart/") for value in request.headers.getlist("content-type")):
+                return await PlainTextResponse("Файлы здесь не принимаются", 415)(scope, receive, send)
+            remaining = net.MAX_APK + MULTIPART_OVERHEAD if upload else 128 * 1024
+            too_big = android.TOO_BIG if upload else "Слишком большой запрос"
             length = request.headers.get("content-length")
             if length is not None:
                 if not length.isascii() or not length.isdigit():
                     return await PlainTextResponse("Неверный Content-Length", 400)(scope, receive, send)
                 length = length.lstrip("0") or "0"
                 if len(length) > 10 or int(length) > remaining:
-                    return await PlainTextResponse(android.TOO_BIG, 413)(scope, receive, send)
+                    return await PlainTextResponse(too_big, 413)(scope, receive, send)
                 remaining = int(length)
 
             async def limited_receive():
@@ -144,9 +155,15 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
                 message = await receive()
                 remaining -= len(message.get("body", b""))
                 if remaining < 0:
-                    raise HTTPException(413, android.TOO_BIG)
+                    raise HTTPException(413, too_big)
                 return message
 
+            if not upload:
+                return await app(scope, limited_receive, send)
+            who, uploading = request.state.who.id, request.app.state.uploading
+            if who in uploading:
+                busy = PlainTextResponse("Предыдущий файл ещё загружается — дождитесь его", status_code=429)
+                return await busy(scope, receive, send)
             uploading.add(who)
             try:
                 if not await run_in_threadpool(upload_form_fits, remaining):
@@ -168,11 +185,15 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             # Referrer-Policy: no-referrer превращает Origin своего POST в null — страницы задают same-origin сами
             # (meta в base.html), это — для открытых до того; Sec-Fetch-Site ставит браузер, со страницы не подделать
             origin = None
-        if request.method == "POST" and origin is not None and urlsplit(origin).netloc.lower() != site:
+        if request.method == "POST" and (request.headers.get("sec-fetch-site") not in (None, "same-origin", "none")
+                                         or origin is not None and origin_of(origin) != site):
             return PlainTextResponse("Forbidden: cross-origin POST", status_code=403)
         response = await call_next(request)
         # и для ответов без страницы (скрипт service worker); глобальный заголовок Apache может его заменить —
         # тогда страницы держит meta
+        response.headers.setdefault("Content-Security-Policy", CSP.format(nonce=""))
+        if "text/html" in response.headers.get("content-type", ""):
+            response.headers["Cache-Control"] = "no-store"
         response.headers.setdefault("Referrer-Policy", "same-origin")
         return response
 
@@ -197,7 +218,7 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             return PlainTextResponse(NO_APPLE_ID, status_code=409)
         if (kind := mutation_kind(path)) and (request.method == "POST" or kind in request.query_params):
             values = request.query_params.getlist(kind)
-            if len(values) != 1 or not values[0].isdigit():
+            if len(values) != 1 or not re.fullmatch("[0-9]{1,19}", values[0]):
                 return PlainTextResponse("Контекст полки устарел. Обновите страницу и повторите действие.", status_code=409)
             targets = request.state.accounts if kind == "account" else request.state.users
             target = next((x for x in targets if x.id == int(values[0])), None)
@@ -208,6 +229,11 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
                 request.state.user = next(u for u in request.state.users if u.id == target.user_id)
             else:
                 request.state.who = target
+        if public_upload(path):
+            owner = next((u for u in request.state.users if u.role == people.OWNER), None)
+            if owner is None:
+                return PlainTextResponse("Только владельцу", 403)
+            request.state.who = owner
         return await call_next(request)
 
     def not_found():

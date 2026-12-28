@@ -22,7 +22,8 @@ from copy import copy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from ..apk import PACKAGE_RE, zip_directory
+from ..apk import PACKAGE_RE
+from ..safezip import read_member, zip_directory
 from ..ipatool import IpatoolError, hold
 from .net import FetchError, Http, SourceError
 
@@ -120,6 +121,10 @@ class App:
         return found
 
 
+class VerificationTimeout(FetchError):
+    pass
+
+
 class Catalog:
     def __init__(self, http: Http, *, archive: bool = False, clock=time.monotonic,
                  cache_dir: Path | None = None, wall_clock=None, repository: str = "fdroid"):
@@ -132,10 +137,10 @@ class Catalog:
         self._timestamp = 0
         self.stale = False
         self._error: Exception | None = None  # последняя неудача обновления, до _retry_at не повторяется
-        self._retry_at = 0.0
+        self._retry_at = self._force_at = 0.0
         self._lock = threading.Lock()
 
-    def apps(self, wait=lambda: None, *, allow_stale=False) -> dict[str, App]:
+    def apps(self, wait=lambda: None, *, allow_stale=False, force=False) -> dict[str, App]:
         """Каталог; устарел — обновляется. Неудача обновления помнится RETRY секунд: при устойчивом сбое (отстающее
         зеркало, не та подпись) каждое приложение и каждый поиск иначе заново качали бы index-v2 и запускали JVM.
         Сеть недоступна, а allow_stale и прежний каталог есть — прежний, с пометкой stale."""
@@ -147,7 +152,10 @@ class Catalog:
         try:
             if self._apps is None and self.cache and self.cache.exists():
                 self._load_cache()
-            if self._apps is None or self.clock() >= self._until:
+            refresh = force and self.clock() >= self._force_at
+            if refresh:
+                self._force_at = self.clock() + RETRY
+            if self._apps is None or self.clock() >= self._until or refresh:
                 if self._error is not None and self.clock() < self._retry_at:
                     error = self._error
                 else:
@@ -164,7 +172,11 @@ class Catalog:
                     except (FetchError, SourceError) as e:
                         if deadline is not None and self.clock() >= deadline:
                             raise SearchTimeout(SEARCH_EXPIRED) from e
-                        error, self._error, self._retry_at = e, e, self.clock() + RETRY
+                        error = e
+                        if isinstance(e, VerificationTimeout):
+                            self._force_at = 0.0
+                        else:
+                            self._error, self._retry_at = e, self.clock() + RETRY
                 if not isinstance(error, FetchError) or not allow_stale or self._apps is None:
                     raise error.with_traceback(None)
                 self.stale = True
@@ -212,7 +224,7 @@ class Catalog:
                 try:
                     with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
                         body = stream.read(MAX_INDEX + 1)
-                except (OSError, EOFError):
+                except (OSError, EOFError, zlib.error):
                     raise SourceError("сжатый каталог F-Droid повреждён") from None
             if len(body) != meta["size"] or hashlib.sha256(body).hexdigest() != meta["sha256"]:
                 raise SourceError("каталог F-Droid не совпал с SHA-256 подписанного entry")
@@ -239,7 +251,10 @@ class Catalog:
             data = json.loads(self.cache.read_bytes())
             if data["schema"] != 1 or data["repo"] != self.repo or data["signer"] != self.signer:
                 raise ValueError()
-            # whats_new — необязательные поля: кэш прежней версии читается, прежний код лишние поля App не читает
+            # Pre-digest caches lack a binding between the verified entry and the parsed JSON.
+            if data.get("verified_entry") is not True:
+                self._timestamp = int(data["timestamp"])
+                return
             self._apps = {p: App(p, a["name"], a["upstream"], a["suggested"],
                                 tuple(Build(**{**b, "abis": tuple(b["abis"])}) for b in a["builds"]),
                                 str(a.get("whats_new", "")), str(a.get("whats_new_version", "")))
@@ -258,7 +273,7 @@ class Catalog:
                 saved = json.loads(self.cache.read_bytes())
                 if int(saved["timestamp"]) > timestamp:
                     raise SourceError("откат версии каталога F-Droid")
-            data = {"schema": 1, "repo": self.repo, "signer": self.signer, "timestamp": timestamp,
+            data = {"schema": 1, "verified_entry": True, "repo": self.repo, "signer": self.signer, "timestamp": timestamp,
                     "checked_at": checked_at, "apps": {p: asdict(a) for p, a in apps.items()}}
             fd, name = tempfile.mkstemp(dir=self.cache.parent, suffix=".partial")
             try:
@@ -301,6 +316,8 @@ def _index_entry(jar: zipfile.ZipFile) -> zipfile.ZipInfo:
     if len({e.filename for e in entries}) != len(entries):
         raise SourceError("повторяющиеся файлы в каталоге F-Droid")
     entry = jar.getinfo("entry.json" if "entry.json" in jar.namelist() else "index-v1.json")
+    if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise SourceError("неподдерживаемое сжатие каталога F-Droid")
     if entry.file_size > MAX_INDEX or sum(e.file_size for e in entries if e != entry) > 8 << 20:
         raise SourceError("каталог F-Droid слишком большой")
     return entry
@@ -318,7 +335,7 @@ def _open_jar(raw: bytes) -> zipfile.ZipFile:
 def _index_data(raw: bytes) -> dict:
     try:
         with _open_jar(raw) as jar:
-            data = json.loads(jar.read(_index_entry(jar)))
+            data = json.loads(read_member(jar, _index_entry(jar), MAX_INDEX))
         if not isinstance(data, dict):
             raise ValueError()
         return data
@@ -338,11 +355,16 @@ def verify(raw: bytes, signer: str | None = None, *, timeout: float = VERIFY_TIM
             result = subprocess.run(["java", "-Xmx384m", "--source", "11", str(helper), str(path),
                                      signer or REPO_SIGNER, entry_name],
                                     capture_output=True, timeout=timeout)
-            if result.returncode != 0 or result.stdout.strip() != b"verified":
+            if result.returncode != 0 or len(result.stdout) != 32:
                 raise SourceError("подпись каталога F-Droid не прошла проверку доверенным ключом")
+        with _open_jar(raw) as jar, jar.open(_index_entry(jar)) as stream:
+            if hashlib.file_digest(stream, "sha256").digest() != result.stdout:
+                raise SourceError("подписанные данные каталога F-Droid не совпадают с прочитанными")
+    except subprocess.TimeoutExpired:
+        raise VerificationTimeout("истекло время проверки подписи каталога F-Droid") from None
     except (OSError, subprocess.SubprocessError):
         raise SourceError("проверка каталога F-Droid недоступна: нужен Java 11+ (JDK)") from None
-    except (ValueError, KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+    except (ValueError, KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError):
         raise SourceError("каталог F-Droid ответил в неизвестном формате") from None
 
 

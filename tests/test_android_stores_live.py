@@ -4,7 +4,7 @@ import pytest
 
 from appshelf.android import apkpure, appgallery, fdroid, net
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.live]
 
 
 @pytest.fixture(scope="module")

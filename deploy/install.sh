@@ -3,6 +3,7 @@
 # Код, .venv и bin/ — root, группе кода — только чтение: appshelf их читает и исполняет, но не правит. Иначе любое
 # выполнение кода от appshelf (Pillow на иконке из IPA, ipatool) стало бы root при ближайшей выкладке или сборке.
 set -euo pipefail
+export LC_NUMERIC=C
 export LC_COLLATE=C  # глобы — побайтно, как sorted() в integrity.builds: отпечаток сборки не зависит от локали
 shopt -s nullglob  # без патчей отпечаток содержит только UPSTREAM
 R=/var/_sh/appshelf
@@ -36,7 +37,24 @@ fi
 # пустая точка монтирования — тоже каталог: при несмонтированной шаре IPA и снимки базы легли бы на локальный диск.
 # Сверка и с fstab: пока шара не смонтирована, mountpoint неверную настройку не видит.
 check_archive_mounts() {
-  local env_file="$1" fstab="$2" var dir
+  local env_file="$1" fstab="$2" var dir plain encrypted recipients keep
+  plain="$(env_value APPSHELF_BACKUP_DIR "$env_file")"
+  encrypted="$(env_value APPSHELF_BACKUP_AGE_DIR "$env_file")"
+  recipients="$(env_value APPSHELF_BACKUP_AGE_RECIPIENTS "$env_file")"
+  keep="$(env_value APPSHELF_BACKUP_KEEP "$env_file")"
+  if [[ "$plain" =~ [^[:space:]] && "$encrypted" =~ [^[:space:]] ]]; then
+    echo "ОШИБКА: APPSHELF_BACKUP_DIR и APPSHELF_BACKUP_AGE_DIR несовместимы" >&2
+    return 1
+  fi
+  if [[ ( "$encrypted" =~ [^[:space:]] && ! "$recipients" =~ [^[:space:]] ) ||
+        ( "$recipients" =~ [^[:space:]] && ! "$encrypted" =~ [^[:space:]] ) ]]; then
+    echo "ОШИБКА: APPSHELF_BACKUP_AGE_DIR и APPSHELF_BACKUP_AGE_RECIPIENTS задаются вместе" >&2
+    return 1
+  fi
+  if [[ "$keep" =~ [^[:space:]] && ( ! "$keep" =~ ^[[:space:]]*[0-9]{1,9}[[:space:]]*$ || ! "$keep" =~ [1-9] ) ]]; then
+    echo "ОШИБКА: APPSHELF_BACKUP_KEEP — положительное целое число до 9 цифр" >&2
+    return 1
+  fi
   for var in APPSHELF_PUB APPSHELF_BACKUP_DIR APPSHELF_BACKUP_AGE_DIR; do
     dir="$(env_value "$var" "$env_file")"
     if [[ "$dir" =~ [^[:space:]] ]] && { mountpoint -q "$dir" || [[ $'\n'$fstab$'\n' == *$'\n'"${dir%/}"$'\n'* ]]; }; then
@@ -129,6 +147,10 @@ find "$R" -xdev -user appshelf -exec chown -h root:root {} +
 for d in "$R/.venv" "$R/bin"; do
   if [ -e "$d" ]; then chmod -R go-w "$d"; fi
 done
+# Прежние выпуски остались с правами временного каталога (0711). Для подсчёта размера нужен обход.
+if [ -d "$R/bin/releases" ] && [ ! -L "$R/bin/releases" ]; then
+  find "$R/bin/releases" -mindepth 1 -maxdepth 1 -type d -name 'release.*' -user root -perm 0711 -exec chmod 0755 {} +
+fi
 # зависимости и пакет — до подмены кода: упади pip, работать останется прежний код
 # AOSP APK verification and JDK JAR verification must be available before switching code.
 if ! command -v apksigner >/dev/null || ! command -v javac >/dev/null; then
@@ -238,19 +260,19 @@ fi
 
 restart_and_check() {
   local budget=10000000 deadline remaining limit
-  deadline=$(( ${EPOCHREALTIME/./} + budget ))
+  deadline=$(( ${EPOCHREALTIME/[.,]/} + budget ))
   printf -v limit '%d.%06d' "$(( budget / 1000000 ))" "$(( budget % 1000000 ))"
   code=000
   # Синхронный restart ждёт ExecStartPost. До его завершения сокет может ещё принадлежать старому процессу.
   timeout --signal=KILL "$limit" systemctl restart appshelf-web || return 1
   while :; do
-    remaining=$(( deadline - ${EPOCHREALTIME/./} ))
+    remaining=$(( deadline - ${EPOCHREALTIME/[.,]/} ))
     (( remaining >= 1000 )) || return 1
     printf -v limit '%d.%06d' "$(( remaining / 1000000 ))" "$(( remaining % 1000000 ))"
     code=$(sudo -u www-data curl -s -o /dev/null -w "%{http_code}" --max-time "$limit" \
       --unix-socket /run/appshelf/web.sock http://localhost/healthz 2>/dev/null) || code=000
-    if [ "$code" = 200 ] && (( ${EPOCHREALTIME/./} <= deadline )); then return 0; fi
-    (( deadline - ${EPOCHREALTIME/./} > 500000 )) || return 1
+    if [ "$code" = 200 ] && (( ${EPOCHREALTIME/[.,]/} <= deadline )); then return 0; fi
+    (( deadline - ${EPOCHREALTIME/[.,]/} > 500000 )) || return 1
     sleep 0.5
   done
 }

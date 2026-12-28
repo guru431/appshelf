@@ -2,6 +2,7 @@
 {% block main %}
 {% if created_link %}<div class="banner">Ссылка — показывается один раз, скопируйте сейчас:<br>
   <code>{{ created_link }}</code>
+  <button type="button" class="sm secondary" data-copy data-share>Скопировать ссылку</button>
   {% if created_qr %}<p class="hint">Или наведите на QR-код камеру телефона: ссылка откроется сразу в браузере (на iPhone — в Safari),
     а не во встроенном браузере мессенджера.</p>
   <img src="data:image/png;base64,{{ created_qr }}" alt="QR-код ссылки" width="196" height="196"
@@ -9,7 +10,7 @@
 <h2>Приглашения</h2>
 <form method="post" action="{{ post_url('/admin/invites') }}" class="field">
   <input name="label" placeholder="подпись: коллеги, Петя…"><button>Создать ссылку</button></form>
-<p class="hint">По ссылке входят новым Apple ID один раз; ссылка работает, пока вы её не отключите или не удалите — одна на всех или своя на каждого. Отключённая остаётся в списке, удалённая пропадает.</p>
+<p class="hint">По ссылке можно зарегистрироваться с Apple ID{% if cfg.google_enabled %} или аккаунтом Google{% endif %}; ссылка работает, пока вы её не отключите или не удалите — одна на всех или своя на каждого. Отключённая остаётся в списке, удалённая пропадает.</p>
 <div class="card list">
 {% for i in invites %}
 <div class="row{{ ' inactive' if i['disabled_at'] }}">
@@ -22,6 +23,7 @@
 {% endfor %}
 </div>
 <h2>Люди</h2>
+<p>Публичная полка Android · {{ public_size | gb }} ГБ</p>
 {% for p in persons %}
 <div class="card">
   <div class="title">{{ p.user.name }} <span class="tag">{{ 'владелец' if p.user.role == 'owner' else 'участник' }}</span>
@@ -29,7 +31,8 @@
   {% for r in p.accounts %}<div class="meta body">{{ r.a.email }} ·
     {% if r.a.session == 'ok' %}вход выполнен{% elif r.a.session == 'expired' %}вход истёк{% else %}нет входа{% endif %}
     · последний вход <span class="date">{{ r.a.last_login_at[:10] or '—' }}</span> · {{ r.size | gb }} ГБ</div>{% endfor %}
-  {% for x in p.google %}<div class="meta body">Google {{ x.email }} · последний вход <span class="date">{{ x.last_login_at[:10] or '—' }}</span></div>{% endfor %}
+  <div class="meta">Личная полка Android · {{ p.android_size | gb }} ГБ</div>
+  {% for x in p.google %}<div class="meta body">Google {{ x.email }} · Play · {{ {'ok':'подключён','expired':'вход истёк'}.get(x.play, 'не подключён') }} · последний вход <span class="date">{{ x.last_login_at[:10] or '—' }}</span></div>{% endfor %}
   <div class="bar">
     <form method="post" action="{{ post_url('/admin/users/' ~ p.user.id ~ '/login-link') }}"><button class="sm secondary">Ссылка входа</button></form>
     <form method="post" action="{{ post_url('/admin/users/' ~ p.user.id ~ '/logout-all') }}"><button class="sm secondary">Выйти везде</button></form>

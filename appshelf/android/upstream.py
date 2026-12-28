@@ -166,11 +166,18 @@ def repositories(http: Http, package: str, *, metadata_links=(), description: st
             # Страницы автора нередко создают кнопки скачивания из JSON в inline script (например Happ).
             # Только прямые APK: ссылки библиотек из остальных скриптов не становятся репозиториями приложения.
             for url in _urls(page):
+                try:
+                    path = urllib.parse.urlsplit(url).path.lower()
+                except ValueError:
+                    continue
                 ref = _repo(url)
-                if ref and urllib.parse.urlsplit(url).path.lower().endswith(".apk"):
+                if ref and path.endswith(".apk"):
                     ranked.append((0, ref))
             for url, label in links.links:
-                url = urllib.parse.urljoin(website, url)
+                try:
+                    url = urllib.parse.urljoin(website, url)
+                except ValueError:
+                    continue
                 ref = _repo(url)
                 if not ref or CREDITS.search(label):
                     continue

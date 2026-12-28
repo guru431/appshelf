@@ -54,6 +54,8 @@ func TestUnreadableStateDoesNotBlockLoginButMissingKeyDoes(t *testing.T) {
     if loaded,err:=state.Get("anisette-v4"); err!=nil || string(loaded)!="new" { t.Fatal("state not replaced",err) }
     if err:=os.Remove(machineIDPath); err!=nil { t.Fatal(err) }
     if err:=state.usable(); !errors.Is(err,errState) { t.Fatal("login allowed although its state cannot be saved") }
+    if err:=os.Remove(state.path); err!=nil { t.Fatal(err) }
+    if err:=state.usable(); !errors.Is(err,errState) { t.Fatal("first login without machine-id") }
 }
 
 func TestNetscapeCookiesRetainScopeAndSecondStepContinuity(t *testing.T) {
@@ -88,11 +90,25 @@ func TestFailedAccountImportRestoresOriginalCookies(t *testing.T) {
     jar,err:=loadCookies(config,false); if err!=nil { t.Fatal(err) }
     origin,_:=url.Parse("https://auth.itunes.apple.com/")
     jar.SetCookies(origin,[]*http.Cookie{{Name:"session",Value:"new",Domain:"apple.com",Path:"/"}})
+    state,staged:=filepath.Join(config,"adi-state"),filepath.Join(config,"auth-adi-state")
+    if err=os.WriteFile(state,[]byte("original"),0600); err!=nil { t.Fatal(err) }
+    if err=os.WriteFile(staged,[]byte("new"),0600); err!=nil { t.Fatal(err) }
     cpp:=filepath.Join(config,"reject-import")
     if err=os.WriteFile(cpp,[]byte("#!/bin/sh\nexit 1\n"),0700); err!=nil { t.Fatal(err) }
     if _,err=persistAccount(cpp,config,jar,[]byte(`{}`)); err==nil { t.Fatal("failed import accepted") }
     after,_:=os.ReadFile(target)
     if !bytes.Equal(before,after) { t.Fatal("working cookies changed after failed import") }
+    if data,err:=os.ReadFile(state); err!=nil || string(data)!="original" { t.Fatal("working state changed") }
+    if err=os.Remove(state); err!=nil { t.Fatal(err) }
+    if err=os.WriteFile(staged,[]byte("new"),0600); err!=nil { t.Fatal(err) }
+    if _,err=persistAccount(cpp,config,jar,nil); err==nil { t.Fatal("failed import accepted") }
+    if _,err=os.Stat(state); !os.IsNotExist(err) { t.Fatal("failed login enabled native downloads") }
+    if err=os.WriteFile(staged,[]byte("new"),0600); err!=nil { t.Fatal(err) }
+    if err=jar.Save(); err!=nil { t.Fatal(err) }
+    if err=os.WriteFile(cpp,[]byte("#!/bin/sh\necho '{\"success\":true}'\n"),0700); err!=nil { t.Fatal(err) }
+    if _,err=persistAccount(cpp,config,jar,nil); err!=nil { t.Fatal(err) }
+    if _,err=os.Stat(jar.staged); !os.IsNotExist(err) { t.Fatal("stale login cookies") }
+    if data,err:=os.ReadFile(state); err!=nil || string(data)!="new" { t.Fatal("new state missing") }
 }
 
 func TestErrorsExposeOnlyAllowedMetadata(t *testing.T) {

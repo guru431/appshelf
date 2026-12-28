@@ -495,3 +495,45 @@ def test_multipart_reserves_person_before_disk_check(web, acct, monkeypatch):
             release.set()
         assert first.result(timeout=5).status_code == 507
     assert send().status_code == 303
+
+
+def test_public_upload_belongs_to_owner_even_when_member_active(web, make_web, conn, cfg, clock, acct):
+    member = make_account(conn, clock, email="member@example.org", role="member", legacy=False)
+    sign_in(web.client, cfg, conn, clock, member.user_id)
+    web.client.get(f"/who/{member.user_id}", follow_redirects=False)
+    page = web.client.get("/android/public/add")
+    assert f'data-upload-user="{acct.user_id}"' in page.text
+    assert f'data-upload-api="/android/public/uploads?person={acct.user_id}"' in page.text
+    api = "/android/public/uploads"
+    item = web.client.post(f"{api}?person={member.user_id}", json=payload(b"public")).json()
+    assert conn.execute("SELECT user_id FROM android_uploads").fetchone()[0] == acct.user_id
+    other = make_web(cfg, conn)
+    sign_in(other.client, cfg, conn, clock, member.user_id)
+    assert other.client.get(f"/android/uploads?person={member.user_id}").json()["uploads"] == []
+    assert web.client.post(f"{api}/{item['id']}/cancel?person={acct.user_id}").status_code == 200
+
+
+def test_fsync_allows_other_transfers(cfg, conn, clock, acct, monkeypatch):
+    from threading import Event
+    from contextlib import closing
+    manager = uploads.Uploads(cfg)
+    shelf = db.ensure_shelf(conn, acct.user_id, clock.iso())
+    manager.create(conn, acct.user_id, shelf.id, payload(b"abc"), clock.iso())
+    row = conn.execute("SELECT * FROM android_uploads").fetchone()
+    started, release = Event(), Event()
+
+    def save():
+        with closing(store.connect(cfg.db)) as c:
+            manager.part(c, row, 0, b"abc", hashlib.sha256(b"abc").hexdigest(), clock.iso())
+
+    monkeypatch.setattr(uploads.os, "fsync", lambda fd: started.set() or release.wait(5))
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(save)
+        try:
+            assert started.wait(2)
+            assert uploads.LOCK.acquire(timeout=0.5)
+            uploads.LOCK.release()
+            assert manager.pending(conn, acct.user_id, False, clock.iso())
+        finally:
+            release.set()
+        future.result()

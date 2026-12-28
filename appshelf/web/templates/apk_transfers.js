@@ -9,6 +9,14 @@
   var opened, registration, tray;
   var running = new Map(), controllers = new Map(), localFiles = new Map(), views = new Map(), intents = new Map();
   var trayItems = new Map(), pendingRows = new Map();
+  function warn(event) {
+    event.preventDefault(); event.returnValue = '';
+  }
+  function guard() {
+    if (worker) return;
+    if (Array.from(localFiles.keys()).some(function (key) { return running.has(key); })) addEventListener('beforeunload', warn);
+    else removeEventListener('beforeunload', warn);
+  }
   function random() { return Array.from(crypto.getRandomValues(new Uint8Array(16)), function (n) { return n.toString(16).padStart(2, '0'); }).join(''); }
   function open() {
     if (!opened) opened = new Promise(function (resolve, reject) {
@@ -103,13 +111,25 @@
     } finally { clearTimeout(timer); group.delete(abort); }
   }
   function abort(key) { if (controllers.has(key)) controllers.get(key).forEach(function (control) { control.abort(); }); }
+  function retryPause(key, delay) {
+    var control = new AbortController(), group = controllers.get(key);
+    group.add(control);
+    return new Promise(function (resolve) {
+      function finish() { clearTimeout(timer); group.delete(control); resolve(); }
+      var timer = setTimeout(finish, delay);
+      control.signal.addEventListener('abort', finish, {once:true});
+    });
+  }
   async function execute(key, supplied) {
     var token = random();
     var record = await edit(key, function (r) {
       if (!r || ['paused', 'done', 'error'].includes(r.state) || r.leaseUntil > Date.now()) return;
+      if (r.state === 'waiting' && r.nextRetryAt > Date.now()) return;
+      r.state = 'uploading'; r.message = ''; r.speed = 0;
       r.lease = token; r.leaseUntil = Date.now() + 20000; return r;
     });
     if (!record) return;
+    await notify(key);
     var heartbeat = setInterval(function () {
       edit(key, function (r) { if (r && r.lease === token) r.leaseUntil = Date.now() + 20000; return r; }).catch(function () {});
     }, 5000);
@@ -139,16 +159,20 @@
         }
         var initial = confirmed(), started = performance.now();
         await update(key, {loaded: initial, message: ''});
+        var failure;
+        function stop(error) {
+          if (!failure) { failure = error; abort(key); }
+        }
         async function send() {
           while (queue.length) {
             var number = queue.shift();
             var current = await read(key);
-            if (!current || current.state === 'paused') return;
+            if (failure || !current || current.state === 'paused' || current.lease !== token) return;
             var raw = await file.slice(number * state.chunk_size, (number + 1) * state.chunk_size).arrayBuffer();
             var hash = await digest(raw);
             for (var attempt = 0; ; attempt++) {
               current = await read(key);
-              if (!current || current.state === 'paused') return;
+              if (failure || !current || current.state === 'paused' || current.lease !== token) return;
               try {
                 var accepted = await request(record, '/' + state.id + '/parts/' + number, {method: 'POST',
                   headers: {'Content-Type': 'application/octet-stream', 'X-Chunk-SHA256': hash}, body: raw});
@@ -159,25 +183,24 @@
                 break;
               } catch (error) {
                 current = await read(key);
-                if (!current || current.state === 'paused') return;
-                if (attempt >= 4 || error.status && error.status < 500 && error.status !== 408) throw error;
+                if (failure || !current || current.state === 'paused' || current.lease !== token) return;
+                if (error.status === 507 || attempt >= 4 || error.status && error.status < 500 && error.status !== 408) throw error;
                 await update(key, {message: 'Связь прервалась. Повторяем только недоставленную часть…'});
-                await new Promise(function (resolve) { setTimeout(resolve, Math.min(15000, 1000 * Math.pow(2, attempt))); });
+                if (!failure) await retryPause(key, Math.min(15000, 1000 * Math.pow(2, attempt)));
               }
             }
           }
         }
-        var results = await Promise.allSettled([send(), send()]);
-        var failed = results.find(function (result) { return result.status === 'rejected'; });
-        if (failed) throw failed.reason;
+        await Promise.all([send().catch(stop), send().catch(stop)]);
+        if (failure) throw failure;
         var current = await read(key);
-        if (!current || current.state === 'paused') return;
+        if (!current || current.state === 'paused' || current.lease !== token) return;
         if (confirmed() !== file.size) throw new Error('Список полученных частей не совпал с размером файла. Нажмите «Продолжить», чтобы проверить части снова');
         await update(key, {message: 'Файл передан. Собираем части на сервере…'});
         state = await request(record, '/' + state.id + '/finish', {method: 'POST'});
       }
+      localFiles.delete(key); guard();
       await update(key, {state: 'done', loaded: record.size, blob: null, jobId: state.job_id, message: 'Файл передан на обработку'});
-      localFiles.delete(key);
     } catch (error) {
       var latest = await read(key);
       var message = error.name === 'TypeError' || error.name === 'AbortError' ?
@@ -187,7 +210,10 @@
           '. Нажмите «Продолжить», чтобы начать новую передачу'});
         return;
       }
-      if (latest && !['paused', 'done'].includes(latest.state)) await update(key, {state: error.status && error.status < 500 ? 'error' : 'waiting',
+      var delay = error.status === 507 ? Math.min(300000, (latest && latest.retryDelay || 5000) * 2) : 0;
+      if (latest && latest.lease === token && !['paused', 'done'].includes(latest.state)) await update(key, {
+        state: error.status && error.status < 500 ? 'error' : 'waiting', retryDelay: delay,
+        nextRetryAt: delay ? Date.now() + delay : 0,
         message: message || 'Связь прервалась. Полученные части остаются на сервере'});
     } finally {
       clearInterval(heartbeat); controllers.delete(key);
@@ -201,8 +227,8 @@
       // Быстрое «Продолжить» ждёт завершения своей задачи. Чужую аренду перепроверит restore().
       if (record && record.state === 'uploading' && !(record.leaseUntil > Date.now())) return run(key, file);
     });
-    var task = execute(key, file).finally(function () { running.delete(key); });
-    running.set(key, task); return task;
+    var task = execute(key, file).finally(function () { running.delete(key); guard(); });
+    running.set(key, task); guard(); return task;
   }
   async function pause(key, message) {
     await edit(key, function (r) {
@@ -247,6 +273,7 @@
     root.addEventListener('message', function (event) {
       var data = event.data || {};
       if (!event.source || new URL(event.source.url).origin !== root.location.origin) return;
+      if (data.type === 'apk-upload-forget') { abort(data.key); return; }
       if (!['apk-upload', 'apk-upload-pause', 'apk-upload-resume', 'apk-upload-cancel'].includes(data.type)) return;
       var previous = intents.get(data.key) || Promise.resolve();
       var transition = previous.catch(function () {}).then(async function () {
@@ -277,21 +304,26 @@
     }).catch(function () { return null; });
     return registration;
   }
+  async function workerHandle() {
+    if (!navigator.serviceWorker) return null;
+    return navigator.serviceWorker.controller || (await service())?.active;
+  }
   async function kick(key) {
-    var record = await read(key), reg;
+    var record = await read(key);
     if (!record || ['done', 'paused', 'error'].includes(record.state)) return;
-    if (record.blob) reg = await service();
-    if (reg && reg.active) {
-      reg.active.postMessage({type: 'apk-upload', key: key});
-      if (reg.sync) reg.sync.register('apk-upload').catch(function () {});
+    var handle = record.blob && await workerHandle();
+    if (handle) {
+      var reg = await service();
+      handle.postMessage({type: 'apk-upload', key: key});
+      if (reg && reg.sync) reg.sync.register('apk-upload').catch(function () {});
     } else run(key, localFiles.get(key)).catch(function () {});
   }
   async function resume(key) {
     await update(key, {state: 'uploading', message: 'Продолжаем с сохранённого места…'}); await kick(key);
   }
   function controls(box, key, record) {
-    box.querySelector('[data-upload-pause]').onclick = function () {
-      var handle = navigator.serviceWorker && navigator.serviceWorker.controller;
+    box.querySelector('[data-upload-pause]').onclick = async function () {
+      var handle = record.blob && await workerHandle();
       var action = record.state === 'uploading' ? 'pause' : 'resume';
       if (record.blob && handle) { handle.postMessage({type: 'apk-upload-' + action, key: key}); return; }
       (action === 'pause' ? pause(key) : resume(key)).catch(function (error) {
@@ -300,9 +332,10 @@
     };
     box.querySelector('[data-upload-cancel]').onclick = async function () {
       try {
-        var handle = navigator.serviceWorker && navigator.serviceWorker.controller;
+        var handle = record.blob && await workerHandle();
         if (record.blob && handle) { handle.postMessage({type: 'apk-upload-cancel', key: key}); return; }
-        await cancel(key);
+        this.disabled = true;
+        try { await cancel(key); } finally { this.disabled = false; }
       } catch (error) { box.querySelector('[data-upload-status]').textContent = error.status ? error.message : 'Нет связи с сервером. Передача на паузе; отмену можно повторить после восстановления сети.'; }
     };
   }
@@ -331,7 +364,7 @@
         view.button.disabled = false; view.button.textContent = view.label; form.removeAttribute('aria-busy'); views.delete(key); return;
       }
       display(box, record); controls(box, key, record);
-      var busy = record.state === 'uploading' || record.state === 'paused' && record.leaseUntil > Date.now();
+      var busy = record.state === 'uploading' || record.leaseUntil > Date.now();
       view.inputs.forEach(function (input) { input.element.disabled = busy || input.disabled; });
       view.button.disabled = busy; view.button.textContent = busy ? 'Загрузка…' : view.label;
       if (busy) form.setAttribute('aria-busy', 'true'); else form.removeAttribute('aria-busy');
@@ -348,7 +381,7 @@
       return r.owner === currentUser && !views.has(r.key) && (r.state !== 'done' || trayItems.has(r.key));
     });
     if (!tray && records.length) {
-      tray = document.createElement('section'); tray.className = 'card'; tray.setAttribute('aria-label', 'Загрузки APK');
+      tray = document.createElement('section'); tray.className = 'card'; tray.dataset.uploadTray = ''; tray.setAttribute('aria-label', 'Загрузки APK');
       document.querySelector('main').prepend(tray);
     }
     if (!tray) return;
@@ -450,7 +483,7 @@
           var target = new URL(section.dataset.uploadApi, location.origin);
           target.pathname += '/' + item.id + '/cancel';
           var result = await fetch(target, {method: 'POST', cache: 'no-store', credentials: 'same-origin'});
-          if (result.ok || result.status === 404) {
+          if (result.ok || result.status === 404 || result.status === 410) {
             row.remove(); pendingRows.delete(item.id); section.hidden = !pendingRows.size; return;
           }
           error.textContent = await problem(result) || 'Не удалось отменить загрузку (HTTP ' + result.status + ')';
@@ -520,7 +553,16 @@
           catch (failure) { storageFailed = true; throw failure; }
           localFiles.set(key, file);
         }
+        var dialog = form.closest('dialog');
+        function detach() {
+          views.delete(key); form.removeAttribute('aria-busy'); box.hidden = true;
+          inputs.forEach(function (input) { input.element.disabled = input.disabled; });
+          button.disabled = false; button.textContent = label;
+          renderTray().catch(function () {});
+        }
         views.set(key, {form: form, button: button, label: label, inputs: inputs});
+        if (dialog && !dialog.open) detach();
+        else if (dialog) dialog.addEventListener('close', detach, {once:true});
         await refresh(key); await kick(key);
       } catch (error) {
         form.removeAttribute('aria-busy'); button.disabled = false;
@@ -538,11 +580,37 @@
   if (navigator.serviceWorker) navigator.serviceWorker.addEventListener('message', function (event) {
     if (event.data && event.data.type === 'apk-upload-update') refresh(event.data.key).catch(function () {});
   });
+  async function forget(owner) {
+    var records = await read();
+    var handle;
+    try {
+      if (navigator.serviceWorker) handle = navigator.serviceWorker.controller || (await navigator.serviceWorker.getRegistration())?.active;
+    } catch (_) {}  // Keep clearing local records if workers are disabled.
+    await Promise.all(records.filter(function (r) { return !owner || r.owner === owner; }).map(async function (r) {
+      abort(r.key); localFiles.delete(r.key); views.delete(r.key);
+      try { if (handle) handle.postMessage({type:'apk-upload-forget', key:r.key}); } catch (_) {}
+      await edit(r.key, function () { return null; });
+    }));
+    guard();
+  }
+  document.addEventListener('submit', function (event) {
+    var form = event.target, path = new URL(form.action).pathname;
+    var match = path.match(/^\/logout(?:-all)?(?:\/(\d+))?$/) || path.match(/^\/admin\/users\/(\d+)\/logout-all$/);
+    if (!match || event.defaultPrevented) return;
+    event.preventDefault();
+    Promise.race([forget(Number(match[1])), new Promise(function (resolve) { setTimeout(resolve, 1500); })])
+      .catch(function () {}).then(function () { HTMLFormElement.prototype.submit.call(form); });
+  });
   async function restore() {
     var records = await read();
+    await renderTray();
     for (var record of records) {
-      if (Date.now() - record.updated > 7 * 86400000) { await edit(record.key, function () { return null; }); continue; }
-      if (record.owner === currentUser && ['uploading', 'waiting'].includes(record.state)) await kick(record.key);
+      if (record.state === 'done' || Date.now() - record.updated > 7 * 86400000) {
+        await edit(record.key, function (r) { if (r && r.updated === record.updated && r.state === record.state) return null; });
+        continue;
+      }
+      if (record.owner === currentUser && navigator.onLine !== false && !(record.leaseUntil > Date.now()) &&
+          !(record.state === 'waiting' && record.nextRetryAt > Date.now()) && ['uploading', 'waiting'].includes(record.state)) await kick(record.key);
     }
     await renderTray();
   }

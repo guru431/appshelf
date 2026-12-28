@@ -291,7 +291,7 @@ def test_add_link_apkpure_passes_ack_without_card(web, conn):
 
 def test_apkpure_risk_box_only_for_apkpure_link_and_small_size(web):
     from appshelf.web.common import TEMPLATES
-    assert "data-link-apkpure hidden" in web.client.get("/android/add").text
+    assert "data-link-apkpure hidden" not in web.client.get("/android/add").text
     r = web.client.post("/android/add/link", data={"url": "http://downloads.apkpure.example/x.apk"})
     assert r.status_code == 400 and "data-link-apkpure hidden" not in r.text   # ошибка ссылки APKPure — галочка видна
     mb = TEMPLATES.env.filters["mb"]

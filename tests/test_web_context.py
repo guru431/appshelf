@@ -216,3 +216,38 @@ def test_shelf_navigation_keeps_explicit_target_and_name(web, conn, cfg, clock, 
     page = web.client.get(f"/?os=apple&account={acct.id}&q=test").text
     assert f"/history?account={acct.id}" in page
     assert f"filter=active&amp;account={acct.id}&amp;q=test" in page
+
+
+@pytest.mark.parametrize("path", ["/", "/history", "/android", "/android/add", "/android/public/add", "/admin"])
+def test_rendered_post_context_without_client_fallback(web, conn, cfg, clock, acct, path):
+    from urllib.parse import parse_qs, urlsplit
+    from appshelf.web.common import mutation_kind, public_upload
+    member = make_account(conn, clock, email="member@example.org", role="member", legacy=False)
+    sign_in(web.client, cfg, conn, clock, member.user_id)
+    web.client.get(f"/who/{member.user_id}", follow_redirects=False)
+    android_app(conn, cfg, clock, member.user_id)
+    page = web.client.get(path)
+    assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+    nonce = page.context["nonce"]
+    assert f"'nonce-{nonce}'" in page.headers["content-security-policy"]
+    for tag in re.findall(r"<script[^>]*>", page.text):
+        assert "src=" in tag or f'nonce="{nonce}"' in tag, tag
+    for raw in re.findall(r'(?:<form[^>]*method="post"[^>]*action|data-upload-api)="([^"]+)"', page.text):
+        url = urlsplit(html.unescape(raw))
+        kind = mutation_kind(url.path)
+        if not kind:
+            continue
+        expected = page.context["acct"].id if kind == "account" else member.user_id
+        if public_upload(url.path) or url.path == "/android/public/add/from-shelf":
+            expected = acct.user_id
+        assert parse_qs(url.query).get(kind) == [str(expected)], url
+
+
+def test_pre_parser_post_limits_and_origin(web, cfg):
+    for path in ("/p", "/login", "/login/code", "/login/cancel"):
+        assert web.client.post(path, files={"file": ("file", b"x")}).status_code == 415
+        assert web.client.post(path, data={"x": "a" * 140000}).status_code == 413
+    assert web.client.post("/fourpda/1/import", files={"file": ("f", b"x" * 140000)}).status_code == 413
+    for headers in ({"Sec-Fetch-Site": "cross-site"}, {"Origin": cfg.public_base.replace("https:", "http:")},
+                    {"Origin": "https://["}, {"Origin": cfg.public_base + ":8443"}):
+        assert web.client.post("/login", headers=headers).status_code == 403

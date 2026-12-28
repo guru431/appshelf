@@ -1,4 +1,4 @@
-<script>
+<script nonce="{{ nonce }}">
 (function () {
   if (!window.XMLHttpRequest || !window.FormData) return;
   function size(bytes) {
@@ -6,6 +6,7 @@
     return (bytes / 1048576).toLocaleString('ru-RU', {maximumFractionDigits: 1}) + ' МБ';
   }
   document.querySelectorAll('form[data-apk-upload]').forEach(function (form) {
+    function warn(event) { event.preventDefault(); event.returnValue = ''; }
     var active = false, feedback = form.querySelector('[data-upload-feedback]');
     var progress = form.querySelector('[data-upload-progress]'), status = form.querySelector('[data-upload-status]');
     function send() {
@@ -17,6 +18,7 @@
       var controls = Array.from(form.elements).map(function (control) {
         return {element: control, disabled: control.disabled};
       });
+      addEventListener('beforeunload', warn);
       active = true; feedback.hidden = false; progress.value = 0;
       status.className = 'meta'; status.textContent = 'Отправляем APK · 0 % · 0 из ' + size(file.size);
       form.setAttribute('aria-busy', 'true');
@@ -25,6 +27,7 @@
       feedback.scrollIntoView({block: 'nearest'});
       function fail(message) {
         if (!active) return;
+        removeEventListener('beforeunload', warn);
         active = false; form.removeAttribute('aria-busy');
         controls.forEach(function (control) { control.element.disabled = control.disabled; });
         button.textContent = label; status.className = 'meta err'; status.textContent = message;
@@ -50,6 +53,7 @@
         if (!active) return;
         if (xhr.status >= 200 && xhr.status < 300) {
           status.textContent = 'Файл загружен. Открываем полку…';
+          active = false; removeEventListener('beforeunload', warn);
           location.assign(form.dataset.uploadTarget);
         } else if (xhr.status === 413) {
           fail('Файл больше допустимого размера. Выберите APK до 1 ГБ.');

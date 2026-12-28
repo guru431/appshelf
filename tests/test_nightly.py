@@ -325,3 +325,38 @@ def test_integrity_summary_failure_keeps_stamp(ctx, cfg, conn, clock, monkeypatc
     assert nightly.run(ctx.env, conn).endswith(" | Целостность: не проверена — архив недоступен — "
                                                "смонтирован ли он?")
     assert stamp(cfg) == clock.iso() and ctx.sent == []
+
+
+def test_nightly_rechecks_moved_shelf(ctx, cfg, conn, clock):
+    acct = ready(conn, cfg, clock)
+    ctx.tool.latest[123] = "900"
+
+    def rotate(name, *args):
+        if name == "latest_version_id":
+            jobs.move_shelf(cfg, conn, acct)
+
+    ctx.tool.on_call = rotate
+    assert "без изменений 1" in nightly.run(ctx.env, conn)
+    assert people.get_account(conn, acct.id).shelf != acct.shelf
+    assert not any(call[0] == "download" for call in ctx.tool.calls)
+
+
+def test_digest_forgets_disappeared_update(ctx, cfg, conn, clock):
+    ready(conn, cfg, clock)
+    key = notify.DIGEST_PENDING + "1"
+    store.set_state(conn, key, "2000-01-01T00:00:00+00:00")
+    assert nightly.digests(ctx.env, conn) == 0
+    assert not store.get_state(conn, key)
+
+
+def test_failed_nightly_stamp_keeps_last_success(ctx, cfg, conn, monkeypatch):
+    nightly._finish(ctx.env, conn, "ok")
+    original = stamp(cfg)
+
+    def fail(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr(nightly.os, "replace", fail)
+    with pytest.raises(OSError):
+        nightly._finish(ctx.env, conn, "next")
+    assert stamp(cfg) == original and not (cfg.status_dir / "nightly.tmp").exists()

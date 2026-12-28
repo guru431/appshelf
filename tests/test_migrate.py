@@ -261,3 +261,53 @@ def test_oldest_v1_without_version_columns(tmp_path, clock):
     assert {r["app_id"]: r["version"] for r in store.list_purchases(c, 1)} == {1: "", 2: "1.2.3"}
     assert people.get_account(c, 1).session == "none"
     c.close()
+
+
+# Frozen pre-AUTOINCREMENT tables. Both versions predate available_at and provenance.
+OLD_HISTORY = """
+CREATE TABLE versions (
+    id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, app_id INTEGER NOT NULL,
+    version TEXT NOT NULL, build TEXT NOT NULL, external_version_id TEXT NOT NULL,
+    min_ios TEXT NOT NULL, device_family TEXT NOT NULL, size INTEGER NOT NULL, dir TEXT NOT NULL,
+    downloaded_at TEXT NOT NULL, role TEXT NOT NULL, built TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE android_versions (
+    id INTEGER PRIMARY KEY, shelf_id INTEGER NOT NULL, package TEXT NOT NULL, version_name TEXT NOT NULL,
+    version_code INTEGER NOT NULL, min_sdk INTEGER NOT NULL, target_sdk INTEGER NOT NULL,
+    abis TEXT NOT NULL DEFAULT '', signer TEXT NOT NULL, source TEXT NOT NULL, size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, dir TEXT NOT NULL, downloaded_at TEXT NOT NULL, role TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0, signature_verified INTEGER NOT NULL DEFAULT 0,
+    rotation_min_sdk INTEGER NOT NULL DEFAULT 0);
+"""
+
+
+@pytest.mark.parametrize("version", [10, 13])
+@pytest.mark.parametrize("filled", [True, False])
+def test_upgrade_real_history_tables(tmp_path, version, filled):
+    from contextlib import closing
+    from test_android_db import A, B, add, shelf_with_app, v
+    path = tmp_path / "old.db"
+    tables = ("versions", "android_versions")
+    with closing(sqlite3.connect(path)) as c:
+        c.executescript(OLD_HISTORY)
+        c.execute(f"PRAGMA user_version={version}")
+        if filled:
+            c.execute("INSERT INTO versions VALUES (7,1,2,'v','7','11','12','iphone',10,'d','t','current','b','a',1)")
+            c.execute("INSERT INTO android_versions VALUES "
+                      "(5,7,'ru.test','v',9,23,34,'a','s','upload',14,'d','dir','t','current',1,1,28)")
+        before = {table: c.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+        c.commit()
+    with closing(store.connect(path)) as c:
+        for table in tables:
+            assert c.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()[0] >= 1 << 40
+            ddl = c.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+            assert "AUTOINCREMENT" in ddl
+            extra = ("", "") if table == "android_versions" else ()
+            assert [tuple(r) for r in c.execute(f"SELECT * FROM {table}")] == [r + extra for r in before[table]]
+        assert {"available_at", "provenance"} <= {r[1] for r in c.execute("PRAGMA table_info(android_versions)")}
+        assert store.get_state(c, store.READABLE_BY_KEY) == "4"
+        people.create_user(c, "Owner", people.OWNER, None, "2026-10-28T00:00:00+00:00")
+        root, sid = shelf_with_app(c, tmp_path)
+        for code, signer in ((1, A), (2, B), (3, B)):
+            add(c, root, sid, v(code, signer))
+        assert store.get_state(c, store.READABLE_BY_KEY) == "14"

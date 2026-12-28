@@ -46,7 +46,7 @@ def test_privacy_covers_apple_id_guests_mail_and_browser_and_is_linked(web):
     anon = TestClient(web.app, base_url=f"https://{HOST}")
     text = anon.get("/privacy").text
     for fact in ("токен App Store", "10 минут", "история покупок", "90 дней", "по сети /64", "«Настройки» → «Письма»",
-                 "адрес Google-аккаунта", "localStorage", "IndexedDB", "14 дней"):
+                 "адрес Google-аккаунта", "localStorage", "IndexedDB", "2 последних снимка", "APPSHELF_BACKUP_KEEP"):
         assert fact in text, fact
     assert "Назад" not in text                                             # с экрана согласия Google — без «Назад»
     assert '<a href="/settings">Назад</a>' in anon.get("/privacy?back=/settings").text

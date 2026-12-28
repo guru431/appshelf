@@ -12,9 +12,19 @@ jobs:
           python-version: "3.13"   # как на сервере (Debian 13)
       - run: pip install -e ".[test]"
       - run: pytest -q
-  # Офлайн-проверки подписи APK и каталога F-Droid настоящими apksigner и JDK из apt того же выпуска Debian, что на
-  # сервере (deploy/install.sh): разбор вывода apksigner («Signer #N», «Signer (minSdkVersion=…)») зависит от его версии.
-  # apt + тесты — пара минут, параллельно быстрому набору.
+      - run: pytest -q -m integration tests/test_deploy.py tests/test_integrity.py tests/test_web_android_public.py
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[test,fourpda]"
+      - run: google-chrome --version
+      - run: pytest -q -n 2 -m browser
+  # Настоящие AOSP apksig, JDK и age из того же выпуска Debian, что на сервере.
   verifiers:
     runs-on: ubuntu-latest
     container: debian:trixie
@@ -22,7 +32,7 @@ jobs:
       - run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            apksigner default-jdk-headless python3 python3-venv ca-certificates git
+            age apksigner default-jdk-headless python3 python3-venv ca-certificates git
       - uses: actions/checkout@v5
       - run: python3 -m venv /opt/venv && /opt/venv/bin/pip install -q -e ".[test]"
-      - run: /opt/venv/bin/pytest -q -m integration tests/test_apk_verification.py tests/test_fdroid_verification.py
+      - run: /opt/venv/bin/pytest -q -m integration tests/test_apk_verification.py tests/test_fdroid_verification.py tests/test_integrity.py::test_real_age_daily_and_manual_backup

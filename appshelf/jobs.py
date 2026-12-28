@@ -595,9 +595,9 @@ def link_conflicts(c, keep_uid: int, gone_uid: int) -> tuple[list[dict], str]:
         known = {v["sha256"] for v in kept}
         for v in versions:
             v["eligible"] = bool(current and v["role"] not in ("pending", "candidate") and v["sha256"] not in known
-                                 and v["signer"] == current["signer"])
+                                 and v["signer"] == current["signer"] and v["version_code"] <= current["version_code"])
             known.add(v["sha256"])
-        rows.append({"package": pkg, "name": app["name"], "versions": versions, "kept": kept,
+        rows.append({"package": pkg, "name": app["name"], "paid": app["paid"], "versions": versions, "kept": kept,
                      "current": current, "count": len(versions), "pinned": sum(v["pinned"] for v in versions)})
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() if rows else ""
     return rows, digest
@@ -654,6 +654,10 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
             copied: list[Path] = []
             try:
                 with store.tx(c):
+                    for uid in (keep_uid, gone_uid):
+                        shelf = android_db.shelf_for_user(c, uid)
+                        if shelf and (shelf.shelf_next or _android_running(c, shelf.id)):
+                            raise AccountBusy(f"Android-полка №{shelf.id}")
                     conflicts, digest = link_conflicts(c, keep_uid, gone_uid)
                     if confirmed_conflicts is not None and digest != confirmed_conflicts:
                         raise LinkConfirmationChanged()
@@ -702,8 +706,6 @@ def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: lis
     if old_session.exists() and new_session.exists():
         raise LinkRefused("У обоих участников подключён 4PDA — отключите один аккаунт перед связкой")
     src, dst = android_db.shelf_for_user(c, gone_uid), android_db.shelf_for_user(c, keep_uid)
-    if src is not None and (_android_running(c, src.id) or src.shelf_next or (dst is not None and dst.shelf_next)):
-        raise AccountBusy(f"Android-полка №{src.id}")
     c.execute("UPDATE google_accounts SET user_id=? WHERE user_id=?", (keep_uid, gone_uid))
     c.execute("DELETE FROM links WHERE user_id=? AND kind=?", (gone_uid, people.LOGIN))
     drop = None
@@ -720,6 +722,8 @@ def _link(cfg: Config, c, keep_uid: int, gone_uid: int, moved: list, copied: lis
                 c.execute("UPDATE android_versions SET pinned=0 WHERE shelf_id=? AND package=?", (dst.id, v["package"]))
             c.execute("UPDATE android_versions SET shelf_id=?, dir=?, role='kept', pinned=? WHERE id=?",
                       (dst.id, name, int(vid in pins), vid))
+            if android_db.get_app(c, src.id, v["package"])["paid"]:
+                android_db.set_paid(c, dst.id, v["package"], True)
             android_db.copy_whats_new(c, src.id, dst.id, v["package"], v)
         _merge_shelves(cfg, c, src, dst, copied)
         android_db.delete_shelf(c, src.id)  # остались совпавшие пакеты и задания — их строки прочь
@@ -956,7 +960,6 @@ class Worker:
         return t
 
     def run_forever(self) -> None:
-        self.recover()
         while True:
             try:
                 self.tick()

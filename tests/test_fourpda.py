@@ -555,6 +555,20 @@ def test_browser_does_not_inherit_service_secrets(cfg, monkeypatch):
     assert not Path(home).exists()
 
 
+def wait_until(page, expression, *, timeout=10000, arg=None):
+    """Playwright wait_for_function uses eval, which the page CSP forbids."""
+    predicate = expression if arg is not None else f"() => ({expression})"
+    page.evaluate("""([arg, timeout]) => new Promise((resolve, reject) => {
+        const ready = """ + predicate + """;
+        const timer = setTimeout(() => reject(new Error("Page condition timed out")), timeout);
+        function check() {
+            if (ready(arg)) { clearTimeout(timer); resolve(); }
+            else requestAnimationFrame(check);
+        }
+        check();
+    })""", [arg, timeout])
+
+
 @pytest.fixture
 def local_chromium():
     from integration_preflight import chromium_executable
@@ -566,6 +580,7 @@ def local_chromium():
 
 
 @pytest.mark.integration
+@pytest.mark.browser
 @pytest.mark.parametrize("width", [390, 1280])
 def test_general_search_browser_opens_fourpda_apk_selection(connected, monkeypatch, width, local_chromium):
     from urllib.parse import urlsplit
@@ -595,7 +610,7 @@ def test_general_search_browser_opens_fourpda_apk_selection(connected, monkeypat
             page.goto("https://apps.example/android/add")
             page.get_by_role("searchbox").fill("Example")
             page.get_by_role("button", name="Найти", exact=True).click()
-            page.wait_for_function("document.getElementById('search-summary').textContent.includes('Поиск завершён')")
+            wait_until(page, "document.getElementById('search-summary').textContent.includes('Поиск завершён')")
             assert "4PDA: проверено" in page.locator("#source-statuses").inner_text()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("link", name="Выбрать APK", exact=True).click()
@@ -607,6 +622,7 @@ def test_general_search_browser_opens_fourpda_apk_selection(connected, monkeypat
 
 
 @pytest.mark.integration
+@pytest.mark.browser
 @pytest.mark.parametrize("width", [390, 1280])
 def test_login_screen_click_keeps_keyboard_closed_and_manual_typing_works(connected, width, local_chromium):
     """Настоящие DOM-события: клик в окно передаёт координаты, ввод включается человеком."""
@@ -642,7 +658,7 @@ def test_login_screen_click_keeps_keyboard_closed_and_manual_typing_works(connec
                                     has_touch=width == 390)
             page.route("https://apps.example/**", route)
             page.goto("https://apps.example/fourpda/1/login")
-            page.wait_for_function("document.getElementById('fourpda-screen').naturalWidth === 1000")
+            wait_until(page, "document.getElementById('fourpda-screen').naturalWidth === 1000")
             screen = page.locator("#fourpda-screen")
             box = screen.bounding_box()
             with page.expect_response("**/input"):
@@ -672,6 +688,7 @@ def test_login_screen_click_keeps_keyboard_closed_and_manual_typing_works(connec
 
 
 @pytest.mark.integration
+@pytest.mark.browser
 @pytest.mark.parametrize("viewport_meta", [False, True])
 def test_browser_click_reaches_button_shown_in_mobile_jpeg(cfg, clock, local_chromium, viewport_meta):
     """Координаты из настоящего JPEG должны попадать в DOM, в том числе без meta viewport."""
@@ -716,3 +733,24 @@ def test_fourpda_redirects_keep_acted_on_person(connected, conn, cfg, tmp_path):
                               follow_redirects=False),
               web.client.get("/android/4pda", params={"q": "example"}, follow_redirects=False)):
         assert r.status_code == 303 and "appshelf_who=1" in r.headers.get("set-cookie", ""), r.headers
+
+
+def test_browser_start_deadline_and_timer_cleanup(cfg, clock, monkeypatch):
+    from appshelf import fourpda_login
+    pool = BrowserLogin(cfg, clock=lambda: clock.t)
+    closed = []
+    page = SimpleNamespace(set_default_timeout=lambda _: None, goto=lambda *a, **kw: clock.advance(40))
+    context = SimpleNamespace(route=lambda *a: None, on=lambda *a: None, new_page=lambda: page,
+                              close=lambda: closed.append(True))
+    pool.browser = SimpleNamespace(is_connected=lambda: True, new_context=lambda **kw: context, close=lambda: None)
+    try:
+        with pytest.raises(fourpda_login.SourceError):
+            pool.call(1, "", "start")
+        assert closed and not pool.pending
+        page.goto = lambda *a, **kw: None
+        pool.call(1, "", "start")
+        timer = pool.pending[1].timer
+        pool.call(1, "", "revoke")
+        assert timer.finished.is_set()
+    finally:
+        pool.close()

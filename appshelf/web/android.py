@@ -9,12 +9,14 @@ import base64
 import json
 import re
 import secrets
+import threading
 import urllib.parse
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from anyio import to_thread
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
@@ -126,6 +128,7 @@ def _lock_mail(until: str, base: str) -> str:
 
 
 def register_routes(app, w) -> None:
+    app.state.searches = {}
     _register_scope(app, w, MINE)
     public_page = _register_scope(app, w, PUBLIC)
     cfg, owner = w.cfg, [Depends(owner_only)]
@@ -219,19 +222,19 @@ def register_routes(app, w) -> None:
         with w.conn() as c:
             shelf = db.public_shelf(c)
             if shelf is None or not pin.is_set(c):
-                return w.page(request, "guest.html", "guest", status_code, configured=False)
+                return w.page(request, "guest.html", "guest", status_code, configured=False, page_url="/p")
             if shelf.shelf_next:
                 return PlainTextResponse("Полка временно недоступна, попробуйте позже", status_code=503)
             guest = pin.guest_ok(w.key, w.cookie(request, pin.COOKIE), pin.epoch(c), w.now())
             closed = pin.closed_until(c, w.now())
             if not guest and w.person(request) is None:
                 return w.page(request, "guest.html", "guest", status_code, configured=True, allowed=False,
-                              closed=closed, error=error, guest_target=guest_target(request))
+                              closed=closed, error=error, guest_target=guest_target(request), page_url=guest_target(request))
             apps = [a for a in db.list_apps(c, shelf.id) if fetch.available(cfg, shelf, a.current)]
             updated = db.updated_packages(c, shelf.id)
         fresh = _fresh(apps, w.now(), updated)
         apps, filters = filter_shelf(apps, request, fresh, android=True)
-        return w.page(request, "guest.html", "guest", status_code, configured=True, allowed=True, guest=guest, **filters,
+        return w.page(request, "guest.html", "guest", status_code, configured=True, allowed=True, guest=guest, page_url=guest_target(request), **filters,
                       closed=closed, error=error, apps=apps, fresh=fresh,
                       sources=SOURCES, notices=NOTICES, android_version=apk.android_version,
                       apk_name=fetch.apk_name, build_label=db.build_label,
@@ -502,11 +505,13 @@ def _register_scope(app, w, scope: Scope):
         def message(kind, data):
             return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
+        cancel = threading.Event()
+
         def stream():
             previous = None
             try:
                 choices = {"only": only, "packages": packages, "all_architectures": all_architectures} if only or all_architectures else {}
-                for update in w.env.sources.search_events(q, accounts=accounts, split_packages=split_packages,
+                for update in w.env.sources.search_events(q, cancel=cancel, accounts=accounts, split_packages=split_packages,
                                                          user_id=None if scope.public else request.state.who.id, **choices):
                     if update.kind == "status":
                         yield message("status", {"source": update.source, "state": update.state,
@@ -527,7 +532,25 @@ def _register_scope(app, w, scope: Scope):
                 logging.getLogger(__name__).exception("Android source search failed")
                 yield message("failed", {"message": "Поиск прервался — повторите запрос. Найденные варианты сохранены."})
 
-        return StreamingResponse(stream(), media_type="text/event-stream",
+        async def watch():
+            # Registry access stays on the event loop. Closing a tab interrupts the pacing wait as well.
+            active, uid = request.app.state.searches, request.state.who.id
+            if uid in active:
+                active[uid].set()
+            active[uid] = cancel
+            updates = stream()
+            try:
+                while not cancel.is_set():
+                    event = await to_thread.run_sync(next, updates, None, abandon_on_cancel=True)
+                    if event is None or cancel.is_set():
+                        break
+                    yield event
+            finally:
+                cancel.set()
+                if active.get(uid) is cancel:
+                    del active[uid]
+
+        return StreamingResponse(watch(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
     def save_upload(file: UploadFile | None) -> tuple[Path | None, tuple[int, str] | None]:

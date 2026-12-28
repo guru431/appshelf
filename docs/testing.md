@@ -6,7 +6,9 @@
 
 ## Локальные наборы
 
-Эти команды работают без внешней сети. Запускай соответствующие строки после изменения интерфейса, обработки файлов или установки. Отдельный `-m integration` без списка файлов включает также [живые проверки](#внешние-сервисы).
+Эти команды работают без внешней сети. Запускай соответствующие строки после изменения интерфейса, обработки файлов или установки. Метка `browser` выбирает локальные сценарии Chrome, `live` — внешние запросы и SSH.
+Команда `.venv/Scripts/python -m pytest -q -m "integration and not live"` выполняет локальные наборы.
+Отдельный `-m integration` без списка файлов включает также [живые проверки](#внешние-сервисы).
 
 | Что менялось | Команда |
 | --- | --- |
@@ -15,7 +17,7 @@
 | Браузерный ввод 4PDA | `.venv/Scripts/python -m pytest -q tests/test_fourpda.py -m integration` |
 | Подпись APK и каталог F-Droid с настоящими apksigner и JDK | `.venv/Scripts/python -m pytest -q tests/test_apk_verification.py tests/test_fdroid_verification.py -m integration` |
 | Установка и откат юнитов, переключение выпуска ipatool с локальными подменами в Git Bash | `.venv/Scripts/python -m pytest -q tests/test_deploy.py -m integration` |
-| Восстановление при изменении архива | `.venv/Scripts/python -m pytest -q tests/test_integrity.py -m integration` |
+| Восстановление при изменении архива, полный цикл шифрования при наличии `age` и `age-keygen` | `.venv/Scripts/python -m pytest -q tests/test_integrity.py -m integration` |
 | Копирование и дополнение публичной истории APK | `.venv/Scripts/python -m pytest -q tests/test_web_android_public.py -m integration` |
 
 [Проверка среды](../tests/integration_preflight.py) запускает локальный браузер, проверяет инструменты подписей и доступность указанных в настройках файлов. Она не устанавливает SSH-соединение.
@@ -71,6 +73,6 @@ zig c++ -std=c++20 -I .work\ipatool-src ipatool\tests\account_contract.cpp -o "$
 ## Перед публикацией
 
 - `git diff --check` проверяет рабочие изменения, `git diff --cached --check` — подготовленные к коммиту. Проверь также новые файлы и парность переводов. Отдельная команда линтера в проекте не настроена.
-- [GitHub Actions](../.github/workflows/tests.yml) на push и pull request выполняет `pytest -q` под Linux, включая POSIX-проверки блокировок, групп процессов и прав. Отдельное задание `verifiers` запускает оба набора проверки подписей в Debian trixie.
+- [GitHub Actions](../.github/workflows/tests.yml) на push и pull request выполняет `pytest -q` под Linux, включая POSIX-проверки блокировок, групп процессов и прав. В CI также входят установка, восстановление и публичная история. Задание `verifiers` проверяет подписи и age в Debian trixie, `browser` запускает Chrome. При изменении ipatool или его скрипта сборки отдельный процесс проверяет Go и C++ в Docker.
 - При публикации на GitHub действуют [правила репозитория](../AGENTS.md#работа-с-репозиторием). Публикация учитывает локальные `.sanitize-patterns` и `.github-push-deny`.
 - Найди локальный хук командой `git rev-parse --git-path hooks/pre-push`. В этой копии `.git/hooks/pre-push` отклоняет отправку в GitHub тегов `pre-public-*` с историей до обезличивания. Хук не входит в Git и не проверяет содержимое остальных ссылок. Не отправляй эти теги в том числе через `--tags` или `--mirror`.
