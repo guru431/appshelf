@@ -35,4 +35,8 @@ jobs:
             age apksigner default-jdk-headless python3 python3-venv ca-certificates git
       - uses: actions/checkout@v5
       - run: python3 -m venv /opt/venv && /opt/venv/bin/pip install -q -e ".[test]"
-      - run: /opt/venv/bin/pytest -q -m integration tests/test_apk_verification.py tests/test_fdroid_verification.py tests/test_integrity.py::test_real_age_daily_and_manual_backup
+      # CLI требует непривилегированного пользователя, а контейнер запускает шаги от root.
+      - run: >-
+          runuser -u nobody -- /opt/venv/bin/pytest -q -p no:cacheprovider -m integration
+          tests/test_apk_verification.py tests/test_fdroid_verification.py
+          tests/test_integrity.py::test_real_age_daily_and_manual_backup
