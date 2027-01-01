@@ -1,5 +1,7 @@
+import os
 import shutil
 import sqlite3
+import tempfile
 from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
@@ -17,6 +19,18 @@ from appshelf.web.app import create_app
 from appshelf.web.common import TEMPLATES
 from android_fakes import FakeSources
 from helpers import HOST, TOKEN, Clock, FakeTool, ShelfClient, owner, sign_in
+
+
+def pytest_configure(config):
+    if os.name == "nt":
+        # Set the root before xdist allocates worker directories. Keep pytest's numbered runs.
+        tmp = config.rootpath / ".work" / ".tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        patch = pytest.MonkeyPatch()
+        config.add_cleanup(patch.undo)
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            patch.setenv(name, str(tmp))
+        patch.setattr(tempfile, "tempdir", str(tmp))  # capture may have cached the system directory
 
 
 @pytest.fixture(autouse=True)

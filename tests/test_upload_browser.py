@@ -3,20 +3,16 @@ import asyncio
 import json
 import random
 import re
-import socket
 import threading
 from collections import Counter
-from contextlib import asynccontextmanager
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-import uvicorn
 from fastapi.responses import JSONResponse
 
 from apk_factory import make_apk
 from appshelf.android import uploads
-from helpers import sign_in
+from browser_server import browser_context, browser_server
 from test_fourpda import local_chromium, wait_until
 from test_web_android import work
 
@@ -25,18 +21,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.browser]
 
 @pytest.fixture
 def upload_server(make_web, cfg, conn, clock, acct):
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    base = f"http://127.0.0.1:{listener.getsockname()[1]}"
-    local_cfg = replace(cfg, public_base=base)
-    web = make_web(local_cfg, conn)
-    sign_in(web.client, local_cfg, conn, clock, acct.user_id)
     state = SimpleNamespace(hold=True, hold_first=False, accepted=Counter(), requests=Counter(), lost_ack=False,
-                            finish_lost_ack=False, finished=threading.Event(), ready=threading.Event(),
-                            cancel_status=None)
+                            finish_lost_ack=False, finished=threading.Event(), cancel_status=None)
 
-    @web.app.middleware("http")
     async def controlled_transport(request, call_next):
         path = request.url.path
         if state.cancel_status and "/uploads/" in path:
@@ -67,33 +54,12 @@ def upload_server(make_web, cfg, conn, clock, acct):
                 return JSONResponse({"error": "test finish response lost"}, status_code=503)
         return response
 
-    original_lifespan = web.app.router.lifespan_context
-    @asynccontextmanager
-    async def lifespan(app):
-        async with original_lifespan(app):
-            state.ready.set()
-            yield
-    web.app.router.lifespan_context = lifespan
-
-    server = uvicorn.Server(uvicorn.Config(web.app, log_level="critical", access_log=False, timeout_graceful_shutdown=2))
-    thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
-    thread.start()
-    assert state.ready.wait(5)
-    try:
-        yield SimpleNamespace(base=base, web=web, state=state, cfg=local_cfg)
-    finally:
-        state.hold = False
-        server.should_exit = True
-        thread.join(5)
-        listener.close()
-        assert not thread.is_alive()
-
-
-def browser_context(browser, server, width=390):
-    context = browser.new_context(viewport={"width": width, "height": 844})
-    context.add_cookies([{"name": cookie.name, "value": cookie.value, "url": server.base}
-                         for cookie in server.web.client.cookies.jar])
-    return context
+    with browser_server(make_web, cfg, conn, clock, acct, middleware=controlled_transport) as server:
+        server.state = state
+        try:
+            yield server
+        finally:
+            state.hold = False
 
 
 def test_worker_coalesces_wakeups_for_upload_leased_by_another_tab(upload_server, local_chromium):

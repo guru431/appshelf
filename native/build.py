@@ -28,6 +28,10 @@ def main():
 
     stamp = source_id(ROOT)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    if sys.platform == "win32":
+        tmp = ROOT.parent / ".work" / ".tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
     profile = "debug" if args.debug else "release"
     subprocess.run(["cargo", "build", "--locked", "--lib", "--features", "pyo3/extension-module",
                     "--target-dir", str(target), *([] if args.debug else ["--release"])],

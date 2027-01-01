@@ -871,6 +871,8 @@ settings are all needed; saved application files do not prove that external conn
     .venv/bin/python -m pytest -q
 
 After the fast suite, choose [local checks by file](testing.md#локальные-наборы).
+On Windows, pytest and `native\build.py` use `.work\.tmp` for temporary files.
+To diagnose browser timeouts, run the scenarios sequentially with `.venv\Scripts\python -m pytest -q -n 0 -m browser --durations=10`.
 `.venv/bin/python -m pytest -q -m integration` also contacts [external stores and the server over SSH](testing.md#внешние-сервисы).
 Use the [module map](development.md) to locate handlers and access rules. Before editing the fork, read the
 [patch workflow](../ipatool/README.md#правка-патчей) and [ipatool contracts](testing.md#контракты-ipatool).

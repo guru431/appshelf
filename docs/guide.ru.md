@@ -859,6 +859,8 @@ Google Play подключается заново личным аккаунто�
     .venv/bin/python -m pytest -q
 
 После быстрого набора выберите [локальные проверки по файлам](testing.md#локальные-наборы).
+В Windows pytest и `native\build.py` хранят временные файлы в `.work\.tmp`.
+Для диагностики таймаутов браузера запустите сценарии последовательно командой `.venv\Scripts\python -m pytest -q -n 0 -m browser --durations=10`.
 Команда `.venv/bin/python -m pytest -q -m integration` включает также [внешние магазины и SSH](testing.md#внешние-сервисы).
 [Карта модулей](development.md) поможет найти обработчики и правила доступа. Перед изменением форка прочтите
 [правила работы с патчами](../ipatool/README.md#правка-патчей) и [контракты ipatool](testing.md#контракты-ipatool).

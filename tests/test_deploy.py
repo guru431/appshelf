@@ -19,6 +19,41 @@ def git_bash_path(monkeypatch):
         monkeypatch.setenv("PATH", str(Path(BASH).parent), prepend=os.pathsep)
 
 
+def run_bash(script, *args, env=None, strict=True, timeout=5):
+    bash = [BASH, "-euo", "pipefail", "-c"] if strict else [BASH, "-c"]
+    if os.name != "nt":
+        return subprocess.run([*bash, script, *args], env=env, capture_output=True, text=True,
+                              encoding="utf-8", timeout=timeout)
+
+    # MSYS forks can take several seconds under load. A descendant can outlive its
+    # parent and hold the capture pipes open even after Python kills the shell.
+    import ctypes
+    from ctypes.wintypes import HANDLE
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = HANDLE
+    job = HANDLE(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # Keep bash in a builtin until it belongs to the job, before the first fork.
+        command = [*bash, "read -r || exit 1\n" + script, *args]
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8") as process:
+            if not kernel.AssignProcessToJobObject(job, HANDLE(process._handle)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                process.kill()
+                raise error
+            try:
+                stdout, stderr = process.communicate("\n", timeout=20)
+            except subprocess.TimeoutExpired:
+                kernel.TerminateJobObject(job, 1)
+                raise
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    finally:
+        kernel.CloseHandle(job)
+
+
 def test_live_checks_refuse_missing_explicit_key_before_ssh(tmp_path, monkeypatch):
     import test_live
 
@@ -81,8 +116,7 @@ sudo() {
   if [ "$2" = www-data ]; then printf 200; else cat >/dev/null; fi
 }
 """
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", stub + text[text.index("restart_and_check()"):]],
-                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    result = run_bash(stub + text[text.index("restart_and_check()"):], env=env, timeout=10)
     assert result.returncode == 1
     assert result.stdout.splitlines() == ["restored", "units"]
     assert "Возвращён прежний код" in result.stderr
@@ -93,18 +127,20 @@ def test_curl_receives_deadline_and_partial_response_is_not_success():
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     restart = re.search(r"(?ms)^restart_and_check\(\) \{.*?^\}", text).group()
     stub = """
+exec 3>&1
+unset EPOCHREALTIME
+EPOCHREALTIME=100.000000
 timeout() { shift 2; "$@"; }
 systemctl() { return 0; }
 sudo() {
-  [[ "$*" == *"--max-time 0."* ]] || { printf 200; return 0; }
+  echo "$*" >&3
   printf 200  # headers arrived, curl timed out before the body completed
   return 28
 }
 """
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c",
-                             stub + restart.replace("10000000", "200000") + "\nrestart_and_check"],
-                            capture_output=True, timeout=5)
+    result = run_bash(stub + restart.replace("10000000", "200000") + "\nrestart_and_check")
     assert result.returncode == 1
+    assert "--max-time 0.200000" in result.stdout
 
 
 def test_new_code_goes_live_only_after_checks_and_pip():
@@ -138,8 +174,8 @@ if build_engine rust; then exit 11; fi
     fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >> "$BUILD_LOG"\nexit 1\n', encoding="utf-8", newline="\n")
     fake.chmod(0o755)
     log = tmp_path / "build.log"
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script, "test", tmp_path.as_posix()],
-                            env={**os.environ, "BUILD_LOG": log.as_posix()}, capture_output=True, timeout=30)
+    result = run_bash(script, "test", tmp_path.as_posix(),
+                      env={**os.environ, "BUILD_LOG": log.as_posix()}, timeout=30)
     assert result.returncode == 0, result.stderr
     assert log.read_text().splitlines() == ["-I", (tmp_path / ".incoming" / "native" / "build.py").as_posix()]
 
@@ -189,8 +225,7 @@ done
         env_file.write_text("\n".join(["APPSHELF_OWNER=owner@example.test", *lines, ""]), encoding="utf-8")
         args.extend((env_file.as_posix(), mounted, err_file.as_posix()))
         diagnostics.append((err_file, refused))
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper, "check", *args],
-                            capture_output=True, text=True, encoding="utf-8", timeout=20)
+    result = run_bash(wrapper, "check", *args, timeout=20)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["refused" if refused else "ok" for _, refused in diagnostics]
     for err_file, refused in diagnostics:
@@ -219,8 +254,7 @@ mv() { printf 'mv:%s\\n' "$@" >> "$RESTORE_LOG"; }
 PARTS=("$RESTORE_PART")
 restore_previous
 '''
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper], env=env,
-                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+    result = run_bash(wrapper, env=env)
     if empty:
         assert result.returncode != 0
         assert not log.exists()
@@ -262,8 +296,7 @@ systemctl() {
 }
 ''' + guard + "echo REACHED\n"
     env = {**os.environ, "MOCK_LOG": log.as_posix(), "MOCK_STATE": state, "MOCK_TIMER": timer}
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper], env=env,
-                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+    result = run_bash(wrapper, env=env)
     return result, log.read_text(encoding="utf-8").splitlines()
 
 
@@ -330,8 +363,7 @@ def test_failed_deploy_reinstalls_package_from_live_code(tmp_path, pending):
     pip.chmod(0o755)
     env = {**os.environ, "R": live.as_posix(), "PIP_LOG": log.as_posix(), "TMPDIR": tmp_path.as_posix()}
     script = f"{functions}\nnightly_timer=0\npackage_pending={int(pending)}\ntrap on_exit EXIT\nexit 1\n"
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script], env=env,
-                            capture_output=True, text=True, encoding="utf-8", timeout=10)
+    result = run_bash(script, env=env, timeout=10)
     assert result.returncode == 1, result.stderr
     assert sorted(p.name for p in live.iterdir()) == [".venv", "appshelf", "pyproject.toml"]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["code"] + (["pip.log"] if pending else [])
@@ -434,8 +466,8 @@ if configure_backup; then exit 2; fi
 restore_release
 echo "$enabled $active"
 """
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script, "test", str(enabled), str(active)],
-                            text=True, capture_output=True, timeout=5, check=True)
+    result = run_bash(script, "test", str(enabled), str(active))
+    result.check_returncode()
     assert result.stdout.strip() == f"{enabled} {active}"
 
 
@@ -494,8 +526,7 @@ def test_ipatool_source_hash_accepts_empty_patch_directory(tmp_path, script, pat
         command += '\ncat "$OUT.src-sha256"'
     env = {**os.environ, "R": tmp_path.as_posix(), "D": tmp_path.as_posix(),
            "OUT": (tmp_path / "ipatool-bin").as_posix()}
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", options + "\n" + command],
-                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    result = run_bash(options + "\n" + command, env=env, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == hashlib.sha256(content).hexdigest()
 
@@ -522,8 +553,7 @@ ssh() {
 }
 source "$0"
 '''
-    result = subprocess.run([BASH, "-c", wrapper, script.as_posix()], env=env,
-                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+    result = run_bash(wrapper, script.as_posix(), env=env, strict=False)
     return result, log.read_bytes().decode("utf-8").rstrip("\0").split("\0")
 
 
@@ -683,8 +713,8 @@ install() {
 """ + lifecycle + "\ntrap on_exit EXIT\n" + swap
     env = {**os.environ, "R": root.as_posix(), "NEW": new.as_posix(), "OLD": old.as_posix(),
            "MOCK_UNITS": units.as_posix()}
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script], env=env, capture_output=True, timeout=10)
-    assert result.returncode != 0 and b"CLI: old" in result.stdout and b"daemon-reload" in result.stdout
+    result = run_bash(script, env=env, timeout=10)
+    assert result.returncode != 0 and "CLI: old" in result.stdout and "daemon-reload" in result.stdout
     assert (root / "pyproject.toml").read_text() == "old"
     assert not (root / "deploy").exists()
     assert (units / "appshelf-web.service").read_text() == "installed old web.service"
@@ -705,9 +735,9 @@ timeout() {
 }
 sudo() { echo 'unexpected health probe' >&3; printf 200; }
 """
-    result = subprocess.run([BASH, "-c", stub + restart + "\nrestart_and_check"], capture_output=True, timeout=4)
+    result = run_bash(stub + restart + "\nrestart_and_check", strict=False, timeout=4)
     assert result.returncode == 1
-    assert result.stdout.splitlines() == [b"--signal=KILL 10.000000 systemctl restart appshelf-web"]
+    assert result.stdout.splitlines() == ["--signal=KILL 10.000000 systemctl restart appshelf-web"]
 
 
 @pytest.mark.integration
@@ -746,7 +776,7 @@ sudo() {
 '''.lstrip() + publish
     env = {**os.environ, "B": tmp_path.as_posix(), "T": stage.as_posix(),
            "MOCK_WINDOWS": str(int(os.name == "nt")), "MOCK_INTERRUPT": str(int(interrupt))}
-    result = subprocess.run([BASH, "-euo", "pipefail", "-c", wrapper], env=env, capture_output=True, timeout=10)
+    result = run_bash(wrapper, env=env, timeout=10)
     assert result.returncode == (75 if interrupt else 0), result.stderr
     target = tmp_path / (current.read_text() if os.name == "nt" else os.readlink(current))
     assert [(target / file).read_text() for file in contents] == ["old" if interrupt else "new"] * len(contents)

@@ -105,6 +105,7 @@ python -m venv .venv
 ```
 
 The fast suite uses temporary databases and simulated services. [Integration tests](docs/guide.md#development) and [screenshot capture](docs/screenshots/README.md#reproduce) run separately.
+On Windows, pytest and `native\build.py` put temporary files in `.work\.tmp` inside the checkout. See [test setup](docs/testing.md#временные-файлы-в-windows) for standalone Cargo commands.
 
 To run the server with the Rust extension, install a current stable Rust toolchain, Cargo and a linker. Build from the repository root and select the engine before starting Python.
 

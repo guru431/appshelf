@@ -12,7 +12,7 @@ from helpers import make_account, seed_app, sign_in
 
 
 @pytest.fixture(params=["apple", "android", "public"])
-def saved_versions(request, web, conn, cfg, clock, acct):
+def saved_versions(request, conn, cfg, clock, acct):
     platform = request.param
     if platform == "apple":
         seed_app(conn, cfg, clock, versions=("1.0", "2.0"), make_dirs=True)

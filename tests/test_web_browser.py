@@ -8,6 +8,7 @@ import pytest
 import zxingcpp
 from PIL import Image
 
+from browser_server import browser_context, browser_server
 from helpers import seed_app
 from test_fourpda import local_chromium, wait_until
 from test_web_context import PKG, android_app
@@ -63,34 +64,24 @@ def test_apple_version_dialog_qr_scans(web, conn, cfg, clock, acct, width, scale
 
 
 @pytest.mark.parametrize("width", [320, 1280])
-def test_old_version_removal_confirmation_and_cancel(web, conn, cfg, saved_versions, width, local_chromium):
-    from pathlib import Path
+def test_old_version_removal_confirmation_and_cancel(make_web, cfg, conn, clock, acct, saved_versions, width,
+                                                     local_chromium):
     s = saved_versions
-    path = "/" if s.platform == "apple" else "/android/public" if s.platform == "public" else "/android"
+    path = "/?os=apple" if s.platform == "apple" else "/android/public" if s.platform == "public" else "/android"
+    cancel = path + (f"&account={acct.id}" if s.platform == "apple" else f"?person={acct.user_id}")
     conn.execute(f"UPDATE {s.table} SET pinned=1 WHERE id=?", (s.old["id"],))
 
-    def route(target):
-        req, url = target.request, urlsplit(target.request.url)
-        if url.path.startswith("/d/"):
-            target.fulfill(status=200, content_type="image/png", body=png_bytes(40))
-            return
-        response = web.client.request(req.method, url.path + ("?" + url.query if url.query else ""),
-                                      content=req.post_data_buffer,
-                                      headers={"content-type": req.headers.get("content-type", "")},
-                                      follow_redirects=False)
-        target.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
-
     playwright, executable = local_chromium
-    with playwright.sync_playwright() as runtime:
+    with browser_server(make_web, cfg, conn, clock, acct) as server, playwright.sync_playwright() as runtime:
         browser = runtime.chromium.launch(executable_path=executable, headless=True, args=["--disable-gpu"])
         try:
-            page = browser.new_page(viewport={"width": width, "height": 844})
+            page = browser_context(browser, server, width).new_page()
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.route("https://apps.example/**", route)
+            page.route(server.base + "/d/**", lambda route: route.fulfill(content_type="image/png", body=png_bytes(40)))
             for theme in ("light", "dark"):
-                web.client.get(f"/theme?set={theme}")
-                page.goto("https://apps.example" + path)
+                page.goto(server.base + f"/theme?set={theme}")
+                page.goto(server.base + path)
                 page.locator(".more > summary").first.click()
                 page.get_by_role("button", name="Версии и закрепления", exact=True).click()
                 dialog = page.locator("dialog[open]")
@@ -109,13 +100,17 @@ def test_old_version_removal_confirmation_and_cancel(web, conn, cfg, saved_versi
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if theme == "light":
                     page.get_by_role("link", name="Отмена", exact=True).click()
-                    page.wait_for_url(lambda url: "/remove" not in url)
+                    page.wait_for_url(server.base + cancel)
                     assert (s.root / s.old["dir"]).is_dir()
                 else:
-                    page.get_by_role("button", name="Удалить версию", exact=True).click()
-                    page.wait_for_url(lambda url: "/remove" not in url)
+                    with page.expect_response(lambda r: r.request.method == "POST" and
+                                              r.request.is_navigation_request()) as posted:
+                        page.get_by_role("button", name="Удалить версию", exact=True).click()
+                    assert posted.value.status == 303 and posted.value.headers["location"] == path
+                    page.wait_for_url(server.base + path)
                     assert not (s.root / s.old["dir"]).exists()
                     assert (s.root / s.current["dir"]).is_dir()
+                assert page.locator("main .app .more > summary").is_visible()
             assert not errors
         finally:
             browser.close()
@@ -207,18 +202,9 @@ def test_short_screen_menu_settings_and_device_profile(web, conn, cfg, clock, tm
                 assert page.evaluate("JSON.parse(localStorage.getItem('appshelf-device-profile')).profiles[0].sdk") == 35
                 select.select_option(index=1)
                 assert page.locator('[data-apk-warning]').is_visible()
-                for tag in page.locator('.app .tag, .app [data-apk-warning], .app [data-compatibility] summary').all():
-                    ratio = tag.evaluate('''e => {
-                      const rgba = x => x.match(/[\\d.]+/g).map(Number);
-                      let chain = [], el = e;
-                      while(el) { chain.unshift(rgba(getComputedStyle(el).backgroundColor)); el=el.parentElement; }
-                      let bg=[255,255,255];
-                      for(const c of chain) { const a=c.length>3?c[3]:1; bg=bg.map((x,i)=>c[i]*a+x*(1-a)); }
-                      const fg=rgba(getComputedStyle(e).color);
-                      const lum=c=>c.slice(0,3).map(x=>x/255).map(x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4).reduce((a,x,i)=>a+x*[.2126,.7152,.0722][i],0);
-                      return (Math.max(lum(bg),lum(fg))+.05)/(Math.min(lum(bg),lum(fg))+.05);
-                    }''')
-                    assert ratio >= 4.5, (theme, ratio)
+                tags = page.locator('.app .tag, .app [data-apk-warning], .app [data-compatibility] summary')
+                for ratio, text in tags.evaluate_all(TEXT_CONTRASTS):
+                    assert ratio >= 4.5, (theme, text, ratio)
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 page.screenshot(path=str(cfg.data_dir / f'settings-profile-{width}-{theme}.png'), full_page=True)
                 page.goto('https://apps.example/android/add?q=device')
@@ -888,8 +874,9 @@ CONTRAST = '''e => {
   const lum=c=>c.slice(0,3).map(x=>x/255).map(x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4).reduce((a,x,i)=>a+x*[.2126,.7152,.0722][i],0);
   return (Math.max(lum(bg),lum(fg))+.05)/(Math.min(lum(bg),lum(fg))+.05);
 }'''
+TEXT_CONTRASTS = f"elements => elements.map(e => [({CONTRAST})(e), e.innerText.slice(0, 40)])"
 NEW_TEXT = (".tip li, .tip .meta, .tip h2, .sortbar a, .tag, .add-seg a, .field-hint, [data-device-summary], .help p, "
-            ".help h3, .help-toggle, .mine-filter, .row .body .meta, .file-pick .btn, .done")
+            ".help h3, .help-toggle, .mine-filter, .row .body .meta, .file-pick .btn, .done, .shelves > a")
 # ширина текста плейсхолдера и место под него в поле
 PLACEHOLDER_FIT = '''e => {
   const s = getComputedStyle(e), c = document.createElement('canvas').getContext('2d');
@@ -898,90 +885,100 @@ PLACEHOLDER_FIT = '''e => {
 }'''
 
 
-@pytest.mark.parametrize("width", [390, 1280])
-def test_help_tip_segments_and_removed_filter(web, conn, cfg, clock, acct, width, local_chromium, monkeypatch, tmp_path):
-    """Подсказка новичку закрывается навсегда, «?» открывает «Как установить», «Добавить» помнит раздел,
-    «Удалённые» фильтруются; новые элементы читаемы в обеих темах и не дают горизонтальной прокрутки."""
-    from appshelf import removed, store as apple_store
+@pytest.fixture(params=[390, 1280])
+def help_page(request, web, conn, cfg, clock, acct, local_chromium, monkeypatch):
+    from appshelf import removed
+    width = request.param
     monkeypatch.setattr(removed, "load", lambda: [{"id": 123, "name": "Test App"}, {"id": 7, "name": "ВТБ Онлайн"},
                                                   {"id": 8, "name": "Альфа-Банк"}])
     seed_app(conn, cfg, clock, name="Test App", versions=("1.0", "2.0"))
-    apple_store.mark_no_license(conn, 1, 7, clock.iso())
+    store.mark_no_license(conn, acct.id, 7, clock.iso())
     android_app(conn, cfg, clock, acct.user_id)
-    apk = make_apk(tmp_path / "picked.apk")
-    desktop = width >= 700
-    shots = Path(__file__).resolve().parents[1] / ".work"   # снимки для просмотра глазами, вне git
-    shots.mkdir(exist_ok=True)
+    agent = ("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0" if width >= 700
+             else "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Mobile/15E148")
+    web.client.headers["user-agent"] = agent
     playwright, executable = local_chromium
-    with playwright.sync_playwright() as runtime:
+    with web.client, playwright.sync_playwright() as runtime:
         browser = runtime.chromium.launch(executable_path=executable, headless=True, args=["--disable-gpu"])
         try:
-            page = browser.new_page(viewport={"width": width, "height": 844},
-                                    user_agent=("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0" if desktop
-                                                else "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Mobile/15E148"))
+            page = browser.new_page(viewport={"width": width, "height": 844}, user_agent=agent)
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            web.client.headers["user-agent"] = page.evaluate("navigator.userAgent")   # iPhone — без QR у «Установить»
             page.route("https://apps.example/**", _route_to(web.client))
-            for theme in ("light", "dark"):
-                web.client.get(f"/theme?set={theme}")
-                for path in ("/?os=apple", "/blocked", "/android", "/android/add", "/settings", "/help"):
-                    page.goto("https://apps.example" + path)
-                    if path == "/android/add":
-                        page.get_by_role("navigation", name="Способ добавления").get_by_role("link", name="Файл").click()
-                        page.locator('#add-file input[type="file"]').set_input_files(apk)
-                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (path, theme)
-                    for element in page.locator(NEW_TEXT).all():
-                        if element.is_visible():
-                            ratio = element.evaluate(CONTRAST)
-                            assert ratio >= 4.5, (path, theme, element.inner_text()[:40], ratio)
-                    name = path.strip("/").replace("/", "-").replace("?os=", "") or "catalog"
-                    page.screenshot(path=str(shots / f"pages-{name}-{width}-{theme}.png"), full_page=True)
-
-            # Apple: подсказка новичку закрывается и не возвращается; «?» — диалог установки
-            page.goto("https://apps.example/?os=apple")
-            tip = page.get_by_role("complementary", name="Как ставить с полки")
-            assert tip.is_visible()
-            tip.get_by_role("button", name="Скрыть подсказку «Как ставить с полки»").click()
-            page.reload()
-            assert tip.is_hidden()
-            page.get_by_role("button", name="Как установить").first.click()
-            dialog = page.get_by_role("dialog", name="Как установить на iPhone")
-            assert dialog.is_visible() and "Сгрузить приложение" in dialog.inner_text()
-            assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth")
-            page.keyboard.press("Escape")
-            assert dialog.is_hidden()
-            page.get_by_label("Действия с Test App", exact=True).click()
-            assert page.locator(".more[open]").get_by_role("button", name="Скопировать ссылку").is_visible()
-            danger = page.locator(".more[open]").get_by_role("link", name="Снять с публикации")
-            assert danger.evaluate(CONTRAST) >= 4.5   # тёмная тема: красный на подложке меню
-            page.keyboard.press("Escape")
-            if desktop:
-                page.get_by_role("button", name="Показать QR-код для Test App", exact=True).click()
-                assert page.get_by_alt_text("QR-код установки Test App на iPhone").is_visible()
-
-            # «Добавить»: раздел запомнен, выбранный файл назван; галочка APKPure — только для его адреса
-            page.goto("https://apps.example/android/add")
-            assert page.locator("#add-file").is_visible() and page.locator("#add-search").is_hidden()
-            page.locator('#add-file input[type="file"]').set_input_files(apk)
-            assert page.locator("[data-file-name]").inner_text().startswith("picked.apk · ")
-            page.get_by_role("navigation", name="Способ добавления").get_by_role("link", name="Ссылка").click()
-            risk = page.get_by_text("Понимаю риск APKPure", exact=False)
-            assert risk.is_hidden()
-            page.get_by_label("Ссылка на приложение или APK", exact=False).fill("https://apkpure.com/k-9-mail/com.fsck.k9")
-            assert risk.is_visible()
-
-            # «Удалённые»: по умолчанию — что есть в аккаунте; остальное — фильтром
-            page.goto("https://apps.example/blocked")
-            rows = page.locator(".card.list .row")
-            assert rows.count() == 1 and "Test App" in rows.first.inner_text()
-            text, room = page.locator('input[name="ref"]').evaluate(PLACEHOLDER_FIT)
-            assert text <= room, (text, room)   # пример ссылки — подсказкой под полем
-            page.get_by_role("link", name="Нет в аккаунте · 1").click()
-            assert "ВТБ Онлайн" in rows.first.inner_text() and rows.count() == 1
+            yield page
             assert not errors
         finally:
             browser.close()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_help_pages_contrast_and_width(help_page, web, theme, tmp_path):
+    page = help_page
+    width = page.viewport_size["width"]
+    shots = Path(__file__).resolve().parents[1] / ".work"
+    shots.mkdir(exist_ok=True)
+    web.client.get(f"/theme?set={theme}")
+    for path in ("/?os=apple", "/blocked", "/android", "/android/add", "/settings", "/help"):
+        page.goto("https://apps.example" + path)
+        if path == "/android/add":
+            page.get_by_role("navigation", name="Способ добавления").get_by_role("link", name="Файл").click()
+            page.locator('#add-file input[type="file"]').set_input_files(make_apk(tmp_path / "picked.apk"))
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (path, theme)
+        contrasts = page.locator(f":is({NEW_TEXT}):visible").evaluate_all(TEXT_CONTRASTS)
+        assert contrasts, (path, theme)
+        for ratio, text in contrasts:
+            assert ratio >= 4.5, (path, theme, text, ratio)
+        name = path.strip("/").replace("/", "-").replace("?os=", "") or "catalog"
+        page.screenshot(path=str(shots / f"pages-{name}-{width}-{theme}.png"), full_page=True)
+
+
+def test_help_tip_segments_and_removed_filter(help_page, web, tmp_path):
+    page = help_page
+    web.client.get("/theme?set=dark")
+    page.goto("https://apps.example/android/add")
+    page.get_by_role("navigation", name="Способ добавления").get_by_role("link", name="Файл").click()
+
+    # Apple: подсказка новичку закрывается и не возвращается; «?» — диалог установки
+    page.goto("https://apps.example/?os=apple")
+    tip = page.get_by_role("complementary", name="Как ставить с полки")
+    assert tip.is_visible()
+    tip.get_by_role("button", name="Скрыть подсказку «Как ставить с полки»").click()
+    page.reload()
+    assert tip.is_hidden()
+    page.get_by_role("button", name="Как установить").first.click()
+    dialog = page.get_by_role("dialog", name="Как установить на iPhone")
+    assert dialog.is_visible() and "Сгрузить приложение" in dialog.inner_text()
+    assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth")
+    page.keyboard.press("Escape")
+    assert dialog.is_hidden()
+    page.get_by_label("Действия с Test App", exact=True).click()
+    assert page.locator(".more[open]").get_by_role("button", name="Скопировать ссылку").is_visible()
+    danger = page.locator(".more[open]").get_by_role("link", name="Снять с публикации")
+    assert danger.evaluate(CONTRAST) >= 4.5   # тёмная тема: красный на подложке меню
+    page.keyboard.press("Escape")
+    if page.viewport_size["width"] >= 700:
+        page.get_by_role("button", name="Показать QR-код для Test App", exact=True).click()
+        assert page.get_by_alt_text("QR-код установки Test App на iPhone").is_visible()
+
+    # «Добавить»: раздел запомнен, выбранный файл назван; галочка APKPure — только для его адреса
+    page.goto("https://apps.example/android/add")
+    assert page.locator("#add-file").is_visible() and page.locator("#add-search").is_hidden()
+    page.locator('#add-file input[type="file"]').set_input_files(make_apk(tmp_path / "picked.apk"))
+    assert page.locator("[data-file-name]").inner_text().startswith("picked.apk · ")
+    page.get_by_role("navigation", name="Способ добавления").get_by_role("link", name="Ссылка").click()
+    risk = page.get_by_text("Понимаю риск APKPure", exact=False)
+    assert risk.is_hidden()
+    page.get_by_label("Ссылка на приложение или APK", exact=False).fill("https://apkpure.com/k-9-mail/com.fsck.k9")
+    assert risk.is_visible()
+
+    # «Удалённые»: по умолчанию — что есть в аккаунте; остальное — фильтром
+    page.goto("https://apps.example/blocked")
+    rows = page.locator(".card.list .row")
+    assert rows.count() == 1 and "Test App" in rows.first.inner_text()
+    text, room = page.locator('input[name="ref"]').evaluate(PLACEHOLDER_FIT)
+    assert text <= room, (text, room)   # пример ссылки — подсказкой под полем
+    page.get_by_role("link", name="Нет в аккаунте · 1").click()
+    assert "ВТБ Онлайн" in rows.first.inner_text() and rows.count() == 1
 
 
 # наименьший контраст видимого текста внутри элемента: цвет текста и фон всех предков, с прозрачностью
