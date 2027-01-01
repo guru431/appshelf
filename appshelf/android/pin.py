@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from .._native import core
 from .. import notify, store
 from ..store import tx
 
@@ -42,6 +43,8 @@ class Attempt:
 
 
 def valid_pin(pin: str) -> bool:
+    if core is not None:
+        return core.valid_pin(pin)
     return PIN_RE.fullmatch(pin) is not None
 
 
@@ -71,6 +74,10 @@ def setting(c, pin: str, now: str):
     salt = secrets.token_hex(16)
     digest = _hash(pin, salt)
     with tx(c):
+        if core is not None:
+            core.pin_setting(c, store, salt, digest, now, MAIL_KEY)
+            yield
+            return
         store.set_state(c, SALT_KEY, salt)
         store.set_state(c, HASH_KEY, digest)
         store.set_state(c, EPOCH_KEY, str(epoch(c) + 1))
@@ -83,6 +90,8 @@ def setting(c, pin: str, now: str):
 def client_key(forwarded: str | None, peer: str | None) -> str:
     """Ключ счётчика: последний элемент X-Forwarded-For — его дописывает Apache, всё левее прислал клиент; заголовка
     нет — адрес соединения. IPv6 — его /64 (у одного клиента их миллиарды), IPv4 внутри IPv6 — как IPv4."""
+    if core is not None:
+        return core.client_key(forwarded, peer)
     raw = (forwarded or "").split(",")[-1].strip() or peer or "local"
     try:
         a = ipaddress.ip_address(raw.split("%")[0])
@@ -120,6 +129,9 @@ def try_pin(c, key: str, pin: str, now: str) -> Attempt:
     истекли, — прочь: иначе таблица копилась бы годами."""
     t = datetime.fromisoformat(now)
     with tx(c):
+        if core is not None:
+            return Attempt(*core.pin_attempt(c, key, pin, t, (IP_LIMIT, timedelta(seconds=IP_WINDOW)),
+                                             (ALL_LIMIT, timedelta(seconds=ALL_WINDOW)), _hash))
         c.execute("DELETE FROM pin_attempts WHERE key != ? AND blocked_until <= ? AND first_at <= ?",
                   (ALL, t.isoformat(), (t - timedelta(seconds=IP_WINDOW)).isoformat()))
         rows = {r["key"]: r for r in c.execute("SELECT * FROM pin_attempts WHERE key IN (?, ?)", (ALL, key))}
@@ -170,10 +182,14 @@ def _sign(key: bytes, epoch_: int, expires: int) -> str:
 def guest_cookie(key: bytes, epoch_: int, now: str) -> str:
     """<эпоха>:<истекает, unix>:<HMAC>: подделать или продлить без cookie-key нельзя, смена PIN гасит все."""
     expires = int(datetime.fromisoformat(now).timestamp()) + GUEST_DAYS * 86400
+    if core is not None:
+        return core.guest_cookie(key, epoch_, expires)
     return f"{epoch_}:{expires}:{_sign(key, epoch_, expires)}"
 
 
 def guest_ok(key: bytes, value: str, epoch_: int, now: str) -> bool:
+    if core is not None:
+        return core.guest_ok(key, value or "", epoch_, datetime.fromisoformat(now).timestamp())
     m = COOKIE_RE.fullmatch(value or "")
     if m is None:
         return False

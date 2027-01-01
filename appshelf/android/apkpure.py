@@ -9,6 +9,7 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+from .._native import core
 from . import pb
 from .net import FetchError, Http, SourceError
 
@@ -41,6 +42,14 @@ def info(http: Http, package: str) -> PureApp:
     status, _, body = http.request("GET", info_url(package), headers=HEADERS)
     if status != 200:
         raise FetchError(f"api.pureapk.com ответил {status}")
+    if core is not None:
+        try:
+            fields = core.src_pure(body, package)
+        except ValueError:
+            raise SourceError(UNKNOWN) from None
+        if fields is None:
+            raise SourceError("нет в APKPure")
+        return PureApp(package, *fields)
     try:
         for entry in pb.path(body, 1, 7, 2):
             app = pb.decode(pb.path(entry, 3, 2)[0])
@@ -73,6 +82,8 @@ def download(http: Http, app: PureApp, dest: Path) -> None:
 
 
 def _sha1(path: Path) -> str:
+    if core is not None:
+        return core.file_digest(path, True)
     h = hashlib.sha1()
     with open(path, "rb") as f:
         while chunk := f.read(1 << 20):

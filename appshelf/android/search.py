@@ -9,6 +9,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 
+from .._native import core
 from ..apk import PACKAGE_RE
 from . import apkpure, appgallery, discovery, fdroid_index, forge, fourpda, github, links, play, rustore
 from .net import FetchError, SourceError, StatusError
@@ -93,6 +94,11 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None, onl
             candidates.setdefault(option.package, option.name)
 
     def snapshot():
+        if core is not None:
+            order = core.src_order(options, query.casefold(), exact, list(NAMES))
+            rows = tuple(options.values())
+            return Results(tuple(rows[i] for i in order), tuple(errors.values()))
+
         def rank(option):
             name, term = option.name.casefold(), query.casefold()
             return (0 if option.package == exact and exact or name == term else 1 if name.startswith(term)
@@ -123,7 +129,9 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None, onl
                 yield Update("status", source, "done", "не найдено")
             else:
                 message = str(exc)
-                if "TimeoutError" in message or "timed out" in message:
+                if core is not None:
+                    message = core.src_search_error(message, DOMAINS[source])
+                elif "TimeoutError" in message or "timed out" in message:
                     match = re.search(r"\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b", message)
                     host = match.group() if match else DOMAINS[source]
                     message = f"{host}: источник не ответил вовремя — повторите поиск позже"
@@ -216,8 +224,11 @@ def events(src, query: str, *, accounts=(), split_packages=(), user_id=None, onl
             candidates.setdefault(package, name)
         yield Update("results", result=snapshot())
 
-    packages = sorted(candidates, key=lambda p: (p != exact, candidates[p].casefold() != query.casefold(),
-                                                p not in public_play, len(candidates[p])))[:MAX_PACKAGES]
+    if core is not None:
+        packages = core.src_packages(candidates, public_play, exact, query.casefold(), MAX_PACKAGES)
+    else:
+        packages = sorted(candidates, key=lambda p: (p != exact, candidates[p].casefold() != query.casefold(),
+                                                    p not in public_play, len(candidates[p])))[:MAX_PACKAGES]
     for position, package in enumerate(packages, 1):
         counter = f"{position}/{len(packages)} · {package}"
         for source, check in (("appgallery", lambda: appgallery.info(src.http, src.appgallery_host, package)),

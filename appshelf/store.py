@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ._native import core
+
 SCHEMA_VERSION = 14
 # Откат — выложить прежний коммит: базу новее себя код берёт, только если её переход записал в state
 # schema_readable_by самую старую годную ей версию кода, иначе MigrationError. Правило для переходов с версии 4:
@@ -250,19 +252,22 @@ def connect(path: Path, owner_email: str = "") -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(path, timeout=30, isolation_level=None)  # транзакции — явно, через tx()
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA busy_timeout=30000")
-    version = _version(c)
-    if version > SCHEMA_VERSION and _readable_by(c, version) > SCHEMA_VERSION:  # откат через переход схемы
-        c.close()
-        raise MigrationError(f"база — схемы версии {version}, а этот appshelf знает только {SCHEMA_VERSION}: "
-                             "выложите версию, создавшую базу, или новее")
-    if version < SCHEMA_VERSION:
-        try:
+    try:
+        if core is not None:
+            upgrade = core.db_prepare(c, SCHEMA_VERSION, READABLE_BY_KEY)
+        else:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA busy_timeout=30000")
+            version = _version(c)
+            if version > SCHEMA_VERSION and _readable_by(c, version) > SCHEMA_VERSION:  # откат через переход схемы
+                raise MigrationError(f"база — схемы версии {version}, а этот appshelf знает только {SCHEMA_VERSION}: "
+                                     "выложите версию, создавшую базу, или новее")
+            upgrade = version < SCHEMA_VERSION
+        if upgrade:
             _upgrade(c, owner_email)
-        except BaseException:
-            c.close()
-            raise
+    except BaseException:
+        c.close()
+        raise
     return c
 
 
@@ -284,6 +289,8 @@ def _create(c) -> None:
 def _upgrade(c, owner_email: str) -> None:
     """Одной транзакцией: второй процесс ждёт и, проверив версию внутри, видит готовую схему."""
     with tx(c):
+        if core is not None:
+            return core.db_upgrade(c, owner_email, lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
         version = _version(c)
         if version >= SCHEMA_VERSION:
             return
@@ -383,11 +390,15 @@ def tx(c):
 # --- общее состояние (ночная проверка, письмо о месте) -----------------------
 
 def get_state(c, key: str, default: str = "") -> str:
+    if core is not None:
+        return core.db_get_state(c, key, default)
     row = c.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
 
 
 def set_state(c, key: str, value: str) -> None:
+    if core is not None:
+        return core.db_set_state(c, key, value)
     c.execute("INSERT INTO state (key, value) VALUES (?, ?) "
               "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
@@ -395,6 +406,8 @@ def set_state(c, key: str, value: str) -> None:
 def claim_state(c, key: str, value: str) -> bool:
     """Поставить метку, если её нет. True — поставили мы: «одно письмо на эпизод» из двух процессов."""
     with tx(c):
+        if core is not None:
+            return core.db_claim_state(c, key, value)
         if get_state(c, key):
             return False
         set_state(c, key, value)
@@ -407,8 +420,10 @@ def upsert_purchases(c, aid: int, items: list[dict], now: str) -> int:
     """Ответ DAAP: строки — source 'daap', и прежние по ссылке или из справочника тоже, прежняя отметка «нет лицензии»
     снимается; время успешной загрузки — в accounts.history_at, и для пустого ответа. Apple ID удалили, пока шёл
     запрос (замок ipatool уже отпущен), — AccountGone."""
-    n = 0
     with tx(c):
+        if core is not None:
+            return core.db_upsert_purchases(c, aid, items, now)
+        n = 0
         _require_account(c, aid)
         c.execute("UPDATE accounts SET history_at=? WHERE id=?", (now, aid))
         for it in items:
@@ -430,17 +445,23 @@ def upsert_purchases(c, aid: int, items: list[dict], now: str) -> int:
 
 
 def list_purchases(c, aid: int) -> list[sqlite3.Row]:
+    if core is not None:
+        return core.db_list_purchases(c, aid)
     return c.execute("""SELECT p.*, a.app_id IS NOT NULL AS published FROM purchases p
                         LEFT JOIN apps a ON a.account_id = p.account_id AND a.app_id = p.app_id
                         WHERE p.account_id = ? ORDER BY p.purchase_date DESC, p.name""", (aid,)).fetchall()
 
 
 def has_purchase(c, aid: int, app_id: int) -> bool:
+    if core is not None:
+        return core.db_has_purchase(c, aid, app_id)
     return c.execute("SELECT 1 FROM purchases WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone() is not None
 
 
 def history_refreshed_at(c, aid: int) -> str:
     """Время последней успешной загрузки истории (в том числе пустой); '' — ещё не загружалась."""
+    if core is not None:
+        return core.db_history_refreshed_at(c, aid)
     row = c.execute("SELECT history_at FROM accounts WHERE id=?", (aid,)).fetchone()
     return row["history_at"] if row is not None else ""
 
@@ -460,6 +481,8 @@ def _enqueue(c, aid: int, kind: str, app_id, now: str) -> int:
 def publish(c, aid: int, app_id: int, now: str) -> bool:
     """Строка apps (queued) и задание publish. False — уже в каталоге или нет в истории этого Apple ID."""
     with tx(c):
+        if core is not None:
+            return core.db_publish(c, aid, app_id, now)
         p = c.execute("SELECT name, bundle_id FROM purchases WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone()
         if p is None:
             return False
@@ -481,16 +504,22 @@ def add_manual(c, aid: int, app_id: int, now: str) -> bool:
 
 
 def has_app(c, aid: int, app_id: int) -> bool:
+    if core is not None:
+        return core.db_has_app(c, aid, app_id)
     return c.execute("SELECT 1 FROM apps WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone() is not None
 
 
 def no_license_ids(c, aid: int) -> set[int]:
     """Приложения справочника, на которые у Apple ID нет лицензии (проверены раньше)."""
+    if core is not None:
+        return core.db_no_license_ids(c, aid)
     return {r["app_id"] for r in c.execute("SELECT app_id FROM removed_checks WHERE account_id=?", (aid,))}
 
 
 def mark_no_license(c, aid: int, app_id: int, now: str) -> bool:
     """Одной инструкцией с проверкой Apple ID: удалённому строку не вставляем — AccountGone."""
+    if core is not None:
+        return core.db_mark_no_license(c, aid, app_id, now)
     cur = c.execute("INSERT INTO removed_checks (account_id, app_id, checked_at) SELECT ?, ?, ? "
                     "WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?) "
                     "AND NOT EXISTS (SELECT 1 FROM purchases WHERE account_id=? AND app_id=? AND source='daap') "
@@ -506,12 +535,16 @@ def mark_no_license(c, aid: int, app_id: int, now: str) -> bool:
 def removed_retry_allowed(c, aid: int, app_id: int, session_at: str, now: str) -> bool:
     """Неопределённый отказ Apple: одна попытка на свежий вход, не более двух до недельного карантина.
     Карантин не означает отсутствие лицензии и не мешает проверять остальные приложения."""
+    if core is not None:
+        return core.db_removed_retry_allowed(c, aid, app_id, session_at, now)
     row = c.execute("SELECT * FROM removed_retries WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone()
     return row is None or now >= row["retry_at"] or (session_at != row["session_at"] and row["attempts"] < 2)
 
 
 def removed_retry_status(c, aid: int) -> dict[int, str]:
     """Причины временно непроверенных лицензий для справочника; это не отметка «нет в аккаунте»."""
+    if core is not None:
+        return core.db_removed_retry_status(c, aid)
     return {r["app_id"]: ("Apple не подтвердил лицензию — повторим после нового входа или " + r["retry_at"][:10]
                           if r["attempts"] < 2 else
                           "Проверка временно отложена после двух отказов Apple — повторим " + r["retry_at"][:10])
@@ -521,6 +554,8 @@ def removed_retry_status(c, aid: int) -> dict[int, str]:
 def mark_removed_retry(c, aid: int, app_id: int, session_at: str, now: str) -> None:
     retry_at = (datetime.fromisoformat(now) + timedelta(days=7)).isoformat(timespec="seconds")
     with tx(c):
+        if core is not None:
+            return core.db_mark_removed_retry(c, aid, app_id, session_at, now, retry_at)
         _require_account(c, aid)
         if c.execute("SELECT 1 FROM purchases WHERE account_id=? AND app_id=? AND source='daap'",
                      (aid, app_id)).fetchone():
@@ -533,11 +568,15 @@ def mark_removed_retry(c, aid: int, app_id: int, session_at: str, now: str) -> N
 
 
 def clear_removed_retry(c, aid: int, app_id: int) -> None:
+    if core is not None:
+        return core.db_clear_removed_retry(c, aid, app_id)
     c.execute("DELETE FROM removed_retries WHERE account_id=? AND app_id=?", (aid, app_id))
 
 
 def set_purchase_version(c, aid: int, app_id: int, version: str, now: str) -> None:
     """Версия строки не из DAAP — последняя доступная, с временем проверки."""
+    if core is not None:
+        return core.db_set_purchase_version(c, aid, app_id, version, now, False)
     c.execute("UPDATE purchases SET version=?, version_at=? WHERE account_id=? AND app_id=? AND source!='daap'",
               (version, now, aid, app_id))
 
@@ -546,14 +585,19 @@ def set_downloaded(c, aid: int, app_id: int, version: str, now: str) -> None:
     """Apple отдал IPA: лицензия подтверждена (manual → license, прежняя отметка «нет лицензии» — прочь), версия из
     него — в строку «Покупок» не из DAAP (свои строки DAAP обновляет сам)."""
     with tx(c):
-        c.execute("UPDATE purchases SET version=?, version_at=?, source='license' "
-                  "WHERE account_id=? AND app_id=? AND source != 'daap'", (version, now, aid, app_id))
+        if core is not None:
+            core.db_set_purchase_version(c, aid, app_id, version, now, True)
+        else:
+            c.execute("UPDATE purchases SET version=?, version_at=?, source='license' "
+                      "WHERE account_id=? AND app_id=? AND source != 'daap'", (version, now, aid, app_id))
         clear_no_license(c, aid, app_id)
 
 
 def confirm_license(c, aid: int, app_id: int, now: str) -> None:
     """Добавленное по ссылке подтвердила проверка справочника: Apple отдаёт его версии этому Apple ID."""
     with tx(c):
+        if core is not None:
+            return core.db_confirm_license(c, aid, app_id, now)
         c.execute("UPDATE purchases SET source='license' WHERE account_id=? AND app_id=? AND source='manual'",
                   (aid, app_id))
         _licensed(c, aid, app_id, now)
@@ -568,6 +612,8 @@ def _licensed(c, aid: int, app_id: int, now: str) -> None:
 
 
 def clear_no_license(c, aid: int, app_id: int) -> None:
+    if core is not None:
+        return core.db_clear_no_license(c, aid, app_id, clear_removed_retry)
     c.execute("DELETE FROM removed_checks WHERE account_id=? AND app_id=?", (aid, app_id))
     clear_removed_retry(c, aid, app_id)
 
@@ -576,6 +622,8 @@ def add_known(c, aid: int, app_id: int, name: str, source: str) -> None:
     """Строка «Покупок» для приложения, которого нет в DAAP (удалено из App Store): bundle id пуст. source —
     'license' (лицензию нашла проверка справочника) или 'manual' (добавлено по ссылке); прежнюю строку и её source
     не трогаем. Удалённому Apple ID строку не вставляем — AccountGone."""
+    if core is not None:
+        return core.db_add_known(c, aid, app_id, name, source)
     cur = c.execute("INSERT OR IGNORE INTO purchases (account_id, app_id, name, refreshed_at, source) "
                     "SELECT ?, ?, ?, '', ? WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?)",
                     (aid, app_id, name, source, aid))
@@ -585,17 +633,23 @@ def add_known(c, aid: int, app_id: int, name: str, source: str) -> None:
 
 def unconfirmed(c, aid: int, app_id: int) -> bool:
     """Строка «Покупок» добавлена по ссылке, и лицензию Apple не подтвердил (ни скачивание, ни справочник)."""
+    if core is not None:
+        return core.db_unconfirmed(c, aid, app_id)
     return c.execute("SELECT 1 FROM purchases WHERE account_id=? AND app_id=? AND source='manual'",
                      (aid, app_id)).fetchone() is not None
 
 
 def drop_purchase(c, aid: int, app_id: int) -> None:
+    if core is not None:
+        return core.db_drop_purchase(c, aid, app_id)
     c.execute("DELETE FROM purchases WHERE account_id=? AND app_id=?", (aid, app_id))
 
 
 def fill_names(c, aid: int, app_id: int, name: str, bundle_id: str) -> None:
     """Имя и bundle id из IPA — для строк, добавленных по ссылке (bundle id пуст)."""
     with tx(c):
+        if core is not None:
+            return core.db_fill_names(c, aid, app_id, name, bundle_id)
         for table in ("apps", "purchases"):
             c.execute(f"UPDATE {table} SET name=?, bundle_id=? WHERE account_id=? AND app_id=? AND bundle_id=''",
                       (name, bundle_id, aid, app_id))
@@ -604,6 +658,8 @@ def fill_names(c, aid: int, app_id: int, name: str, bundle_id: str) -> None:
 def retry(c, aid: int, app_id: int, now: str) -> bool:
     """«Повторить» — после ошибки и после «нет в покупках» (купили позже, а историю ещё не обновляли)."""
     with tx(c):
+        if core is not None:
+            return core.db_retry(c, aid, app_id, now)
         if c.execute("SELECT 1 FROM apps WHERE account_id=? AND app_id=? AND status IN ('error', 'nolicense')",
                      (aid, app_id)).fetchone() is None:
             return False
@@ -617,6 +673,8 @@ def check_update(c, aid: int, app_id: int, now: str) -> bool:
     """«Проверить обновление» приложения с рабочей current: задание publish, если такого нет в очереди или в работе,
     приложение — queued. False — нет рабочей версии или приложение уже в очереди или скачивается."""
     with tx(c):
+        if core is not None:
+            return core.db_check_update(c, aid, app_id, now)
         return _check_update(c, aid, app_id, now)
 
 
@@ -624,6 +682,8 @@ def check_updates(c, aid: int, now: str) -> int:
     """«Проверить обновления всех»: check_update каждого приложения полки одной транзакцией; повторное нажатие
     заданий не плодит (_active). Число поставленных."""
     with tx(c):
+        if core is not None:
+            return core.db_check_updates(c, aid, now)
         ids = [r["app_id"] for r in c.execute("SELECT app_id FROM apps WHERE account_id=?", (aid,))]
         return sum(_check_update(c, aid, app_id, now) for app_id in ids)
 
@@ -640,13 +700,27 @@ def _check_update(c, aid: int, app_id: int, now: str) -> bool:
 
 
 def app_removal(c, aid: int, app_id: int):
+    if core is not None:
+        return core.db_app_removal(c, aid, app_id, False)
     app = c.execute("SELECT * FROM apps WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone()
     rows = c.execute("SELECT * FROM versions WHERE account_id=? AND app_id=? ORDER BY id", (aid, app_id)).fetchall()
     return app, rows
 
 
+def _change_versions(c, root, remove, change, *args) -> bool:
+    """Rust проверяет снимок и меняет строки. Каталоги можно трогать только после COMMIT."""
+    with tx(c):
+        dirs = change(c, *args)
+    if dirs is None:
+        return False
+    remove(root, dirs)
+    return True
+
+
 def unpublish(c, aid: int, root: Path, app_id: int, snapshot: str | None = None) -> bool:
     """Каталоги версий и строка apps; история покупок остаётся (spec 2026-10-05 §7.3)."""
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_remove_app, aid, app_id, False, snapshot)
     with tx(c):
         app, versions = app_removal(c, aid, app_id)
         if app is None or snapshot is not None and snapshot != removal_snapshot(aid, app_id, app, versions):
@@ -661,6 +735,8 @@ def unpublish(c, aid: int, root: Path, app_id: int, snapshot: str | None = None)
 
 
 def list_apps(c, aid: int) -> list[AppView]:
+    if core is not None:
+        return core.db_list_apps(c, aid, AppView)
     out = []
     for a in c.execute("SELECT * FROM apps WHERE account_id=?", (aid,)).fetchall():
         vs = {r["role"]: r for r in c.execute("SELECT * FROM versions WHERE account_id=? AND app_id=?",
@@ -674,6 +750,8 @@ def list_apps(c, aid: int) -> list[AppView]:
 def updated_ids(c, aid: int) -> set[int]:
     """Приложения, чья current — не первая версия с публикации: до её записи успешно завершилось задание скачивания
     (publish или ночное update) этой публикации. По previous нельзя — её удаляют вручную («Удалить <версию>»)."""
+    if core is not None:
+        return core.db_updated_ids(c, aid)
     return {r["app_id"] for r in c.execute(
         """SELECT v.app_id FROM versions v JOIN apps a ON a.account_id = v.account_id AND a.app_id = v.app_id
            WHERE v.account_id = ? AND v.role = 'current' AND EXISTS (
@@ -683,11 +761,15 @@ def updated_ids(c, aid: int) -> set[int]:
 
 
 def apps_to_check(c, aid: int) -> list[sqlite3.Row]:
+    if core is not None:
+        return core.db_apps_to_check(c, aid)
     return c.execute("SELECT * FROM apps WHERE account_id=? AND status IN ('ok', 'error') ORDER BY app_id",
                      (aid,)).fetchall()
 
 
 def set_app_status(c, aid: int, app_id: int, status: str, error: str = "") -> None:
+    if core is not None:
+        return core.db_set_app_status(c, aid, app_id, status, error)
     c.execute("UPDATE apps SET status=?, last_error=? WHERE account_id=? AND app_id=?",
               (status, error[:500], aid, app_id))
 
@@ -695,6 +777,8 @@ def set_app_status(c, aid: int, app_id: int, status: str, error: str = "") -> No
 def set_checked(c, aid: int, app_id: int, now: str, result: str) -> None:
     """Итог проверки обновления: same — новее нет, updated — скачана новая версия, error — не удалось (текст — в
     last_error, current остаётся)."""
+    if core is not None:
+        return core.db_set_checked(c, aid, app_id, now, result)
     c.execute("UPDATE apps SET checked_at=?, check_result=? WHERE account_id=? AND app_id=?",
               (now, result, aid, app_id))
 
@@ -702,17 +786,26 @@ def set_checked(c, aid: int, app_id: int, now: str, result: str) -> None:
 # --- версии ------------------------------------------------------------------
 
 def current_version(c, aid: int, app_id: int):
+    if core is not None:
+        return core.db_current_version(c, aid, app_id)
     return c.execute("SELECT * FROM versions WHERE account_id=? AND app_id=? AND role='current'",
                      (aid, app_id)).fetchone()
 
 
 def dir_in_use(c, aid: int, name: str) -> bool:
+    if core is not None:
+        return core.db_dir_in_use(c, aid, name)
     return c.execute("SELECT 1 FROM versions WHERE account_id=? AND dir=?", (aid, name)).fetchone() is not None
 
 
 def add_version(c, aid: int, root: Path, app_id: int, v: NewVersion, now: str) -> None:
     """Новая версия — current, прежняя current — previous, прежняя previous — с диска (spec 2026-10-05 §7.4),
     а закреплённая — в kept, каталог остаётся."""
+    if core is not None:
+        with tx(c):
+            old = core.db_add_ipa(c, aid, app_id, v, now)
+        remove_dirs(root, old)
+        return
     with tx(c):
         if not has_app(c, aid, app_id):
             raise AppGone(app_id)
@@ -731,11 +824,18 @@ def add_version(c, aid: int, root: Path, app_id: int, v: NewVersion, now: str) -
 
 
 def _version_row(c, aid: int, app_id: int, version_id: int):
+    if core is not None:
+        return core.db_version_row(c, aid, app_id, version_id, False)
     return c.execute("SELECT * FROM versions WHERE id=? AND account_id=? AND app_id=?",
                      (version_id, aid, app_id)).fetchone()
 
 
 def repair_version(c, aid: int, root: Path, app_id: int, previous, v: NewVersion) -> None:
+    if core is not None:
+        with tx(c):
+            core.db_repair_ipa(c, aid, app_id, previous, v)
+        remove_dirs(root, [previous["dir"]])
+        return
     with tx(c):
         result = c.execute("""UPDATE versions SET version=?, build=?, min_ios=?, device_family=?,
                               size=?, dir=?, built=?, sha256=? WHERE id=? AND account_id=? AND app_id=?
@@ -764,6 +864,9 @@ def pin_version(c, aid: int, root: Path, app_id: int, version_id: int, snapshot:
                 *, confirm_drop: bool = False) -> bool:
     """Закрепить версию: переживёт ротацию в роли kept. Не больше одной на приложение — прежнее закрепление снимается
     (прежняя kept — с диска). False — нет такой версии у приложения этой полки."""
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_pin_version, aid, app_id, version_id,
+                                False, False, confirm_drop, snapshot)
     with tx(c):
         row = _version_row(c, aid, app_id, version_id)
         if row is None:
@@ -781,6 +884,9 @@ def pin_version(c, aid: int, root: Path, app_id: int, version_id: int, snapshot:
 def unpin_version(c, aid: int, root: Path, app_id: int, version_id: int, snapshot: str | None = None,
                   *, confirm_drop: bool = False) -> bool:
     """Снять закрепление: kept — строка и каталог, current/previous — только флаг. False — нет такой версии."""
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_pin_version, aid, app_id, version_id,
+                                False, True, confirm_drop, snapshot)
     with tx(c):
         row = _version_row(c, aid, app_id, version_id)
         if row is None:
@@ -796,30 +902,44 @@ def unpin_version(c, aid: int, root: Path, app_id: int, version_id: int, snapsho
 
 def version_snapshot(row) -> str:
     """Подтверждение относится к этому файлу: SQLite может повторно выдать удалённый id."""
+    if core is not None:
+        return core.db_version_snapshot(row)
     return snapshot([row[k] for k in ("id", "dir", "sha256", "downloaded_at", "role", "pinned")])
 
 
 def snapshot(value) -> str:
+    if core is not None:
+        return core.db_snapshot(value)
     return hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
 
 
 def removal_snapshot(owner, app_id, app, versions) -> str:
+    if core is not None:
+        return core.db_removal_snapshot(owner, app_id, app, versions)
     return snapshot([owner, app_id, app["published_at"], [version_snapshot(v) for v in versions]])
 
 
 def pin_snapshot(row, pinned) -> str:
+    if core is not None:
+        return core.db_pin_snapshot(row, pinned)
     return snapshot([version_snapshot(row), sorted(version_snapshot(v) for v in pinned)])
 
 
 def pinned_versions(c, aid: int, app_id: int):
+    if core is not None:
+        return core.db_pinned_versions(c, aid, app_id, False)
     return c.execute("SELECT * FROM versions WHERE account_id=? AND app_id=? AND pinned", (aid, app_id)).fetchall()
 
 
 def pin_drops(row, pinned, *, unpin: bool):
+    if core is not None:
+        return core.db_pin_drops(row, pinned, unpin)
     return [v for v in pinned if v["role"] == "kept" and ((v["id"] == row["id"]) if unpin else not row["pinned"])]
 
 
 def old_version(c, aid: int, app_id: int, version_id: int):
+    if core is not None:
+        return core.db_old_version(c, aid, app_id, version_id, False)
     return c.execute("SELECT v.*, a.name AS app_name FROM versions v JOIN apps a "
                      "ON a.account_id=v.account_id AND a.app_id=v.app_id "
                      "WHERE v.id=? AND v.account_id=? AND v.app_id=? AND v.role IN ('previous', 'kept')",
@@ -828,6 +948,8 @@ def old_version(c, aid: int, app_id: int, version_id: int):
 
 def remove_version(c, aid: int, root: Path, app_id: int, version_id: int, snapshot: str) -> bool:
     """Явное удаление старой версии, включая закреплённую; текущая остаётся на полке."""
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_remove_version, aid, app_id, version_id, False, snapshot)
     with tx(c):
         row = old_version(c, aid, app_id, version_id)
         if row is None or version_snapshot(row) != snapshot:
@@ -863,10 +985,14 @@ def rmtree_logged(path: Path, label: str = "каталог архива") -> Non
 
 
 def shelf_size(c, aid: int) -> int:
+    if core is not None:
+        return core.db_shelf_size(c, aid)
     return c.execute("SELECT COALESCE(SUM(size), 0) AS s FROM versions WHERE account_id=?", (aid,)).fetchone()["s"]
 
 
 def version_space(rows) -> dict:
+    if core is not None:
+        return core.db_version_space(rows)
     report = dict.fromkeys(("current", "previous", "kept", "pending", "pinned", "upload", "rotation"), 0)
     for row in rows:
         role, size = row["role"], row["size"]
@@ -882,6 +1008,8 @@ def version_space(rows) -> dict:
 
 def delete_shelf(c, aid: int) -> None:
     """Строки полки Apple ID. Без транзакции: вызывающий удаляет их вместе со строкой accounts."""
+    if core is not None:
+        return core.db_delete_shelf(c, aid)
     for t in SHELF_TABLES:
         c.execute(f"DELETE FROM {t} WHERE account_id=?", (aid,))
 
@@ -891,6 +1019,8 @@ def delete_shelf(c, aid: int) -> None:
 def enqueue_once(c, aid: int, kind: str, app_id, now: str) -> bool:
     """Задание, если такого же нет в очереди или в работе: двойной клик — одно задание."""
     with tx(c):
+        if core is not None:
+            return core.db_enqueue_once(c, aid, kind, app_id, now)
         _require_account(c, aid)
         if _active(c, aid, kind, app_id):
             return False
@@ -902,6 +1032,8 @@ def take_job(c, kinds=WORKER_KINDS):
     """Задание Apple ID, у которого есть вход. Публикация — раньше фоновых заданий: её ждут у экрана, а проверка
     справочника — минуты; внутри вида — кто раньше нажал."""
     with tx(c):
+        if core is not None:
+            return core.db_take_job(c, kinds)
         marks = ",".join("?" * len(kinds))
         job = c.execute(f"""SELECT * FROM jobs WHERE status='queued' AND kind IN ({marks}) AND {RUNNABLE}
                             ORDER BY CASE kind WHEN 'publish' THEN 0 WHEN 'refresh_history' THEN 1 ELSE 2 END, id
@@ -914,6 +1046,8 @@ def take_job(c, kinds=WORKER_KINDS):
 def start_job(c, aid: int, kind: str, app_id: int, now: str) -> int | None:
     """Задание ночной проверки: сразу running, для истории в таблице jobs. Только пока приложение в каталоге Apple ID:
     строки apps нет и после снятия с публикации, и после удаления Apple ID, — None, задание не вставлено."""
+    if core is not None:
+        return core.db_start_job(c, aid, kind, app_id, now)
     cur = c.execute("INSERT INTO jobs (account_id, kind, app_id, status, created_at) SELECT ?, ?, ?, 'running', ? "
                     "WHERE EXISTS (SELECT 1 FROM apps WHERE account_id=? AND app_id=?)",
                     (aid, kind, app_id, now, aid, app_id))
@@ -922,18 +1056,24 @@ def start_job(c, aid: int, kind: str, app_id: int, now: str) -> int | None:
 
 def finish_job(c, job_id: int, status: str, now: str, error: str = "") -> None:
     """Один атомарный UPDATE. Для совместного изменения задания и приложения вызывающий открывает tx."""
+    if core is not None:
+        return core.db_finish_job(c, job_id, status, now, error, False)
     c.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=?", (status, now, error[:500], job_id))
 
 
 def has_runnable(c, kind: str) -> bool:
     """Есть ли в очереди задание kind, которое обработчик возьмёт (Apple ID с входом). Проверка справочника
     уступает только таким: публикация Apple ID без входа прерывала бы её на каждом шаге."""
+    if core is not None:
+        return core.db_has_runnable(c, kind)
     return c.execute(f"SELECT 1 FROM jobs WHERE status='queued' AND kind=? AND {RUNNABLE} LIMIT 1",
                      (kind,)).fetchone() is not None
 
 
 def queue_waiting_reason(c) -> str:
     """Причина ожидания отдельно от ошибки; обе платформы обслуживает один обработчик."""
+    if core is not None:
+        return core.db_queue_waiting_reason(c)
     running = c.execute("SELECT kind FROM jobs WHERE status='running' ORDER BY id LIMIT 1").fetchone()
     if running is not None and running["kind"] == "check_removed":
         return "Ждёт завершения проверки текущего приложения"
@@ -943,6 +1083,8 @@ def queue_waiting_reason(c) -> str:
 
 
 def waiting_reason(c, aid: int, app_id: int) -> str:
+    if core is not None:
+        return core.db_waiting_reason(c, aid, app_id)
     row = c.execute("SELECT a.session FROM jobs j JOIN accounts a ON a.id=j.account_id "
                     "WHERE j.account_id=? AND j.app_id=? AND j.status='queued' LIMIT 1", (aid, app_id)).fetchone()
     if row is None:
@@ -951,6 +1093,8 @@ def waiting_reason(c, aid: int, app_id: int) -> str:
 
 
 def android_waiting_reason(c, shelf_id: int, package: str) -> str:
+    if core is not None:
+        return core.db_android_waiting_reason(c, shelf_id, package)
     from .android import db as android_db
 
     row = c.execute(f"SELECT {android_db.RUNNABLE} AS runnable FROM android_jobs j "
@@ -962,16 +1106,22 @@ def android_waiting_reason(c, shelf_id: int, package: str) -> str:
 
 
 def requeue_job(c, job_id: int) -> None:
+    if core is not None:
+        return core.db_requeue_job(c, job_id, False)
     c.execute("UPDATE jobs SET status='queued' WHERE id=?", (job_id,))
 
 
 def set_progress(c, job_id: int, progress: dict) -> None:
+    if core is not None:
+        return core.db_set_progress(c, job_id, progress)
     c.execute("UPDATE jobs SET progress=? WHERE id=?", (json.dumps(progress), job_id))
 
 
 def removed_progress(c, aid: int) -> tuple[dict | None, dict | None]:
     """Проверка справочника Apple ID: (ход идущей или ждущей в очереди — None, пока не начата; итог последней
     завершённой — с временем окончания at)."""
+    if core is not None:
+        return core.db_removed_progress(c, aid)
     active = c.execute("SELECT progress FROM jobs WHERE account_id=? AND kind='check_removed' "
                        "AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
     last = c.execute("SELECT progress, finished_at FROM jobs WHERE account_id=? AND kind='check_removed' "
@@ -984,6 +1134,8 @@ def requeue_running(c) -> None:
     """Перезапуск appshelf-web: прерванные задания обработчика — снова в очередь, их приложения — queued.
     Задания ночной проверки (update) не трогаем: она может идти прямо сейчас."""
     with tx(c):
+        if core is not None:
+            return core.db_requeue_running(c, False)
         c.execute("""UPDATE jobs SET status='cancelled', error='Apple ID удалён'
                      WHERE status IN ('queued','running') AND NOT EXISTS
                      (SELECT 1 FROM accounts a WHERE a.id=jobs.account_id)""")
@@ -1004,6 +1156,8 @@ def requeue_running(c) -> None:
 def fail_stale_updates(c, now: str) -> None:
     """Начало ночной проверки: остатки прошлой, упавшей на середине."""
     with tx(c):
+        if core is not None:
+            return core.db_fail_stale_updates(c, now)
         c.execute("UPDATE jobs SET status='error', finished_at=?, error='прервано' "
                   "WHERE status='running' AND kind='update'", (now,))
         stale = c.execute("""SELECT a.account_id, a.app_id, EXISTS (SELECT 1 FROM versions v
@@ -1020,11 +1174,15 @@ def fail_stale_updates(c, now: str) -> None:
 
 
 def has_running(c, kind: str) -> bool:
+    if core is not None:
+        return core.db_has_running(c, kind)
     return c.execute("SELECT 1 FROM jobs WHERE kind=? AND status='running' LIMIT 1", (kind,)).fetchone() is not None
 
 
 def account_running(c, aid: int) -> bool:
     """Идёт ли задание Apple ID (скачивание обработчика или ночной проверки, история, справочник)."""
+    if core is not None:
+        return core.db_account_running(c, aid)
     return c.execute("SELECT 1 FROM jobs WHERE account_id=? AND status='running' LIMIT 1",
                      (aid,)).fetchone() is not None
 
@@ -1032,6 +1190,8 @@ def account_running(c, aid: int) -> bool:
 def refresh_status(c, aid: int) -> tuple[str, str, str]:
     """Для страницы «Покупки» (/history): (что идёт — "refresh_history" | "check_removed" | "", ошибка последнего
     обновления истории, её время)."""
+    if core is not None:
+        return core.db_refresh_status(c, aid)
     active = next((k for k in ("refresh_history", "check_removed") if _active(c, aid, k, None)), "")
     last = c.execute("SELECT status, error, finished_at FROM jobs WHERE account_id=? AND kind='refresh_history' "
                      "AND status IN ('done', 'error') ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
@@ -1042,6 +1202,8 @@ def refresh_status(c, aid: int) -> tuple[str, str, str]:
 
 def has_active_jobs(c, aid: int) -> bool:
     """Есть ли что ждать странице: running — всегда, queued — только когда у Apple ID есть вход."""
+    if core is not None:
+        return core.db_has_active_jobs(c, aid)
     row = c.execute("SELECT session FROM accounts WHERE id=?", (aid,)).fetchone()
     statuses = ("queued", "running") if row is not None and row["session"] == "ok" else ("running",)
     marks = ",".join("?" * len(statuses))

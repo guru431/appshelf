@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from .. import jobs, people, store
-from .accounts import ACCOUNT_BUSY, ARCHIVE_DOWN
+from .._native import core
+from .accounts import ACCOUNT_BUSY, ARCHIVE_DOWN, owner_here
 from .common import CREATED_COOKIE, WebCtx, back, qr_png
 
 SELF = "Себя удалить нельзя"
@@ -19,7 +20,7 @@ CREATED_AGE = 300
 
 def owner_only(request: Request) -> None:
     """Владелец — среди вошедших в этом браузере; активной может быть и чужая полка (spec 2026-10-12 §6)."""
-    if not any(u.role == people.OWNER for u in request.state.users):
+    if not owner_here(request):
         raise HTTPException(403, "только владельцу")
 
 
@@ -29,17 +30,21 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
     def admin_page(request: Request, created_link: str = ""):
         with w.conn() as c:
             invites = people.list_invites(c)
-            sizes = dict(c.execute("SELECT s.user_id, SUM(v.size) FROM android_shelves s "
-                                   "JOIN android_versions v ON v.shelf_id=s.id GROUP BY s.user_id"))
-            persons = [{"user": u, "accounts": [{"a": a, "size": store.shelf_size(c, a.id)}
-                                                for a in people.accounts_of(c, u.id)],
-                        "android_size": sizes.get(u.id, 0), "google": people.google_of(c, u.id)}
-                       for u in people.list_users(c)]
+            if core is not None:
+                persons, public_size = core.db_admin_people(c)
+            else:
+                sizes = dict(c.execute("SELECT s.user_id, SUM(v.size) FROM android_shelves s "
+                                       "JOIN android_versions v ON v.shelf_id=s.id GROUP BY s.user_id"))
+                public_size = sizes.get(None, 0)
+                persons = [{"user": u, "accounts": [{"a": a, "size": store.shelf_size(c, a.id)}
+                                                    for a in people.accounts_of(c, u.id)],
+                            "android_size": sizes.get(u.id, 0), "google": people.google_of(c, u.id)}
+                           for u in people.list_users(c)]
         # QR — в самой странице: с компьютера ссылку открывают камерой телефона, сразу в Safari, а не во встроенном
         # браузере мессенджера; токен не попадает ни в адрес картинки, ни в журнал
         qr =base64.b64encode(qr_png(created_link)).decode() if created_link else ""
         return w.page(request, "admin.html", "admin", invites=invites, persons=persons, created_link=created_link,
-                      created_qr=qr, public_size=sizes.get(None, 0))
+                      created_qr=qr, public_size=public_size)
 
     def confirm(request: Request, uid: int, error: str = "", status_code: int = 200, refused: bool = False):
         """Подтверждение удаления. Приглашение, по которому человек пришёл, бессрочное: не отключи его —
@@ -49,15 +54,18 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
             user = people.get_user(c, uid)
             if user is None:
                 return PlainTextResponse("not found", status_code=404)
-            emails = ", ".join([a.email for a in people.accounts_of(c, uid)] +
-                               [f"Google {g.email}" for g in people.google_of(c, uid)])
             invite = people.invite_of(c, uid)
-        option = None
-        if invite is not None and not invite["disabled_at"]:
-            others = invite["joined"] - 1
-            option = {"name": "disable_invite", "checked": others == 0,
-                      "text": f"Отключить приглашение «{invite['label']}» — по нему можно зарегистрироваться снова"
-                              + (f" (им пришли ещё {others}: для новых участников создайте другое)" if others else "")}
+            if core is not None:
+                emails, option = core.db_admin_review(c, uid, invite)
+            else:
+                emails = ", ".join([a.email for a in people.accounts_of(c, uid)] +
+                                   [f"Google {g.email}" for g in people.google_of(c, uid)])
+                option = None
+                if invite is not None and not invite["disabled_at"]:
+                    others = invite["joined"] - 1
+                    option = {"name": "disable_invite", "checked": others == 0,
+                              "text": f"Отключить приглашение «{invite['label']}» — по нему можно зарегистрироваться снова"
+                                      + (f" (им пришли ещё {others}: для новых участников создайте другое)" if others else "")}
         return w.page(request, "confirm.html", "admin", status_code,
                       question=f"Удалить участника «{user.name}» ({emails})? Полки, история, вход этих аккаунтов "
                                "на сервере, Android-полка и доступ к панели удалятся.",
@@ -71,7 +79,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
 
     def is_me(request: Request, uid: int) -> bool:
         """Себя — значит владельца: сюда пускают только его, а человек активной полки может быть и другим."""
-        return any(u.id == uid and u.role == people.OWNER for u in request.state.users)
+        return owner_here(request, uid)
 
     def created(prefix: str, token: str):
         resp = back("/admin")
@@ -80,10 +88,15 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
 
     @router.get("", response_class=HTMLResponse)
     def admin(request: Request):
-        prefix, _, token = w.cookie(request, CREATED).partition(":")
-        ok = prefix in ("join", "l") and re.fullmatch(r"[\w-]+", token)
-        resp = admin_page(request, f"{w.cfg.public_base}/{prefix}/{token}" if ok else "")
-        if w.cookie(request, CREATED):
+        cookie = w.cookie(request, CREATED)
+        if core is not None:
+            link = core.db_created_link(w.cfg.public_base, cookie)
+        else:
+            prefix, _, token = cookie.partition(":")
+            ok = prefix in ("join", "l") and re.fullmatch(r"[\w-]+", token)
+            link = f"{w.cfg.public_base}/{prefix}/{token}" if ok else ""
+        resp = admin_page(request, link)
+        if cookie:
             w.delete_cookie(resp, CREATED)
         return resp
 

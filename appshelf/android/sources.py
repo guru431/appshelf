@@ -15,6 +15,7 @@ from pathlib import Path
 from PIL import Image
 
 from .. import apk
+from .._native import core
 from . import apkpure, appgallery, fdroid, fdroid_index, forge, fourpda, github, links, rustore
 from .net import FetchError, Http, Meta, SourceError, StatusError
 
@@ -346,18 +347,24 @@ class Sources:
         нет ни одной — отказ. Качается только выбранная: у VLC иначе сначала шли x86_64 и x86 — около 80 МБ."""
         self._wait()
         pkg = fdroid.info(self.http, package)
-        codes = dict.fromkeys(fdroid.candidates(pkg))
+        codes = list(dict.fromkeys(fdroid.candidates(pkg)))
         for force in (False, True):
             app = self.fdroid_catalog.apps(self._wait, force=force).get(package)
+            if core is not None:
+                i = core.src_fd_recommended(codes, app.builds if app else ())
+                if i is not None:
+                    build = app.builds[i]
+                    break
+                continue
             builds = {}
             for build in app.builds if app else ():
                 builds.setdefault(build.code, []).append(build)
             trusted = [b for code in codes for b in builds.get(code, ())]
             if trusted:
+                build = min(trusted, key=lambda b: b.arm_rank)  # при равенстве — раньше в порядке кандидатов
                 break
-        if not trusted:
+        else:
             raise SourceError("сборки APK нет в проверенном каталоге F-Droid")
-        build = min(trusted, key=lambda b: b.arm_rank)  # при равенстве — раньше в порядке кандидатов
         if build.arm_rank == 3:
             raise SourceError("в F-Droid нет сборки для ARM")
         return pkg, app, build

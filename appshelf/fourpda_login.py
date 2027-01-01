@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from threading import Timer
 from urllib.parse import urlsplit
 
+from ._native import core
 from .android import fourpda
 from .android.net import SourceError
 
@@ -121,13 +122,21 @@ class BrowserLogin:
 
     @staticmethod
     def _route(route):
-        u = urlsplit(route.request.url)
-        host = u.hostname or ""
-        allowed = (host == "4pda.to" or host.endswith(".4pda.to") or host == "challenges.cloudflare.com")
-        if u.scheme != "https" or not allowed or u.port not in (None, 443) or route.request.resource_type in ("media", "websocket"):
-            route.abort()
-        else:
+        try:
+            u = urlsplit(route.request.url)
+            host = u.hostname or ""
+            kind = route.request.resource_type
+            if core is not None:
+                allowed = core.src_browser_route(u.scheme, host, u.port, kind)
+            else:
+                allowed = (u.scheme == "https" and u.port in (None, 443) and kind not in ("media", "websocket")
+                           and (host == "4pda.to" or host.endswith(".4pda.to") or host == "challenges.cloudflare.com"))
+        except ValueError:
+            allowed = False
+        if allowed:
             route.continue_()
+        else:
+            route.abort()
 
     def _call(self, uid, token, action, data, deadline):
         self._purge()
@@ -186,11 +195,28 @@ class BrowserLogin:
                         width: v ? v.width : innerWidth, height: v ? v.height : innerHeight,
                         dpr: devicePixelRatio || 1};
             }""")
+            if core is not None:
+                point = core.src_browser_click(x, y, size, visual)
+                if point is None:
+                    raise SourceError("Точка вне окна")
+                page.mouse.click(*point)
+                return
             image_width, image_height = size["width"] * visual["dpr"], size["height"] * visual["dpr"]
             if not 0 <= x < image_width or not 0 <= y < image_height:
                 raise SourceError("Точка вне окна")
             page.mouse.click(visual["left"] + x * visual["width"] / image_width,
                              visual["top"] + y * visual["height"] / image_height)
+        elif core is not None and action in ("text", "key", "scroll"):
+            try:
+                value, delta = core.src_browser_input(action, data)
+            except ValueError as e:
+                raise SourceError(str(e)) from None
+            if action == "text":
+                page.keyboard.insert_text(value)
+            elif action == "key":
+                page.keyboard.press(value)
+            else:
+                page.mouse.wheel(0, delta)
         elif action == "text":
             text = str(data.get("text", ""))
             if len(text) > 256:
@@ -206,8 +232,11 @@ class BrowserLogin:
         elif action == "finish":
             if urlsplit(page.url).hostname != "4pda.to":
                 raise SourceError("Завершите вход на странице 4PDA")
-            cookies = {c["name"]: c["value"] for c in pending.context.cookies(fourpda.BASE)
-                       if c["name"] in fourpda.COOKIE_NAMES}
+            rows = pending.context.cookies(fourpda.BASE)
+            if core is not None:
+                cookies = core.src_forum_cookies(rows, fourpda.COOKIE_NAMES)
+            else:
+                cookies = {c["name"]: c["value"] for c in rows if c["name"] in fourpda.COOKIE_NAMES}
             if not cookies.get("member_id") or not cookies.get("pass_hash"):
                 raise SourceError("Завершите вход в 4PDA — на странице должно появиться ваше имя")
             raw = json.dumps({"cookies": cookies, "user_agent": page.evaluate("navigator.userAgent")}).encode()

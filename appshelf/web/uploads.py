@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from .._native import core
 from .. import apk, people, store
 from ..android.uploads import CHUNK_SIZE, UploadError, Uploads
 from .admin import owner_only
@@ -128,6 +129,15 @@ def register(app, w, scope, shelf_of, ensure):
 
 
 async def limited_body(request, limit):
+    if core is not None:
+        body = core.RequestBody(limit)
+        try:
+            async for chunk in request.stream():
+                if not body.append(chunk):
+                    return None
+        except ClientDisconnect:
+            return b""
+        return body.finish()
     chunks, size = [], 0
     try:
         async for chunk in request.stream():

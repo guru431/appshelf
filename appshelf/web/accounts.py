@@ -11,6 +11,7 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from .. import jobs, people, store, webauth
+from .._native import core
 from ..android import net, play
 from ..config import GB
 from .common import ACCT_COOKIE, WHO_COOKIE, WebCtx, back, relogin_query
@@ -27,12 +28,23 @@ NO_PROXY = "Такого прокси нет в APPSHELF_PROXIES"
 OWNER_PROXY = "Прокси выбирает владелец сервера"
 
 
+def owner_here(request: Request, uid: int | None = None) -> bool:
+    if core is not None:
+        return core.db_owner_here(request.state.users, uid)
+    return any((uid is None or u.id == uid) and u.role == people.OWNER for u in request.state.users)
+
+
 def register_routes(app: FastAPI, w: WebCtx) -> None:
     def own(request: Request, aid: int):
+        if core is not None:
+            return core.db_find_signed(request.state.accounts, aid)
         return next((a for a in request.state.accounts if a.id == aid), None)
 
     def refusal(request: Request, a) -> str:
         """Последний Apple ID владельца: решает человек полки, а не число полок в браузере."""
+        if core is not None:
+            last = core.db_last_owner_apple(request.state.users, request.state.accounts, a.user_id)
+            return LAST_OWNER_ID if last else ""
         person = next(u for u in request.state.users if u.id == a.user_id)
         last = sum(1 for x in request.state.accounts if x.user_id == a.user_id) == 1
         return LAST_OWNER_ID if person.role == people.OWNER and last else ""
@@ -49,6 +61,8 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
                       hidden={"snapshot": snapshot})
 
     def signed_here(request: Request, uid: int):
+        if core is not None:
+            return core.db_find_signed(request.state.users, uid)
         return next((u for u in request.state.users if u.id == uid), None)
 
     def without(request: Request, uid: int, resp):
@@ -65,18 +79,23 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
 
     @app.get("/apple", response_class=HTMLResponse)
     def my_apple_ids(request: Request):
-        users, order = request.state.users, [u.id for u in request.state.users]
+        users = request.state.users
         with w.conn() as c:
-            groups = [{"user": u, "rows": [{"a": a, "size": store.shelf_size(c, a.id),
-                                            "space": store.version_space(c.execute(
-                                                "SELECT role, size, pinned FROM versions WHERE account_id=?", (a.id,))),
-                                            "relogin": relogin_query(a, "/apple")}
-                                           for a in request.state.accounts if a.user_id == u.id],
-                       "google": people.google_of(c, u.id)}
-                      for u in users]
-            pairs = [people.link_roles(c, a.id, b.id, order) for i, a in enumerate(users) for b in users[i + 1:]]
-            labels = {u.id: label(c, u) for u in users} if any(pairs) else {}
-        links = [{"keep": k, "gone": g, "keep_label": labels[k], "gone_label": labels[g]} for k, g in filter(None, pairs)]
+            if core is not None:
+                groups, links = core.db_account_groups(c, users, request.state.accounts, relogin_query, label)
+            else:
+                order = [u.id for u in users]
+                groups = [{"user": u, "rows": [{"a": a, "size": store.shelf_size(c, a.id),
+                                                "space": store.version_space(c.execute(
+                                                    "SELECT role, size, pinned FROM versions WHERE account_id=?", (a.id,))),
+                                                "relogin": relogin_query(a, "/apple")}
+                                               for a in request.state.accounts if a.user_id == u.id],
+                           "google": people.google_of(c, u.id)}
+                          for u in users]
+                pairs = [people.link_roles(c, a.id, b.id, order) for i, a in enumerate(users) for b in users[i + 1:]]
+                labels = {u.id: label(c, u) for u in users} if any(pairs) else {}
+                links = [{"keep": k, "gone": g, "keep_label": labels[k], "gone_label": labels[g]}
+                         for k, g in filter(None, pairs)]
         return w.page(request, "apple.html", "apple", groups=groups, links=links)
 
     def link_page(request: Request, keep, gone, error: str = "", status_code: int = 200, refused: bool = False):
@@ -192,7 +211,7 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
     def connect_page(request: Request, g, error: str = "", status_code: int = 200):
         """Подключение к Google Play: инструкция, предупреждение, поле oauth_token (без значения — его не отдаём
         назад), прокси — если владелец среди вошедших."""
-        owner = any(u.role == people.OWNER for u in request.state.users)
+        owner = owner_here(request)
         return w.page(request, "play_connect.html", "apple", status_code, page_title="Google Play", g=g, error=error,
                       proxies=sorted(w.cfg.proxies) if owner else [])
 
@@ -208,8 +227,12 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
         g = own_google(request, gid)
         if g is None:
             return PlainTextResponse("not found", status_code=404)
-        owner = any(u.role == people.OWNER for u in request.state.users)
-        if owner:
+        owner = owner_here(request)
+        if core is not None:
+            proxy, status = core.db_play_proxy(owner, proxy, w.cfg.proxies.keys())
+            if status:
+                return connect_page(request, g, NO_PROXY if status == 400 else OWNER_PROXY, status)
+        elif owner:
             proxy = proxy.strip()
             if proxy and proxy not in w.cfg.proxies:
                 return connect_page(request, g, NO_PROXY, 400)
@@ -226,8 +249,12 @@ def register_routes(app: FastAPI, w: WebCtx) -> None:
             @contextmanager
             def save_guard():
                 with w.conn() as c, jobs.google_guard(w.cfg, c, g.id, g.user_id) as fresh:
-                    if (fresh.sub, fresh.email, fresh.proxy, fresh.play, fresh.play_since) != (
-                            current.sub, current.email, current.proxy, current.play, current.play_since):
+                    if core is not None:
+                        unchanged = core.db_google_unchanged(fresh, current)
+                    else:
+                        unchanged = (fresh.sub, fresh.email, fresh.proxy, fresh.play, fresh.play_since) == (
+                            current.sub, current.email, current.proxy, current.play, current.play_since)
+                    if not unchanged:
                         raise jobs.GoogleOwnershipChanged()
                     yield
 

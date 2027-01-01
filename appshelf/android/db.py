@@ -15,17 +15,23 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from .._native import core
 from ..ipa import sha256
-from ..store import READABLE_BY_KEY, AppGone, pin_snapshot, removal_snapshot, rmtree_logged, set_state, tx, version_snapshot
+from ..store import (READABLE_BY_KEY, AppGone, _change_versions, pin_snapshot, removal_snapshot, rmtree_logged,
+                     set_state, tx, version_snapshot)
 
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def build_label(v):
+    if core is not None:
+        return core.db_build_label(v)
     return f"{v['version_name']} · код {v['version_code']} · {v['abis'] or 'универсальная'} · {v['sha256'][:10]}"
 
 
 def apk_name(package: str, version_name: str) -> str:
+    if core is not None:
+        return core.db_apk_name(package, version_name)
     return f"{package}-{SAFE_RE.sub('_', version_name) or 'v'}.apk"
 
 
@@ -114,11 +120,15 @@ def _shelf(row) -> Shelf | None:
 
 
 def shelf_for_user(c, user_id: int) -> Shelf | None:
+    if core is not None:
+        return core.db_shelf_for_user(c, user_id)
     return _shelf(c.execute("SELECT * FROM android_shelves WHERE user_id=?", (user_id,)).fetchone())
 
 
 def ensure_shelf(c, user_id: int, now: str) -> Shelf:
     """Полка появляется при первом добавлении; токен каталога — случайный, как accounts.shelf."""
+    if core is not None:
+        return _shelf(core.db_ensure_shelf(c, user_id, secrets.token_hex(16), now))
     c.execute("INSERT OR IGNORE INTO android_shelves (user_id, shelf, created_at) "
               "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id=?)",
               (user_id, secrets.token_hex(16), now, user_id))
@@ -129,12 +139,16 @@ def ensure_shelf(c, user_id: int, now: str) -> Shelf:
 
 
 def public_shelf(c) -> Shelf | None:
+    if core is not None:
+        return core.db_public_shelf(c)
     return _shelf(c.execute("SELECT * FROM android_shelves WHERE user_id IS NULL").fetchone())
 
 
 def ensure_public_shelf(c, now: str) -> Shelf:
     """Публичная полка — одна; UNIQUE на NULL не срабатывает, поэтому поиск и вставка — в одной транзакции."""
     with nullcontext() if c.in_transaction else tx(c):
+        if core is not None:
+            return _shelf(core.db_ensure_public_shelf(c, secrets.token_hex, now))
         shelf = public_shelf(c)
         if shelf is None:
             c.execute("INSERT INTO android_shelves (user_id, shelf, created_at) VALUES (NULL, ?, ?)",
@@ -144,28 +158,40 @@ def ensure_public_shelf(c, now: str) -> Shelf:
 
 
 def set_shelf_next(c, shelf_id: int, token: str) -> None:
+    if core is not None:
+        return core.db_set_shelf_next(c, shelf_id, token)
     c.execute("UPDATE android_shelves SET shelf_next=? WHERE id=?", (token, shelf_id))
 
 
 def finish_shelf_move(c, shelf_id: int) -> None:
+    if core is not None:
+        return core.db_finish_shelf_move(c, shelf_id)
     c.execute("UPDATE android_shelves SET shelf=shelf_next, shelf_next='' WHERE id=? AND shelf_next != ''",
               (shelf_id,))
 
 
 def get_shelf(c, shelf_id: int) -> Shelf | None:
+    if core is not None:
+        return core.db_get_shelf(c, shelf_id)
     return _shelf(c.execute("SELECT * FROM android_shelves WHERE id=?", (shelf_id,)).fetchone())
 
 
 def shelf_by_token(c, token: str) -> Shelf | None:
+    if core is not None:
+        return core.db_shelf_by_token(c, token)
     return _shelf(c.execute("SELECT * FROM android_shelves WHERE shelf=?", (token,)).fetchone())
 
 
 def all_shelves(c) -> list[Shelf]:
+    if core is not None:
+        return core.db_all_shelves(c)
     return [_shelf(r) for r in c.execute("SELECT * FROM android_shelves ORDER BY id")]
 
 
 def delete_shelf(c, shelf_id: int) -> None:
     """Строки полки целиком. Без транзакции: вызывающий удаляет их вместе с участником, каталог — после COMMIT."""
+    if core is not None:
+        return core.db_delete_android_shelf(c, shelf_id)
     for table in ("android_versions", "android_apps", "android_jobs"):
         c.execute(f"DELETE FROM {table} WHERE shelf_id=?", (shelf_id,))
     c.execute("DELETE FROM android_shelves WHERE id=?", (shelf_id,))
@@ -179,32 +205,44 @@ def delete_shelf(c, shelf_id: int) -> None:
 # --- приложения --------------------------------------------------------------
 
 def get_app(c, shelf_id: int, package: str):
+    if core is not None:
+        return core.db_get_app(c, shelf_id, package)
     return c.execute("SELECT * FROM android_apps WHERE shelf_id=? AND package=?", (shelf_id, package)).fetchone()
 
 
 def app_name(name: str, package: str) -> str:
     """Название из APK или формы идёт и в тему письма, в том числе из старых карточек."""
+    if core is not None:
+        return core.db_app_name(name, package)
     return " ".join(WHATS_NEW_JUNK.sub("", name.replace("\r", "\n")).split()) or package
 
 
 def put_app(c, shelf_id: int, package: str, name: str, source: str, source_ref: str, now: str,
             google_account_id: int | None = None, paid: bool = False) -> None:
     """Карточка (queued) — до первой версии; есть — не трогаем. Google Play — каким аккаунтом качать и купленное ли."""
+    if core is not None:
+        return core.db_put_app(c, shelf_id, package, name, source, source_ref, now, google_account_id, paid)
     c.execute("INSERT OR IGNORE INTO android_apps (shelf_id, package, name, source, source_ref, status, published_at, "
               "google_account_id, paid) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
               (shelf_id, package, app_name(name, package), source, source_ref, now, google_account_id, int(paid)))
 
 
 def set_name(c, shelf_id: int, package: str, name: str) -> None:
+    if core is not None:
+        return core.db_set_name(c, shelf_id, package, name)
     c.execute("UPDATE android_apps SET name=? WHERE shelf_id=? AND package=?", (app_name(name, package), shelf_id, package))
 
 
 def set_paid(c, shelf_id: int, package: str, paid: bool) -> None:
     """Купленное ли — по ответу Google Play при скачивании."""
+    if core is not None:
+        return core.db_set_paid(c, shelf_id, package, paid)
     c.execute("UPDATE android_apps SET paid=? WHERE shelf_id=? AND package=?", (int(paid), shelf_id, package))
 
 
 def set_status(c, shelf_id: int, package: str, status: str, error: str | None = None) -> None:
+    if core is not None:
+        return core.db_set_android_status(c, shelf_id, package, status, error)
     if error is None and status in ("queued", "downloading"):
         # Метка подписи относится к текущему APK: ожидание задания её не отменяет.
         c.execute("UPDATE android_apps SET status=? WHERE shelf_id=? AND package=?", (status, shelf_id, package))
@@ -215,22 +253,30 @@ def set_status(c, shelf_id: int, package: str, status: str, error: str | None = 
 
 def set_checked(c, shelf_id: int, package: str, now: str, result: str, etag: str | None = None) -> None:
     """Итог проверки обновления (same | updated | pending | error); etag — признаки файла по ссылке, None — прежние."""
+    if core is not None:
+        return core.db_set_android_checked(c, shelf_id, package, now, result, etag)
     c.execute("UPDATE android_apps SET checked_at=?, check_result=?, source_etag=COALESCE(?, source_etag) "
               "WHERE shelf_id=? AND package=?", (now, result, etag, shelf_id, package))
 
 
 def set_etag(c, shelf_id: int, package: str, etag: str) -> None:
     """Признаки файла по ссылке после первого скачивания: первая ночь не качает его заново."""
+    if core is not None:
+        return core.db_set_etag(c, shelf_id, package, etag)
     c.execute("UPDATE android_apps SET source_etag=? WHERE shelf_id=? AND package=?", (etag, shelf_id, package))
 
 
 def set_source(c, shelf_id: int, package: str, source: str, source_ref: str, source_page: str = "") -> None:
     """Сменить источник карточки: версии остаются, признаки прежней ссылки — нет."""
+    if core is not None:
+        return core.db_set_source(c, shelf_id, package, source, source_ref, source_page)
     c.execute("UPDATE android_apps SET source=?, source_ref=?, source_page=?, source_etag='' WHERE shelf_id=? AND package=?",
               (source, source_ref, source_page, shelf_id, package))
 
 
 def list_apps(c, shelf_id: int) -> list[AppView]:
+    if core is not None:
+        return core.db_list_android_apps(c, shelf_id, AppView)
     out = []
     prefix = _whats_new_key(shelf_id, "")
     notes = {r["key"][len(prefix):]: json.loads(r["value"]) for r in c.execute(
@@ -259,6 +305,8 @@ def has_current(c, shelf_id: int, package: str) -> bool:
 
 
 def current_version(c, shelf_id: int, package: str):
+    if core is not None:
+        return core.db_downloadable_version(c, shelf_id, package, 0)
     return c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? AND role='current'",
                      (shelf_id, package)).fetchone()
 
@@ -269,11 +317,15 @@ def downloadable_version(c, shelf_id: int, package: str, version_id: int = 0):
         return current_version(c, shelf_id, package)
     if not 0 < version_id <= (1 << 63) - 1:
         return None
+    if core is not None:
+        return core.db_downloadable_version(c, shelf_id, package, version_id)
     return c.execute("SELECT * FROM android_versions WHERE id=? AND shelf_id=? AND package=? AND role IN ('current','previous','kept')",
                      (version_id, shelf_id, package)).fetchone()
 
 
 def copy_preview(c, source, target, package):
+    if core is not None:
+        return core.db_copy_preview(c, source.id, target.id if target else None, package)
     original = get_app(c, source.id, package)
     current = get_app(c, target.id, package) if target else None
     incoming = [dict(v) for v in c.execute(
@@ -305,14 +357,20 @@ def copy_preview(c, source, target, package):
 
 
 def copy_selection(plan, digests) -> list:
+    if core is not None:
+        return core.db_copy_selection(plan, digests)
     return [row["v"] for row in plan["rows"] if row["add"] and row["v"]["sha256"] in digests]
 
 
 def copy_signer(plan, selected) -> str:
+    if core is not None:
+        return core.db_copy_signer(plan, selected)
     return (plan["target"]["signer"] if plan["target"] else "") or selected[0]["signer"]
 
 
 def copy_default(plan) -> set[str]:
+    if core is not None:
+        return core.db_copy_default(plan)
     selected = copy_selection(plan, {row["v"]["sha256"] for row in plan["rows"]})
     if not selected:
         return set()
@@ -322,6 +380,8 @@ def copy_default(plan) -> set[str]:
 
 
 def copy_client_versions(versions) -> list:
+    if core is not None:
+        return core.db_copy_client_versions(versions)
     fields = ("sha256", "version_name", "version_code_text", "size", "signer", "role", "pinned")
     return [{key: version[key] for key in fields} for version in versions]
 
@@ -329,12 +389,16 @@ def copy_client_versions(versions) -> list:
 def apps_to_check(c) -> list[sqlite3.Row]:
     """Ночная проверка: все полки; свой файл (upload) не проверяется, Google Play — только аккаунтом с действующим
     подключением."""
+    if core is not None:
+        return core.db_android_checks(c)
     return c.execute("SELECT * FROM android_apps WHERE status IN ('ok', 'error') AND (source IN ('rustore', 'link', "
                      "'appgallery', 'fdroid', 'fdroid_archive', 'izzy', 'github', 'codeberg', 'gitlab', 'apkpure') "
                      f"OR source = 'play' AND google_account_id IN ({PLAY_OK})) ORDER BY shelf_id, package").fetchall()
 
 
 def app_removal(c, shelf_id: int, package: str):
+    if core is not None:
+        return core.db_app_removal(c, shelf_id, package, True)
     return get_app(c, shelf_id, package), c.execute(
         "SELECT * FROM android_versions WHERE shelf_id=? AND package=? ORDER BY version_code DESC, id DESC",
         (shelf_id, package)).fetchall()
@@ -342,6 +406,8 @@ def app_removal(c, shelf_id: int, package: str):
 
 def remove_app(c, root: Path, shelf_id: int, package: str, snapshot: str | None = None) -> bool:
     """Снять с полки: строки версий и карточки, ждущие задания — cancelled, каталоги — после COMMIT."""
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_remove_app, shelf_id, package, True, snapshot)
     with tx(c):
         app, versions = app_removal(c, shelf_id, package)
         if app is None or snapshot is not None and snapshot != removal_snapshot(shelf_id, package, app, versions):
@@ -365,6 +431,8 @@ def version_dir(c, shelf_id: int, root: Path, package: str, version_code: int, *
     pending — версия ждёт решения по подписи: имя со случайной частью, до решения по ссылке её не скачать."""
     if pending:
         return f"{package}-{version_code}-p{secrets.token_hex(16)}"
+    if core is not None:
+        return core.db_version_dir(c, shelf_id, root, package, version_code)
     base = name = f"{package}-{version_code}"
     n = 1
     while (c.execute("SELECT 1 FROM android_versions WHERE shelf_id=? AND dir=?", (shelf_id, name)).fetchone()
@@ -378,6 +446,8 @@ def _rotate(c, shelf_id: int, package: str, version_code: int, *, keep_history=F
     """Место для новой current (version_code): current — previous, из более старых остаётся только закреплённая.
     Каталоги удаляет вызывающий после COMMIT; pending не трогаем. Была current — новая пришла обновлением: метка
     updated_key, чтобы «новая версия» пережила ручное удаление previous."""
+    if core is not None:
+        return core.db_rotate_apk(c, shelf_id, package, version_code, keep_history)
     old = []
     if not keep_history:
         expired = "shelf_id=? AND package=? AND role IN ('previous', 'kept') AND NOT pinned"
@@ -399,6 +469,8 @@ def updated_key(shelf_id: int, package: str) -> str:
 
 def updated_packages(c, shelf_id: int) -> set[str]:
     """Пакеты, чья current — обновление, а не первая версия: так и после ручного удаления previous."""
+    if core is not None:
+        return core.db_updated_packages(c, shelf_id)
     return {r["package"] for r in c.execute(
         "SELECT v.package FROM android_versions v JOIN state s ON s.key = ? || v.package "
         "AND s.value = CAST(v.version_code AS TEXT) WHERE v.shelf_id=? AND v.role='current'",
@@ -408,6 +480,11 @@ def updated_packages(c, shelf_id: int) -> set[str]:
 def add_version(c, root: Path, shelf_id: int, package: str, v: NewApk, now: str, *, keep_history=False) -> str:
     """Новее current — текущая; старая сборка — kept. Другой ключ — pending до решения человека.
     Первая версия задаёт подпись приложения. Карточки нет — AppGone."""
+    if core is not None:
+        with tx(c):
+            role, old = core.db_add_apk(c, shelf_id, package, v, now, keep_history)
+        remove_dirs(root, old)
+        return role
     with tx(c):
         app = get_app(c, shelf_id, package)
         if app is None:
@@ -443,6 +520,13 @@ def add_version(c, root: Path, shelf_id: int, package: str, v: NewApk, now: str,
 
 
 def choose_pending(c, root, sid, package, pending_id, candidate_id, replace):
+    def intact(keep):
+        path = root / keep["dir"] / apk_name(package, keep["version_name"])
+        return path.is_file() and path.stat().st_size == keep["size"] and sha256(path) == keep["sha256"]
+
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_choose_pending, sid, package, pending_id,
+                                candidate_id, replace, intact)
     with tx(c):
         rows = {r["role"]: r for r in c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? "
                                                "AND role IN ('pending','candidate')", (sid, package))}
@@ -450,8 +534,7 @@ def choose_pending(c, root, sid, package, pending_id, candidate_id, replace):
                 pending_id, candidate_id):
             return False
         keep, drop = (rows["candidate"], rows["pending"]) if replace else (rows["pending"], rows["candidate"])
-        path = root / keep["dir"] / apk_name(package, keep["version_name"])
-        if not path.is_file() or path.stat().st_size != keep["size"] or sha256(path) != keep["sha256"]:
+        if not intact(keep):
             return False
         c.execute("DELETE FROM android_versions WHERE id=?", (drop["id"],))
         if replace:
@@ -463,8 +546,37 @@ def choose_pending(c, root, sid, package, pending_id, candidate_id, replace):
 
 
 def has_candidate(c, sid, package):
+    if core is not None:
+        return core.db_has_candidate(c, sid, package)
     return c.execute("SELECT 1 FROM android_versions WHERE shelf_id=? AND package=? AND role='candidate'",
                      (sid, package)).fetchone() is not None
+
+
+def _promote_pending(c, root: Path, shelf_id: int, package: str, p, now: str):
+    if core is not None:
+        return core.db_accept_pending(c, shelf_id, package, p, now, root, bool(PENDING_DIR_RE.search(p["dir"])))
+    current = current_version(c, shelf_id, package)
+    role = "kept" if current is not None and p["version_code"] <= current["version_code"] else "current"
+    old = []
+    if role == "current":
+        old = _rotate(c, shelf_id, package, p["version_code"])
+        c.execute("UPDATE android_apps SET signer=? WHERE shelf_id=? AND package=?", (p["signer"], shelf_id, package))
+        ref = c.execute("SELECT value FROM state WHERE key=?", (_pending_source_key(shelf_id, package),)).fetchone()
+        if ref:
+            digest, attachment, page = json.loads(ref["value"])
+            app = get_app(c, shelf_id, package)
+            if digest == p["sha256"] and app["source"] == p["source"] == "fourpda":
+                set_source(c, shelf_id, package, "fourpda", attachment, page)
+    name = p["dir"]
+    if PENDING_DIR_RE.search(name):
+        name = version_dir(c, shelf_id, root, package, p["version_code"])
+    c.execute("UPDATE android_versions SET role=?, dir=?, available_at=? WHERE id=?",
+              (role, name, now if role == "current" else "", p["id"]))
+    set_status(c, shelf_id, package, "ok", p["provenance"] if role == "current" else current["provenance"])
+    set_checked(c, shelf_id, package, now or p["downloaded_at"], "accepted")
+    c.execute("DELETE FROM state WHERE key=?", (pending_mail_key(shelf_id, package),))
+    c.execute("DELETE FROM state WHERE key=?", (_pending_source_key(shelf_id, package),))
+    return name, old
 
 
 def accept_pending(c, root: Path, shelf_id: int, package: str, expected: tuple[int, str] | None = None,
@@ -475,9 +587,15 @@ def accept_pending(c, root: Path, shelf_id: int, package: str, expected: tuple[i
     renamed = None
     try:
         with tx(c):
-            p = c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? "
-                          "AND role='pending'", (shelf_id, package)).fetchone()
-            if p is None or has_candidate(c, shelf_id, package) or expected is not None and expected != (p["id"], p["sha256"]):
+            if core is not None:
+                p = core.db_pending(c, shelf_id, package, expected)
+            else:
+                p = c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? "
+                              "AND role='pending'", (shelf_id, package)).fetchone()
+                if p is not None and (has_candidate(c, shelf_id, package)
+                                      or expected is not None and expected != (p["id"], p["sha256"])):
+                    return False
+            if p is None:
                 return False
             path = root / p["dir"] / apk_name(package, p["version_name"])
             try:
@@ -486,27 +604,7 @@ def accept_pending(c, root: Path, shelf_id: int, package: str, expected: tuple[i
                 intact = False
             if not intact:
                 raise PendingUnavailable
-            current = current_version(c, shelf_id, package)
-            role = "kept" if current is not None and p["version_code"] <= current["version_code"] else "current"
-            old = []
-            if role == "current":
-                old = _rotate(c, shelf_id, package, p["version_code"])
-                c.execute("UPDATE android_apps SET signer=? WHERE shelf_id=? AND package=?", (p["signer"], shelf_id, package))
-                ref = c.execute("SELECT value FROM state WHERE key=?", (_pending_source_key(shelf_id, package),)).fetchone()
-                if ref:
-                    digest, attachment, page = json.loads(ref["value"])
-                    app = get_app(c, shelf_id, package)
-                    if digest == p["sha256"] and app["source"] == p["source"] == "fourpda":
-                        set_source(c, shelf_id, package, "fourpda", attachment, page)
-            name = p["dir"]
-            if PENDING_DIR_RE.search(name):
-                name = version_dir(c, shelf_id, root, package, p["version_code"])
-            c.execute("UPDATE android_versions SET role=?, dir=?, available_at=? WHERE id=?",
-                      (role, name, now if role == "current" else "", p["id"]))
-            set_status(c, shelf_id, package, "ok", p["provenance"] if role == "current" else current["provenance"])
-            set_checked(c, shelf_id, package, now or p["downloaded_at"], "accepted")
-            c.execute("DELETE FROM state WHERE key=?", (pending_mail_key(shelf_id, package),))
-            c.execute("DELETE FROM state WHERE key=?", (_pending_source_key(shelf_id, package),))
+            name, old = _promote_pending(c, root, shelf_id, package, p, now)
             if name != p["dir"]:
                 (root / p["dir"]).replace(root / name)
                 renamed = (root / name, root / p["dir"])
@@ -526,15 +624,25 @@ def hide_pending(c, root: Path, shelf_id: int, version_id: int) -> bool:
     renamed = None
     try:
         with tx(c):
-            v = c.execute("SELECT package, version_code, dir FROM android_versions WHERE id=? AND shelf_id=? "
-                          "AND role='pending'", (version_id, shelf_id)).fetchone()
-            if (v is None or PENDING_DIR_RE.search(v["dir"]) or not ANDROID_DIR_RE.fullmatch(v["dir"])
-                    or not (root / v["dir"]).is_dir()):
-                return False
-            name = version_dir(c, shelf_id, root, v["package"], v["version_code"], pending=True)
-            c.execute("UPDATE android_versions SET dir=? WHERE id=?", (name, version_id))
-            (root / v["dir"]).replace(root / name)
-            renamed = (root / name, root / v["dir"])
+            if core is not None:
+                move = core.db_hide_pending(c, root, shelf_id, version_id, ANDROID_DIR_RE, PENDING_DIR_RE,
+                                            secrets.token_hex)
+                if move is None:
+                    return False
+                old, name = move
+            else:
+                v = c.execute("SELECT package, version_code, dir FROM android_versions WHERE id=? AND shelf_id=? "
+                              "AND role='pending'", (version_id, shelf_id)).fetchone()
+                if (v is None or PENDING_DIR_RE.search(v["dir"]) or not ANDROID_DIR_RE.fullmatch(v["dir"])
+                        or not (root / v["dir"]).is_dir()):
+                    return False
+                old = v["dir"]
+                name = version_dir(c, shelf_id, root, v["package"], v["version_code"], pending=True)
+                if not ANDROID_DIR_RE.fullmatch(name):
+                    return False
+                c.execute("UPDATE android_versions SET dir=? WHERE id=?", (name, version_id))
+            (root / old).replace(root / name)
+            renamed = (root / name, root / old)
     except BaseException:
         if renamed is not None:
             renamed[0].replace(renamed[1])
@@ -560,6 +668,8 @@ def _pending_source_key(shelf_id: int, package: str) -> str:
 
 
 def set_pending_source(c, shelf_id: int, package: str, version, ref: str, page: str) -> None:
+    if core is not None:
+        return core.db_set_pending_source(c, shelf_id, package, version, ref, page)
     c.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, ?)",
               (_pending_source_key(shelf_id, package), json.dumps([version["sha256"], ref, page])))
 
@@ -581,6 +691,8 @@ def _save_notes(c, shelf_id: int, package: str, notes) -> None:
 def set_whats_new(c, shelf_id: int, package: str, version_code: int, text: str, *, digest: str = "") -> None:
     """«Что нового» из источника для конкретного APK. Текст недоверенный:
     управляющие символы убраны, длина ограничена, показ — только как текст (без HTML и Markdown)."""
+    if core is not None:
+        return core.db_set_whats_new(c, shelf_id, package, version_code, text, digest, WHATS_NEW_MAX)
     text = WHATS_NEW_JUNK.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(line.rstrip() for line in text.split("\n"))).strip()
     if len(text) > WHATS_NEW_MAX:
@@ -601,6 +713,8 @@ def set_whats_new(c, shelf_id: int, package: str, version_code: int, text: str, 
 
 
 def copy_whats_new(c, from_shelf: int, to_shelf: int, package: str, version) -> None:
+    if core is not None:
+        return core.db_copy_whats_new(c, from_shelf, to_shelf, package, version, WHATS_NEW_MAX)
     text = _version_note(_notes(c, from_shelf, package), version)
     if text:
         set_whats_new(c, to_shelf, package, version["version_code"], text, digest=version["sha256"])
@@ -614,12 +728,16 @@ def _rejected(c, shelf_id: int, package: str) -> dict:
 
 
 def rejected_apk(c, shelf_id: int, package: str, sha256: str) -> bool:
+    if core is not None:
+        return core.db_rejected_apk(c, shelf_id, package, sha256)
     return sha256 in _rejected(c, shelf_id, package)["sha256"]
 
 
 def rejected_code(c, shelf_id: int, package: str, source: str, version_code: int) -> bool:
     """Эту версию этого источника уже отклонили: проверка обновления не скачивает её заново (решает по-прежнему хэш
     файла — store_apk; пересобранную сборку той же версии проверка увидит со следующей версией)."""
+    if core is not None:
+        return core.db_rejected_code(c, shelf_id, package, source, version_code)
     return [source, version_code] in _rejected(c, shelf_id, package)["codes"]
 
 
@@ -628,6 +746,8 @@ def reject_pending(c, root: Path, shelf_id: int, package: str, version_id: int, 
     запоминается, чтобы ночная проверка не качала тот же файл каждую ночь."""
     if not 0 < version_id <= (1 << 63) - 1:
         return False
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_reject_pending, shelf_id, package, version_id, digest)
     with tx(c):
         row = c.execute("SELECT dir, sha256, source, version_code FROM android_versions WHERE id=? AND shelf_id=? "
                         "AND package=? AND role='pending'", (version_id, shelf_id, package)).fetchone()
@@ -661,6 +781,8 @@ def _version_row(c, shelf_id: int, package: str, version_id: int):
 def pin_version(c, root: Path, shelf_id: int, package: str, version_id: int, snapshot: str | None = None) -> bool:
     """Одна защищённая от автоудаления версия на приложение; скачивание новых версий продолжается."""
     with tx(c):
+        if core is not None:
+            return core.db_pin_version(c, shelf_id, package, version_id, True, False, False, snapshot) is not None
         row = _version_row(c, shelf_id, package, version_id)
         if row is None or snapshot is not None and snapshot != pin_snapshot(row, pinned_versions(c, shelf_id, package)):
             return False
@@ -673,6 +795,8 @@ def pin_version(c, root: Path, shelf_id: int, package: str, version_id: int, sna
 def unpin_version(c, root: Path, shelf_id: int, package: str, version_id: int, snapshot: str | None = None) -> bool:
     """Снять защиту: старую kept удалит следующее успешное обновление."""
     with tx(c):
+        if core is not None:
+            return core.db_pin_version(c, shelf_id, package, version_id, True, True, False, snapshot) is not None
         row = _version_row(c, shelf_id, package, version_id)
         if row is None or snapshot is not None and snapshot != pin_snapshot(row, pinned_versions(c, shelf_id, package)):
             return False
@@ -681,11 +805,15 @@ def unpin_version(c, root: Path, shelf_id: int, package: str, version_id: int, s
 
 
 def pinned_versions(c, shelf_id: int, package: str):
+    if core is not None:
+        return core.db_pinned_versions(c, shelf_id, package, True)
     return c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? AND pinned ORDER BY id",
                      (shelf_id, package)).fetchall()
 
 
 def old_version(c, shelf_id: int, package: str, version_id: int):
+    if core is not None:
+        return core.db_old_version(c, shelf_id, package, version_id, True)
     return c.execute("SELECT v.*, a.name AS app_name FROM android_versions v JOIN android_apps a "
                      "ON a.shelf_id=v.shelf_id AND a.package=v.package "
                      "WHERE v.id=? AND v.shelf_id=? AND v.package=? AND v.role IN ('previous', 'kept')",
@@ -694,6 +822,9 @@ def old_version(c, shelf_id: int, package: str, version_id: int):
 
 def remove_version(c, root: Path, shelf_id: int, package: str, version_id: int, snapshot: str) -> bool:
     """Удалить подтверждённый старый APK, сохранив текущую и ожидающую решения версии."""
+    if core is not None:
+        return _change_versions(c, root, remove_dirs, core.db_remove_version, shelf_id, package, version_id,
+                                True, snapshot)
     with tx(c):
         row = old_version(c, shelf_id, package, version_id)
         if row is None or version_snapshot(row) != snapshot:
@@ -713,6 +844,8 @@ def remove_dirs(root: Path, names) -> None:
 
 def enqueue(c, shelf_id: int, kind: str, now: str, package: str = "", payload: dict | None = None) -> int:
     """add — payload {source, ref, name}; upload — {path, name, package?}; check — package."""
+    if core is not None:
+        return core.db_enqueue_android(c, shelf_id, kind, now, package, payload)
     result = c.execute("INSERT INTO android_jobs (shelf_id, kind, package, payload, status, created_at) "
                      "SELECT ?, ?, ?, ?, 'queued', ? FROM android_shelves s WHERE s.id=? "
                      "AND (s.user_id IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=s.user_id))",
@@ -725,6 +858,8 @@ def enqueue(c, shelf_id: int, kind: str, now: str, package: str = "", payload: d
 
 def take_job(c):
     with tx(c):
+        if core is not None:
+            return core.db_take_android_job(c)
         job = c.execute(f"SELECT * FROM android_jobs j WHERE status='queued' AND {RUNNABLE} ORDER BY id LIMIT 1"
                         ).fetchone()
         if job is not None:
@@ -734,19 +869,27 @@ def take_job(c):
 
 def requeue_job(c, job_id: int) -> None:
     """Подключение к Play истекло посреди задания: снова в очередь — возьмётся, когда подключат заново."""
+    if core is not None:
+        return core.db_requeue_job(c, job_id, True)
     c.execute("UPDATE android_jobs SET status='queued' WHERE id=?", (job_id,))
 
 
 def finish_job(c, job_id: int, status: str, now: str, error: str = "") -> None:
+    if core is not None:
+        return core.db_finish_job(c, job_id, status, now, error, True)
     c.execute("UPDATE android_jobs SET status=?, finished_at=?, error=? WHERE id=?", (status, now, error[:500], job_id))
 
 
 def requeue_running(c) -> None:
     """Перезапуск appshelf-web: прерванные задания — снова в очередь."""
+    if core is not None:
+        return core.db_requeue_running(c, True)
     c.execute("UPDATE android_jobs SET status='queued' WHERE status='running'")
 
 
 def job_payload(job) -> dict:
+    if core is not None:
+        return core.db_job_payload(job)
     try:
         payload = json.loads(job["payload"] or "{}")
     except ValueError:
@@ -756,17 +899,23 @@ def job_payload(job) -> dict:
 
 def open_jobs(c, shelf_id: int) -> list[sqlite3.Row]:
     """Задания добавления, которые видны на странице: ждут, идут или упали (до «Скрыть»)."""
+    if core is not None:
+        return core.db_open_jobs(c, shelf_id)
     return c.execute("SELECT * FROM android_jobs WHERE shelf_id=? AND kind IN ('add', 'upload', 'copy') "
                      "AND status IN ('queued', 'running', 'error') ORDER BY id", (shelf_id,)).fetchall()
 
 
 def dismiss_job(c, shelf_id: int, job_id: int) -> bool:
+    if core is not None:
+        return core.db_dismiss_job(c, shelf_id, job_id)
     return c.execute("UPDATE android_jobs SET status='dismissed' WHERE id=? AND shelf_id=? AND status='error'",
                      (job_id, shelf_id)).rowcount > 0
 
 
 def card_jobs(c, sid):
     """Все активные задания и последний результат копирования и смены источника по каждой карточке."""
+    if core is not None:
+        return core.db_card_jobs(c, sid)
     return c.execute("""
         SELECT j.* FROM android_jobs j JOIN android_apps a ON a.shelf_id=j.shelf_id AND a.package=j.package
         WHERE j.shelf_id=? AND (j.status IN ('queued','running') OR j.id IN (
@@ -779,6 +928,8 @@ def card_jobs(c, sid):
 
 
 def paused_checks(c, sid, package):
+    if core is not None:
+        return core.db_paused_checks(c, sid, package)
     return [r["id"] for r in c.execute(f"SELECT j.id FROM android_jobs j WHERE j.shelf_id=? AND j.package=? "
                                        f"AND j.status='queued' AND j.kind='check' AND NOT ({RUNNABLE})",
                                        (sid, package))]
@@ -786,10 +937,14 @@ def paused_checks(c, sid, package):
 
 def active_for(c, shelf_id: int, package: str) -> bool:
     """Есть ли у пакета задание в очереди или в работе: двойной клик — одно задание."""
+    if core is not None:
+        return core.db_active_for(c, shelf_id, package)
     return c.execute("SELECT 1 FROM android_jobs WHERE shelf_id=? AND package=? AND status IN ('queued', 'running') "
                      "LIMIT 1", (shelf_id, package)).fetchone() is not None
 
 
 def has_active(c, shelf_id: int) -> bool:
+    if core is not None:
+        return core.db_has_active(c, shelf_id)
     return c.execute("SELECT 1 FROM android_jobs WHERE shelf_id=? AND status IN ('queued', 'running') LIMIT 1",
                      (shelf_id,)).fetchone() is not None

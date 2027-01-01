@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
+from .._native import core
 from .net import MAX_JSON, FetchError, Http, SourceError
 
 BASE = "https://4pda.to"
@@ -50,8 +51,11 @@ class Document(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.links, self.text, self.title = [], [], []
         self._link, self._parts, self._title, self._skip = "", [], False, 0
-        charset = "utf-8" if "utf-8" in content_type.lower() or b'charset="utf-8"' in body[:2000].lower() else "cp1251"
-        self.feed(body.decode(charset, errors="replace"))
+        if core is not None:
+            self.feed(core.src_forum_decode(body, content_type))
+        else:
+            charset = "utf-8" if "utf-8" in content_type.lower() or b'charset="utf-8"' in body[:2000].lower() else "cp1251"
+            self.feed(body.decode(charset, errors="replace"))
         self.close()
 
     def handle_starttag(self, tag, attrs):
@@ -84,6 +88,11 @@ class Document(HTMLParser):
             self._link, self._parts = "", []
 
     def identity(self) -> str:
+        if core is not None:
+            name = core.src_forum_identity(self.links)
+            if name is None:
+                raise AuthError(EXPIRED)
+            return name
         name = ""
         for link in self.links:
             if "showuser=" in link.url:
@@ -95,6 +104,11 @@ class Document(HTMLParser):
 
 def topic_url(value: str) -> str:
     u = _url(value)
+    if core is not None:
+        url = core.src_forum_topic(u.path, u.query)
+        if not url:
+            raise SourceError("Нужна ссылка на тему 4PDA")
+        return url
     query = parse_qs(u.query)
     topic = query.get("showtopic", [""])[0]
     if u.path != "/forum/index.php" or not topic.isdecimal() or len(topic) > 12:
@@ -110,6 +124,11 @@ def topic_url(value: str) -> str:
 
 def file_url(value: str) -> str:
     u = _url(value)
+    if core is not None:
+        url = core.src_forum_file(u.path, u.query, u.fragment)
+        if not url:
+            raise SourceError("Выберите отдельный APK во вложениях темы 4PDA")
+        return url
     if not re.fullmatch(r"/forum/dl/post/[1-9][0-9]{0,11}/[^/]+\.apk", u.path, re.I) or u.query or u.fragment \
             or re.search(r"[/\\\x00-\x1f]", unquote(u.path.rsplit("/", 1)[-1])):
         raise SourceError("Выберите отдельный APK во вложениях темы 4PDA")
@@ -205,8 +224,13 @@ class Client:
                     u = _url(link.url)
                 except SourceError:
                     continue
-                q = parse_qs(u.query)
-                if u.path == "/forum/index.php" and q.get("act") == ["attach"] and q.get("dlsess") and q.get("id") == [attachment]:
+                if core is not None:
+                    accepted = core.src_forum_target(u.path, u.query, attachment)
+                else:
+                    q = parse_qs(u.query)
+                    accepted = (u.path == "/forum/index.php" and q.get("act") == ["attach"]
+                                and q.get("dlsess") and q.get("id") == [attachment])
+                if accepted:
                     target = link.url
                     break
             if target is None:
@@ -257,6 +281,8 @@ class Sessions:
         if len(raw) > MAX_SESSION:
             raise SourceError("Файл сессии 4PDA слишком большой")
         try:
+            if core is not None:
+                return Session(*core.src_forum_session(raw, COOKIE_NAMES))
             data = json.loads(raw)
             ua, cookies = data["user_agent"], data["cookies"]
             if not isinstance(ua, str) or not 1 <= len(ua) <= 512 or not ua.isascii() or any(ord(c) < 32 for c in ua):

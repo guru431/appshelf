@@ -11,6 +11,7 @@ import sys
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
+from .._native import core
 from .. import google, jobs, notify, people, store, webauth
 from .common import INVITE_COOKIE, WHO_COOKIE, WebCtx, back, safe_next
 from .signin import INVITE_GONE, JOINED_SUBJECT, label, login_page, signed_in
@@ -56,15 +57,25 @@ def register_routes(app: FastAPI, w: WebCtx, http) -> None:
 
     def decide(c, request: Request, flow: google.Flow, cl: google.Claims, now: str) -> tuple[int, str]:
         """В транзакции: (участник, откуда новый — для письма; "" — известный аккаунт). Отказ — Refused."""
-        g = people.google_by_sub(c, cl.sub)
-        if g is not None and people.get_user(c, g.user_id) is None:
-            # участника удалил код этапа 2 после отката (его строки google_accounts он не знает) — аккаунт новый
-            # Каталоги и полку убирает remove_user перед транзакцией; новый остаток
-            # не удаляем одной строкой: регистрация откажет, следующий вход повторит уборку.
-            g = None
-        if g is not None:
-            people.mark_google_login(c, g.id, cl.email, cl.name, now)
-            return g.user_id, ""
+        if core is not None:
+            known = core.google_login(c, people, cl, now)
+            if known is not None:
+                return known, ""
+            uid, how = core.register_google(c, people, cl, now, flow.add_uid,
+                                            (lambda: w.signed(c, request), label), w.cookie(request, INVITE_COOKIE))
+            if uid is None:
+                raise Refused({"expired": INVITE_GONE, "unknown": NOT_REGISTERED, "signed_out": SIGNED_OUT}[how])
+            return uid, how
+        else:
+            g = people.google_by_sub(c, cl.sub)
+            if g is not None and people.get_user(c, g.user_id) is None:
+                # участника удалил код этапа 2 после отката (его строки google_accounts он не знает) — аккаунт новый
+                # Каталоги и полку убирает remove_user перед транзакцией; новый остаток
+                # не удаляем одной строкой: регистрация откажет, следующий вход повторит уборку.
+                g = None
+            if g is not None:
+                people.mark_google_login(c, g.id, cl.email, cl.name, now)
+                return g.user_id, ""
         adder = next((u for u, _ in w.signed(c, request) if u.id == flow.add_uid), None) \
             if flow.add_uid is not None else None
         invite = people.active_invite(c, w.cookie(request, INVITE_COOKIE)) if adder is None else None

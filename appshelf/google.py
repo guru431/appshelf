@@ -15,6 +15,7 @@ import secrets
 from dataclasses import asdict, dataclass
 from urllib.parse import urlencode
 
+from ._native import core
 from .android.net import FetchError
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -64,11 +65,17 @@ def _sign(key: bytes, payload: str) -> str:
 
 def flow_cookie(key: bytes, flow: Flow) -> str:
     """<base64url JSON>.<HMAC-SHA256>: подделать поток или продлить его без cookie-key нельзя."""
-    payload = _b64(json.dumps(asdict(flow), separators=(",", ":")).encode())
+    data = json.dumps(asdict(flow), separators=(",", ":")).encode()
+    if core is not None:
+        return core.google_cookie(key, data)
+    payload = _b64(data)
     return f"{payload}.{_sign(key, payload)}"
 
 
 def read_flow(key: bytes, value: str, now_epoch: int) -> Flow | None:
+    if core is not None:
+        fields = core.google_flow(key, value or "", now_epoch)
+        return Flow(*fields) if fields else None
     payload, _, sig = (value or "").partition(".")
     if not payload or not hmac.compare_digest(sig.encode(), _sign(key, payload).encode()):
         return None
@@ -80,6 +87,8 @@ def read_flow(key: bytes, value: str, now_epoch: int) -> Flow | None:
 
 
 def auth_url(client_id: str, redirect_uri: str, flow: Flow) -> str:
+    if core is not None:
+        return core.google_auth_url(AUTH_URL, client_id, redirect_uri, flow.state, flow.nonce, flow.verifier)
     challenge = _b64(hashlib.sha256(flow.verifier.encode()).digest())
     return AUTH_URL + "?" + urlencode({
         "client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
@@ -108,6 +117,11 @@ def exchange(http, client_id: str, client_secret: str, redirect_uri: str, code: 
 def claims(id_token: str, client_id: str, nonce: str, now_epoch: int) -> Claims:
     """Поля id_token (OIDC Core 3.1.3.7): издатель Google, аудитория — наш клиент, не истёк, nonce нашего потока,
     адрес подтверждён Google. Иначе — GoogleError."""
+    if core is not None:
+        try:
+            return Claims(*core.google_claims(id_token, client_id, nonce, now_epoch))
+        except ValueError as exc:
+            raise GoogleError(str(exc)) from None
     parts = id_token.split(".")
     if len(parts) != 3:
         raise GoogleError("id_token — не JWT")

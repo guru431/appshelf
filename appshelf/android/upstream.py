@@ -10,9 +10,10 @@ import re
 import urllib.parse
 from html.parser import HTMLParser
 
+from .._native import core
 from ..apk import PACKAGE_RE
 from . import github
-from .net import FetchError, Http, SourceError, check_url
+from .net import FetchError, Http, SourceError, check_url, join_link
 
 MAX_REPOS = 3
 MAX_PAGE = 2 << 20
@@ -99,6 +100,12 @@ def _urls(text: str) -> tuple[str, ...]:
     return tuple(m.rstrip(".,;:!?)\u3002") for m in URL_RE.findall(html.unescape(text)))
 
 
+def _described(text):
+    if core is not None:
+        return core.src_description([(line, html.unescape(line)) for line in text.splitlines()], MAX_REPOS)
+    return (_repo(url) for line in text.splitlines() if not CREDITS.search(line) for url in _urls(line))
+
+
 def repositories(http: Http, package: str, *, metadata_links=(), description: str = "", wait=lambda: None) -> tuple[str, ...]:
     """До трёх репозиториев, на которые указывает автор. metadata_links — поля sourceCode/website источника.
 
@@ -126,10 +133,8 @@ def repositories(http: Http, package: str, *, metadata_links=(), description: st
                 continue
             if u.hostname != "github.com":
                 websites.append(link)
-    for line in description.splitlines():
-        if not CREDITS.search(line):
-            for url in _urls(line):
-                add(_repo(url))
+    for ref in _described(description):
+        add(ref)
     if found:
         return tuple(found)
 
@@ -142,10 +147,8 @@ def repositories(http: Http, package: str, *, metadata_links=(), description: st
         if meta.package != package:
             raise SourceError("не удалось прочитать описание приложения в Google Play")
         add(_repo(meta.website))
-        for line in "".join(meta.description).splitlines():
-            if not CREDITS.search(line):
-                for url in _urls(line):
-                    add(_repo(url))
+        for ref in _described("".join(meta.description)):
+            add(ref)
         if meta.website:
             try:
                 check_url(meta.website)  # http:// или адрес во внутренней сети — сайта нет, а не ошибка поиска
@@ -162,6 +165,9 @@ def repositories(http: Http, package: str, *, metadata_links=(), description: st
         if page is not None:
             links = _AuthorLinks()
             links.feed(page)
+            if core is not None:
+                resolved = [(join_link(website, href), label) for href, label in links.links]
+                return tuple(core.src_author_links(html.unescape(page), resolved, MAX_REPOS))
             ranked = []
             # Страницы автора нередко создают кнопки скачивания из JSON в inline script (например Happ).
             # Только прямые APK: ссылки библиотек из остальных скриптов не становятся репозиториями приложения.

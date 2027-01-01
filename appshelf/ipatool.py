@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._native import core
+
 LOGIN_TIMEOUT = 120.0
 HISTORY_TIMEOUT = 120.0
 VERSIONS_TIMEOUT = 300.0   # первая генерация kbsync после входа — до минуты
@@ -169,6 +171,11 @@ class Ipatool:
                 _kill(proc)
                 proc.communicate()
                 raise
+        if core is not None:
+            data, error, message = core.ipatool_output(proc.returncode, out, err)
+            if error:
+                raise BY_EXIT.get(proc.returncode, IpatoolError)(error, message)
+            return data
         data = _last_json(out)
         if proc.returncode == 0:
             if data is None:

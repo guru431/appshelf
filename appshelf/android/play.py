@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from .._native import core
 from ..ipatool import hold
 from . import net, pb
 from .net import SourceError
@@ -165,7 +166,9 @@ def _text(vals: list) -> str:
 
 # --- устройство и токены --------------------------------------------------------
 
-def _device_config() -> list:
+def _device_config() -> list | bytes:
+    if core is not None:
+        return core.src_device_config(LIBRARIES, FEATURES, PLATFORMS, LOCALES, GL_EXTENSIONS)
     return [(1, 3), (2, 1), (3, 1), (4, 2), (5, False), (6, False), (7, 420), (8, 196610),
             *[(9, x) for x in LIBRARIES], *[(10, x) for x in FEATURES], *[(11, x) for x in PLATFORMS],
             (12, 1080), (13, 2424), *[(14, x) for x in LOCALES], *[(15, x) for x in GL_EXTENSIONS],
@@ -208,6 +211,8 @@ def _auth(http, params: dict, gsf: str) -> tuple[int, dict[str, str]]:
     """POST /auth: ответ — строки «ключ=значение»."""
     status, _, body = http.request("POST", AUTH_URL, headers=_auth_headers(gsf),
                                    body=urllib.parse.urlencode(params).encode(), follow=False)
+    if core is not None:
+        return status, core.src_auth_reply(body)
     reply = {}
     for line in body.decode("utf-8", "replace").splitlines():
         k, sep, v = line.partition("=")
@@ -218,11 +223,14 @@ def _auth(http, params: dict, gsf: str) -> tuple[int, dict[str, str]]:
 
 def _checkin(http, now: float) -> dict:
     """Анонимный чек-ин «устройства»: GSF ID и токен согласованности — один раз на аккаунт, при подключении."""
-    build = [(1, BUILD["fingerprint"]), (2, BUILD["hardware"]), (3, BUILD["brand"]), (6, "android-google"),
-             (7, int(now)), (8, GMS_VERSION), (9, BUILD["device"]), (10, BUILD["sdk"]), (11, BUILD["model"]),
-             (12, BUILD["manufacturer"]), (13, BUILD["product"]), (14, False)]
-    req = pb.encode([(2, 0), (4, [(1, build), (2, 0), (8, "mobile-notroaming"), (9, 0)]), (6, "en_US"),
-                     (12, "UTC"), (14, 3), (18, _device_config()), (20, 0)])
+    if core is not None:
+        req = core.src_checkin(BUILD, int(now), GMS_VERSION, _device_config())
+    else:
+        build = [(1, BUILD["fingerprint"]), (2, BUILD["hardware"]), (3, BUILD["brand"]), (6, "android-google"),
+                 (7, int(now)), (8, GMS_VERSION), (9, BUILD["device"]), (10, BUILD["sdk"]), (11, BUILD["model"]),
+                 (12, BUILD["manufacturer"]), (13, BUILD["product"]), (14, False)]
+        req = pb.encode([(2, 0), (4, [(1, build), (2, 0), (8, "mobile-notroaming"), (9, 0)]), (6, "en_US"),
+                         (12, "UTC"), (14, 3), (18, _device_config()), (20, 0)])
     status, _, data = http.request("POST", CHECKIN_URL, headers={**_auth_headers(""),
                                                                  "Content-Type": "application/x-protobuf"}, body=req,
                                    follow=False)
@@ -302,6 +310,10 @@ def _read_credentials(d: Path) -> tuple[str, dict]:
     dev = json.loads((d / "device.json").read_text(encoding="utf-8"))
     if not aas or not isinstance(dev, dict):
         raise ValueError(NOT_CONNECTED)
+    if core is not None:
+        if not core.src_device_valid(dev):
+            raise ValueError(NOT_CONNECTED)
+        return aas, dev
     for key in ("gsf", "consistency", "email", "config_token"):
         value = dev.get(key)
         if not isinstance(value, str) or not value.isprintable():
@@ -421,7 +433,9 @@ class PlayClient:
         except (OSError, ValueError):
             raise PlayAuthError(NOT_CONNECTED) from None
         dev = self._dev
-        generation = hashlib.sha256((aas + json.dumps(dev, sort_keys=True)).encode()).hexdigest()
+        profile = json.dumps(dev, sort_keys=True)
+        generation = (core.src_generation(aas, profile) if core is not None
+                      else hashlib.sha256((aas + profile).encode()).hexdigest())
         with _LOCK:
             cached = _TOKENS.get(self.gid)
         if cached and not force and cached[1] > now + TOKEN_MARGIN and cached[2] == generation:
@@ -494,6 +508,8 @@ class PlayClient:
     def _app(item: bytes, listed: bool = False) -> PlayApp:
         """Item из details (версия обязательна) или из purchaseHistory (listed: версии может не быть): пакет —
         id, название, versionCode, цена, иконка (изображение типа 4). owned — True: платное уточняет details."""
+        if core is not None:
+            return PlayApp(*core.src_play_app(item, listed))
         info = (pb.path(item, 13, 1) or [b""])[0] if listed else _one(pb.path(item, 13, 1))
         offer = pb.path(item, 8)
         micros = _int(pb.path(offer[0], 1), 0) if offer else 0
@@ -514,14 +530,20 @@ class PlayClient:
         status, data, err = self._fdfe("GET", "delivery", q)
         self._ok(status, err)
         with _parsing():
-            resp = _one(pb.path(data, 1, 21))
-            code = _int(pb.path(resp, 1), 0)
-            if code == 1:
-                add = _one(pb.path(resp, 2))
-                url = _text([_one(pb.path(add, 3))])
-                cookies = [f"{_text(pb.path(c, 1))}={_text(pb.path(c, 2))}" for c in pb.path(add, 5)]
-                return Delivery(url, {"Cookie": "; ".join(cookies)} if cookies else {}, len(pb.path(add, 15)),
-                                len(pb.path(add, 4)), _text(pb.path(add, 19)))
+            if core is not None:
+                code, fields = core.src_delivery(data)
+                if fields:
+                    url, cookies, splits, extras, digest = fields
+                    return Delivery(url, {"Cookie": cookies} if cookies else {}, splits, extras, digest)
+            else:
+                resp = _one(pb.path(data, 1, 21))
+                code = _int(pb.path(resp, 1), 0)
+                if code == 1:
+                    add = _one(pb.path(resp, 2))
+                    url = _text([_one(pb.path(add, 3))])
+                    cookies = [f"{_text(pb.path(c, 1))}={_text(pb.path(c, 2))}" for c in pb.path(add, 5)]
+                    return Delivery(url, {"Cookie": "; ".join(cookies)} if cookies else {}, len(pb.path(add, 15)),
+                                    len(pb.path(add, 4)), _text(pb.path(add, 19)))
         if code == 7:
             raise PlayGone(GONE)
         if code == 3:
@@ -539,8 +561,11 @@ class PlayClient:
             status, data, err = self._fdfe("GET", "purchaseHistory", {"o": offset})
             self._ok(status, err)
             with _parsing():
-                page = [self._app(x, listed=True) for item in pb.path(data, 1, 1, 2)[:1]
-                        for sub in pb.path(item, 11) for x in (pb.path(sub, 11) or [sub])]
+                if core is not None:
+                    page = [PlayApp(*row) for row in core.src_purchases(data)]
+                else:
+                    page = [self._app(x, listed=True) for item in pb.path(data, 1, 1, 2)[:1]
+                            for sub in pb.path(item, 11) for x in (pb.path(sub, 11) or [sub])]
             if not page:
                 break
             for app in page:
@@ -552,10 +577,11 @@ class PlayClient:
         """Base APK в dest; не совпал SHA-256 из доставки — файл удалён, PlayError."""
         self.http.download(delivery.url, dest, headers=delivery.headers)
         if delivery.sha256:
-            h = hashlib.sha256()
-            with open(dest, "rb") as f:
-                while chunk := f.read(1 << 20):
-                    h.update(chunk)
-            if base64.urlsafe_b64encode(h.digest()).decode().rstrip("=") != delivery.sha256.rstrip("="):
+            if core is not None:
+                digest = bytes.fromhex(core.file_digest(dest))
+            else:
+                with open(dest, "rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").digest()
+            if base64.urlsafe_b64encode(digest).decode().rstrip("=") != delivery.sha256.rstrip("="):
                 dest.unlink(missing_ok=True)
                 raise PlayError("файл из Google Play не совпал с контрольной суммой — скачается заново")

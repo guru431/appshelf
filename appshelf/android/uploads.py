@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .._native import core
 from .. import jobs, store
 from ..config import GB
 from . import db, net
@@ -144,6 +145,8 @@ class Uploads:
 
     @staticmethod
     def received(row) -> int:
+        if core is not None:
+            return core.upload_received(row["size"], row["parts"], CHUNK_SIZE)
         return sum(min(CHUNK_SIZE, row["size"] - int(index) * CHUNK_SIZE) for index in json.loads(row["parts"]))
 
     def reserved(self, row, moment: datetime) -> int:
@@ -154,6 +157,16 @@ class Uploads:
         if row["id"] in WRITING or moment - datetime.fromisoformat(row["updated_at"]) < EMPTY_TTL:
             return row["size"]
         return self.received(row)
+
+    def _quota(self, rows, user_id, moment, size, *, resuming):
+        if core is not None:
+            reserved = [(item["user_id"] == user_id and item["job_id"] is None, self.reserved(item, moment))
+                        for item in rows]
+            return core.upload_quota(reserved, size, USER_RESERVED, MAX_RESERVED, resuming)
+        mine = [item for item in rows if item["user_id"] == user_id and item["job_id"] is None]
+        if (not resuming and len(mine) >= 2) or sum(self.reserved(item, moment) for item in mine) + size > USER_RESERVED:
+            return "user"
+        return "server" if sum(self.reserved(item, moment) for item in rows) + size > MAX_RESERVED else ""
 
     def pending(self, c, user_id: int, everyone: bool, now: str) -> list[dict]:
         """Незавершённые загрузки участника (владельцу — всех) для страницы «Добавить»."""
@@ -198,19 +211,23 @@ class Uploads:
         return {"cancelled": True}
 
     def create(self, c, user_id: int, shelf_id: int, payload: dict, now: str) -> dict:
-        if not isinstance(payload, dict):
+        if core is not None:
+            if error := core.upload_metadata(payload, net.MAX_APK):
+                raise UploadError(*error)
+        elif not isinstance(payload, dict):
             raise UploadError(400, "Неверные сведения о файле")
         size, client = payload.get("size"), payload.get("client_id", "")
         fingerprint, package = payload.get("fingerprint", ""), payload.get("package", "")
-        if type(size) is not int or not 0 < size <= net.MAX_APK:
-            raise UploadError(413, "Выберите непустой APK до 1 ГБ")
-        if (not isinstance(client, str) or not HEX.fullmatch(client)
-                or not isinstance(fingerprint, str) or not DIGEST.fullmatch(fingerprint)
-                or not isinstance(package, str) or len(package) > 200):
-            raise UploadError(400, "Неверные сведения о файле")
         name, filename = payload.get("name", ""), payload.get("filename", "")
-        if not isinstance(name, str) or not isinstance(filename, str) or not filename or len(filename) > 255:
-            raise UploadError(400, "Неверное имя файла")
+        if core is None:
+            if type(size) is not int or not 0 < size <= net.MAX_APK:
+                raise UploadError(413, "Выберите непустой APK до 1 ГБ")
+            if (not isinstance(client, str) or not HEX.fullmatch(client)
+                    or not isinstance(fingerprint, str) or not DIGEST.fullmatch(fingerprint)
+                    or not isinstance(package, str) or len(package) > 200):
+                raise UploadError(400, "Неверные сведения о файле")
+            if not isinstance(name, str) or not isinstance(filename, str) or not filename or len(filename) > 255:
+                raise UploadError(400, "Неверное имя файла")
         with LOCK, store.tx(c):
             self.cleanup(c, now)
             if (not c.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone()
@@ -233,11 +250,11 @@ class Uploads:
                 c.execute("INSERT INTO android_upload_clients VALUES (?,?,?)", (user_id, client, previous["id"]))
                 return self.view(previous)
             moment, rows = datetime.fromisoformat(now), c.execute("SELECT * FROM android_uploads").fetchall()
-            mine = [item for item in rows if item["user_id"] == user_id and item["job_id"] is None]
-            if len(mine) >= 2 or sum(self.reserved(item, moment) for item in mine) + size > USER_RESERVED:
+            quota = self._quota(rows, user_id, moment, size, resuming=False)
+            if quota == "user":
                 raise UploadError(429, "Завершите или отмените предыдущую загрузку перед началом новой. "
                                        "Незавершённые загрузки — на странице «Добавить»")
-            if sum(self.reserved(item, moment) for item in rows) + size > MAX_RESERVED:
+            if quota == "server":
                 raise UploadError(429, "Место для загрузок на сервере сейчас занято другими передачами. Повторите "
                                        "позже; владелец может отменить брошенные загрузки на странице «Добавить»")
             self.room(2 * size, NO_ROOM)  # части и собранный из них файл
@@ -261,10 +278,18 @@ class Uploads:
             row = self.get(c, row["id"], row["user_id"], row["shelf_id"], now)
             if row["job_id"] is not None:
                 return self.view(row)
-            count = math.ceil(row["size"] / CHUNK_SIZE)
-            if not 0 <= index < count or len(raw) != min(CHUNK_SIZE, row["size"] - index * CHUNK_SIZE):
+            if core is not None:
+                status = core.check_part(row["size"], index, CHUNK_SIZE, raw, digest)
+            elif not 0 <= index < math.ceil(row["size"] / CHUNK_SIZE) or len(raw) != min(
+                    CHUNK_SIZE, row["size"] - index * CHUNK_SIZE):
+                status = 400
+            elif not DIGEST.fullmatch(digest) or hashlib.sha256(raw).hexdigest() != digest:
+                status = 422
+            else:
+                status = 200
+            if status == 400:
                 raise UploadError(400, "Неверный размер или номер части файла")
-            if not DIGEST.fullmatch(digest) or hashlib.sha256(raw).hexdigest() != digest:
+            if status == 422:
                 raise UploadError(422, "Контрольная сумма части файла не совпала")
             parts = json.loads(row["parts"])
             key = str(index)
@@ -276,10 +301,10 @@ class Uploads:
             if moment - datetime.fromisoformat(row["updated_at"]) >= EMPTY_TTL:
                 # затихшая держала только полученное: продолжить — снова занять весь размер, если место есть
                 others = c.execute("SELECT * FROM android_uploads WHERE id<>?", (row["id"],)).fetchall()
-                mine = [item for item in others if item["user_id"] == row["user_id"] and item["job_id"] is None]
-                if sum(self.reserved(item, moment) for item in mine) + row["size"] > USER_RESERVED:
+                quota = self._quota(others, row["user_id"], moment, row["size"], resuming=True)
+                if quota == "user":
                     raise UploadError(429, "Завершите или отмените другую загрузку перед продолжением этой")
-                if sum(self.reserved(item, moment) for item in others) + row["size"] > MAX_RESERVED:
+                if quota == "server":
                     raise UploadError(507, NO_ROOM_PART)
             self.room(row["size"] - self.received(row) + row["size"], NO_ROOM_PART)  # оставшиеся части и сборка
             folder = self.folder(row["id"])
@@ -297,6 +322,20 @@ class Uploads:
             finally:
                 temp.unlink(missing_ok=True)
             return self.view(self.get(c, row["id"], row["user_id"], row["shelf_id"], now))
+
+    @staticmethod
+    def _assemble(folder, parts, size):
+        if core is not None:
+            return core.assemble_upload(folder, size, CHUNK_SIZE, parts)
+        with (folder / "assembled.tmp").open("xb") as output:
+            for index in range(math.ceil(size / CHUNK_SIZE)):
+                path = folder / f"{index}.part"
+                raw = path.read_bytes() if path.is_file() else b""
+                if hashlib.sha256(raw).hexdigest() != parts[str(index)]:
+                    return index
+                output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
 
     def finish(self, c, row, now: str) -> dict:
         with LOCK:
@@ -316,19 +355,13 @@ class Uploads:
             queued = False
             try:
                 with writing(row["id"], row["size"]):
-                    with temp.open("wb") as output:
-                        for index in range(count):
-                            path = folder / f"{index}.part"
-                            raw = path.read_bytes() if path.is_file() else b""
-                            if hashlib.sha256(raw).hexdigest() != parts[str(index)]:
-                                del parts[str(index)]
-                                with LOCK:
-                                    c.execute("UPDATE android_uploads SET parts=?,updated_at=? WHERE id=?",
-                                              (json.dumps(parts), now, row["id"]))
-                                raise UploadError(409, "Сохранённая часть повреждена. Продолжите загрузку: повторится только эта часть")
-                            output.write(raw)
-                        output.flush()
-                        os.fsync(output.fileno())
+                    bad = self._assemble(folder, parts, row["size"])
+                    if bad is not None:
+                        del parts[str(bad)]
+                        with LOCK:
+                            c.execute("UPDATE android_uploads SET parts=?,updated_at=? WHERE id=?",
+                                      (json.dumps(parts), now, row["id"]))
+                        raise UploadError(409, "Сохранённая часть повреждена. Продолжите загрузку: повторится только эта часть")
                     os.replace(temp, dest)
                 with store.tx(c):
                     if (not c.execute("SELECT 1 FROM users WHERE id=?", (row["user_id"],)).fetchone()

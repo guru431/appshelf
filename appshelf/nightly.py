@@ -14,6 +14,7 @@ import traceback
 from collections import Counter
 from datetime import datetime, timedelta
 
+from ._native import core
 from . import integrity, notify, people, removed, store
 from .android import db as android_db, fetch as android_fetch
 from .ipatool import SessionExpired
@@ -71,14 +72,12 @@ def _run(env: Env, c) -> str:
             for google in people.google_of(c, user.id):
                 if google.play == "expired":
                     android_fetch.mail_play_expired(env, c, google.id)
-    accounts = [a for a in all_accounts if a.session == "ok"]
-    if not accounts:
-        apple = NO_LOGIN
+    weekday = datetime.fromisoformat(env.now()).weekday()
+    if core is not None:
+        checks = [(all_accounts[i], full) for i, full in core.nightly_accounts(all_accounts, weekday)]
     else:
-        # справочник удалённых целиком (~480 запросов к Apple) — раз в неделю на Apple ID, в «свой» день недели
-        weekday = datetime.fromisoformat(env.now()).weekday()
-        apple = SEP.join(f"{a.email}: {_run_account(env, c, a, work, full=a.id % 7 == weekday)}" for a in accounts)
-    # Android-полкам вход в Apple ID не нужен — их проверяем и без него (spec 2026-10-28 §9)
+        checks = [(a, a.id % 7 == weekday) for a in all_accounts if a.session == "ok"]
+    apple = SEP.join(f"{a.email}: {_run_account(env, c, a, work, full=full)}" for a, full in checks) or NO_LOGIN
     android = android_fetch.check_all(env, c, work / "android")
     try:
         digests(env, c)
@@ -190,6 +189,8 @@ def _run_account(env: Env, c, acct, work, full: bool) -> str:
 def _unchanged(c, aid, app, current) -> bool:
     if people.get_account(c, aid) is None:
         raise store.AccountGone(aid)
+    if core is not None:
+        return core.nightly_unchanged(c, store, aid, app, current)
     app_id = app["app_id"]
     fresh = c.execute("SELECT * FROM apps WHERE account_id=? AND app_id=?", (aid, app_id)).fetchone()
     return (fresh == app and store.current_version(c, aid, app_id) == current
@@ -199,6 +200,8 @@ def _unchanged(c, aid, app, current) -> bool:
 def result_for(result: str, email: str) -> str:
     """Итог для полки одного Apple ID: его часть «<email>: …» без адреса — адреса других Apple ID участникам не
     показываем. Итог без адресов (пропущена целиком, прогон до перехода на несколько Apple ID) — как есть."""
+    if core is not None:
+        return core.result_for(result, email, SEP, INTEGRITY, NOT_IN_RUN)
     prefix = f"{email}: "
     apple_parts = [part for part in result.split(SEP) if not part.startswith(("Android: ", INTEGRITY))]
     for part in apple_parts:
@@ -239,36 +242,44 @@ def digests(env: Env, c) -> int:
         public = android_db.public_shelf(c) if user.role == people.OWNER else None
         if public is not None:
             shelves.append(("Публичная Android-полка", ANDROID_NEW, public.id))
-        parts = []
-        for title, query, shelf_id in shelves:
-            rows = sorted(c.execute(query, (shelf_id, since)).fetchall(), key=lambda r: r["name"].casefold())
-            if rows:
-                if query == APPLE_NEW:
-                    url, field = f"/?os=apple&account={shelf_id}", "app_id"
-                else:
-                    url = "/android/public?" if public and shelf_id == public.id else f"/android?person={user.id}"
-                    field = "package"
-                link = env.cfg.public_base + url + ("q=" if url.endswith("?") else "&q=")
-                parts.append(title + ":\n" + "".join(
-                    f"  {r['name']} {r['version']}\n  {link}{r[field]}\n" for r in rows))
-        expired = [] if user.role == people.OWNER else (
-            [f"  Apple ID {a.email} — вход истёк\n" for a in accounts if a.session == "expired"] +
-            [f"  Google Play {g.email} — подключение истекло\n" for g in people.google_of(c, user.id)
-             if g.play == "expired"])
+        if core is not None:
+            parts = core.digest_parts(c, shelves, APPLE_NEW, since, env.cfg.public_base, user.id,
+                                      public.id if public else None)
+            expired = [] if user.role == people.OWNER else core.digest_expired(accounts, people.google_of(c, user.id))
+        else:
+            parts = []
+            for title, query, shelf_id in shelves:
+                rows = sorted(c.execute(query, (shelf_id, since)).fetchall(), key=lambda r: r["name"].casefold())
+                if rows:
+                    if query == APPLE_NEW:
+                        url, field = f"/?os=apple&account={shelf_id}", "app_id"
+                    else:
+                        url = "/android/public?" if public and shelf_id == public.id else f"/android?person={user.id}"
+                        field = "package"
+                    link = env.cfg.public_base + url + ("q=" if url.endswith("?") else "&q=")
+                    parts.append(title + ":\n" + "".join(
+                        f"  {r['name']} {r['version']}\n  {link}{r[field]}\n" for r in rows))
+            expired = [] if user.role == people.OWNER else (
+                [f"  Apple ID {a.email} — вход истёк\n" for a in accounts if a.session == "expired"] +
+                [f"  Google Play {g.email} — подключение истекло\n" for g in people.google_of(c, user.id)
+                 if g.play == "expired"])
         to = env.cfg.mail_to if user.role == people.OWNER else _address(c, user.id)
         if not (parts or expired):
             c.execute("DELETE FROM state WHERE key=?", (pending,))
         if not (parts or expired) or not to:
             store.set_state(c, result_key, "нет адреса для рассылки" if not to else "нет новых версий или запросов на вход")
             continue
-        blocks = []
-        if expired:
-            blocks.append("Требует входа — новые версии с этих аккаунтов не скачиваются:\n" + "".join(expired) +
-                          f"Войти заново: {env.cfg.public_base}/apple\n")
-        if parts:
-            blocks.append(f"Новые версии на ваших полках с {since[:10]}:\n\n" + "\n".join(parts))
-        body = ("\n".join(blocks) +
-                f"\nОткрыть полки: {env.cfg.public_base}/\nОтключить эти письма: {env.cfg.public_base}/settings\n")
+        if core is not None:
+            body = core.digest_body(env.cfg.public_base, since, parts, expired)
+        else:
+            blocks = []
+            if expired:
+                blocks.append("Требует входа — новые версии с этих аккаунтов не скачиваются:\n" + "".join(expired) +
+                              f"Войти заново: {env.cfg.public_base}/apple\n")
+            if parts:
+                blocks.append(f"Новые версии на ваших полках с {since[:10]}:\n\n" + "\n".join(parts))
+            body = ("\n".join(blocks) +
+                    f"\nОткрыть полки: {env.cfg.public_base}/\nОтключить эти письма: {env.cfg.public_base}/settings\n")
         store.set_state(c, pending, since)
         try:
             env.send(DIGEST_SUBJECT if parts else DIGEST_LOGIN_SUBJECT, body, to)
@@ -313,12 +324,15 @@ def _finish(env: Env, c, result: str) -> str:
     with store.tx(c):
         store.set_state(c, "nightly_last", now)
         store.set_state(c, "nightly_result", result)
-    env.cfg.status_dir.mkdir(parents=True, exist_ok=True)
-    stamp = env.cfg.status_dir / STAMP
-    pending = stamp.with_suffix(".tmp")
-    try:
-        pending.write_text(now + "\n", encoding="utf-8")
-        os.replace(pending, stamp)
-    finally:
-        pending.unlink(missing_ok=True)
+    if core is not None:
+        core.write_stamp(env.cfg.status_dir / STAMP, now, os.replace)
+    else:
+        env.cfg.status_dir.mkdir(parents=True, exist_ok=True)
+        stamp = env.cfg.status_dir / STAMP
+        pending = stamp.with_suffix(".tmp")
+        try:
+            pending.write_text(now + "\n", encoding="utf-8")
+            os.replace(pending, stamp)
+        finally:
+            pending.unlink(missing_ok=True)
     return result

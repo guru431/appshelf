@@ -11,6 +11,9 @@ __pycache__/
 .venv/
 *.egg-info/
 build/
+/native/target/
+/appshelf/_appshelf*.pyd
+/appshelf/_appshelf*.so
 # Project-local task artifacts
 .tmp/
 output/

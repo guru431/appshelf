@@ -19,6 +19,8 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+from .._native import core
+
 MAX_APK = 1 << 30
 MAX_JSON = 5 << 20
 MAX_REDIRECTS = 5
@@ -64,6 +66,8 @@ class Meta:
 
 def safe_project_path(path: str) -> bool:
     """Check path segments before and after URL decoding, including escaped separators."""
+    if core is not None:
+        return core.src_safe_project_path(path)
     for _ in range(3):
         if "\\" in path or re.search(r"%2f|%5c", path, re.I) or any(p in (".", "..") for p in path.split("/")):
             return False
@@ -125,7 +129,12 @@ def tunnel(proxy: str, host: str, port: int, timeout: float, dial=socket.create_
     except OSError as e:
         raise fail(f"{e.__class__.__name__}: {e.strerror or e}") from None
     try:
-        if u.scheme == "socks5h":
+        if core is not None:
+            try:
+                core.src_proxy(sock, host, port, user, password, u.scheme == "socks5h")
+            except ValueError as e:
+                raise fail(str(e)) from None
+        elif u.scheme == "socks5h":
             _socks5(sock, host, port, user, password, fail)
         else:
             _connect_tunnel(sock, host, port, user, password, fail)
@@ -387,8 +396,11 @@ class Http:
             conn = self.connect(u.hostname, ip, u.port or 443, self.ctx, min(self.timeout, left))
             conn.deadline = (deadline, self.clock)
             try:
-                target = urllib.parse.quote((u.path or "/") + (f"?{u.query}" if u.query else ""),
-                                            safe="/%:@!?$&'()*+,;=-._~[]")
+                if core is not None:
+                    target = core.src_target(u.path, u.query)
+                else:
+                    target = urllib.parse.quote((u.path or "/") + (f"?{u.query}" if u.query else ""),
+                                                safe="/%:@!?$&'()*+,;=-._~[]")
                 conn.request(method, target, body, {"User-Agent": USER_AGENT, **headers})
                 resp = conn.getresponse()
             except FetchError:  # прокси не пустил (tunnel)
@@ -406,9 +418,14 @@ class Http:
             _close(resp, conn)
             url = join_link(url, location)
             redirected = check_url(url)
-            if (u.hostname, u.port or 443) != (redirected.hostname, redirected.port or 443):
-                headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}
-            if resp.status in (301, 302, 303) and method == "POST":
+            origin, target = (u.hostname, u.port or 443), (redirected.hostname, redirected.port or 443)
+            if core is not None:
+                headers, as_get = core.src_redirect(origin, target, resp.status, method, headers)
+            else:
+                if origin != target:
+                    headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}
+                as_get = resp.status in (301, 302, 303) and method == "POST"
+            if as_get:
                 method, body = "GET", None
         raise FetchError(f"слишком много переадресаций (больше {MAX_REDIRECTS})")
 

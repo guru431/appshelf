@@ -11,6 +11,7 @@ from fastapi import File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from .. import jobs, people, store, webauth
+from .._native import core
 from ..android import db, fourpda
 from ..android.net import FetchError, SourceError
 from ..ipatool import IpatoolError
@@ -137,11 +138,16 @@ def register_routes(app, w, sessions, browser):
                 raise SourceError("Сессия слишком большая (не более 32 КБ)")
             data = json.loads(raw)
             if isinstance(data, list):
-                if any(not isinstance(c, dict) or not isinstance(c.get("domain"), str)
-                       or c["domain"].lstrip(".") != "4pda.to" for c in data):
+                if core is not None:
+                    cookies = core.src_forum_cookies(data)
+                elif all(isinstance(c, dict) and isinstance(c.get("domain"), str)
+                         and c["domain"].lstrip(".") == "4pda.to" for c in data):
+                    cookies = {c["name"]: c["value"] for c in data}
+                else:
+                    cookies = None
+                if cookies is None:
                     raise SourceError("В файле должны быть только cookies 4pda.to")
-                data = {"cookies": {c["name"]: c["value"] for c in data},
-                        "user_agent": user_agent or request.headers.get("user-agent", "")}
+                data = {"cookies": cookies, "user_agent": user_agent or request.headers.get("user-agent", "")}
             save(request, uid, sessions.parse(json.dumps(data).encode()))
         except (ValueError, TypeError, KeyError):
             return connect_page(request, uid, "Не удалось прочитать файл сессии", 400)
@@ -176,8 +182,7 @@ def register_routes(app, w, sessions, browser):
         def topic_id(url):
             return parse_qs(urlsplit(url).query).get("showtopic", [""])[0]
 
-        chosen = set()
-        current_topic = topic_id(topic)
+        stored = []
         with w.conn() as c:
             shelf = db.shelf_for_user(c, uid)
             if shelf is None:
@@ -185,8 +190,11 @@ def register_routes(app, w, sessions, browser):
             for ref, page in c.execute("SELECT source_ref, source_page FROM android_apps "
                                        "WHERE shelf_id=? AND source='fourpda'", (shelf.id,)):
                 with suppress(SourceError):  # старые ссылки могут не пройти нынешнюю проверку
-                    if topic_id(fourpda.topic_url(page)) == current_topic:
-                        chosen.add(fourpda.file_url(ref))
+                    stored.append((fourpda.file_url(ref), fourpda.topic_url(page)))
+        if core is not None:
+            return core.src_forum_marks(topic, stored, [f.url for f in files])
+        current_topic = topic_id(topic)
+        chosen = {ref for ref, page in stored if topic_id(page) == current_topic}
         out = {f.url: "на полке" for f in files if f.url in chosen}
         if chosen:
             latest = max(map(attachment, chosen))

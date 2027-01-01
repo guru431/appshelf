@@ -22,6 +22,7 @@ from copy import copy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .._native import core
 from ..apk import PACKAGE_RE
 from ..safezip import read_member, zip_directory
 from ..ipatool import IpatoolError, hold
@@ -60,6 +61,11 @@ def split_ref(ref: str) -> tuple[str, int | None]:
 
 
 def build_ref(ref: str) -> tuple[str, int | None, str]:
+    if core is not None:
+        try:
+            return core.src_build_ref(ref)
+        except ValueError as e:
+            raise SourceError(str(e)) from None
     package, sep, code = ref.partition("@")
     code, marker, digest = code.partition("@")
     if not PACKAGE_RE.fullmatch(package) or sep and (len(code) > 20 or not code.isascii() or not code.isdigit()):
@@ -82,6 +88,8 @@ class Build:
 
     @property
     def arm_rank(self) -> int:
+        if core is not None:
+            return core.src_arm_rank(self.abis)
         return 0 if not self.abis else 1 if "arm64-v8a" in self.abis else 2 if "armeabi-v7a" in self.abis or "armeabi" in self.abis else 3
 
 
@@ -101,6 +109,8 @@ class App:
 
     def choices(self) -> tuple[Build, ...]:
         """По одной совместимой сборке каждой версии, новые сверху."""
+        if core is not None:
+            return tuple(self.builds[i] for i in core.src_choices(self.builds))
         found = {}
         for build in sorted(self.builds, key=lambda b: (-b.code, b.arm_rank)):
             if build.arm_rank < 3 and (build.name not in found or build.arm_rank < found[build.name].arm_rank):
@@ -108,7 +118,10 @@ class App:
         return tuple(sorted(found.values(), key=lambda b: -b.code))
 
     def select(self, code: int | None = None, digest: str = "") -> Build:
-        if code is not None:
+        if core is not None:
+            i = core.src_select(self.builds, self.suggested, code, digest)
+            found = self.builds[i] if i is not None else None
+        elif code is not None:
             builds = sorted(self.builds, key=lambda b: b.arm_rank)
             found = next((b for b in builds if b.code == code and (not digest or b.sha256 == digest)), None)
         else:
@@ -220,15 +233,22 @@ class Catalog:
                 headers={"Accept-Encoding": "gzip"}, max_bytes=MAX_INDEX)
             if status != 200:
                 raise FetchError(f"каталог F-Droid ответил {status}")
-            if headers.get("content-encoding", "").lower() == "gzip":
+            compressed = headers.get("content-encoding", "").lower() == "gzip"
+            if core is not None:
                 try:
-                    with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
-                        body = stream.read(MAX_INDEX + 1)
-                except (OSError, EOFError, zlib.error):
-                    raise SourceError("сжатый каталог F-Droid повреждён") from None
-            if len(body) != meta["size"] or hashlib.sha256(body).hexdigest() != meta["sha256"]:
-                raise SourceError("каталог F-Droid не совпал с SHA-256 подписанного entry")
-            apps = parse_v2(body)
+                    apps = core.src_fd_verified(body, compressed, MAX_INDEX, meta["size"], meta["sha256"], App, Build)
+                except ValueError as e:
+                    raise SourceError(str(e)) from None
+            else:
+                if compressed:
+                    try:
+                        with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+                            body = stream.read(MAX_INDEX + 1)
+                    except (OSError, EOFError, zlib.error):
+                        raise SourceError("сжатый каталог F-Droid повреждён") from None
+                if len(body) != meta["size"] or hashlib.sha256(body).hexdigest() != meta["sha256"]:
+                    raise SourceError("каталог F-Droid не совпал с SHA-256 подписанного entry")
+                apps = parse_v2(body)
         else:
             apps = _parse_v1(entry)
         checked_at = self.wall_clock()
@@ -248,6 +268,12 @@ class Catalog:
         try:
             if self.cache.stat().st_size > MAX_INDEX:
                 raise ValueError()
+            if core is not None:
+                self._timestamp, checked, self._apps = core.src_fd_load(
+                    self.cache.read_bytes(), self.repo, self.signer, App, Build)
+                if self._apps is not None:
+                    self._until = self._deadline(self._timestamp, checked)
+                return
             data = json.loads(self.cache.read_bytes())
             if data["schema"] != 1 or data["repo"] != self.repo or data["signer"] != self.signer:
                 raise ValueError()
@@ -273,12 +299,17 @@ class Catalog:
                 saved = json.loads(self.cache.read_bytes())
                 if int(saved["timestamp"]) > timestamp:
                     raise SourceError("откат версии каталога F-Droid")
-            data = {"schema": 1, "verified_entry": True, "repo": self.repo, "signer": self.signer, "timestamp": timestamp,
-                    "checked_at": checked_at, "apps": {p: asdict(a) for p, a in apps.items()}}
             fd, name = tempfile.mkstemp(dir=self.cache.parent, suffix=".partial")
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    json.dump(data, output, ensure_ascii=False, separators=(",", ":"))
+                options = {} if core is not None else {"encoding": "utf-8"}
+                with os.fdopen(fd, "wb" if core is not None else "w", **options) as output:
+                    if core is not None:
+                        output.write(core.src_fd_cache(apps, self.repo, self.signer, timestamp, checked_at))
+                    else:
+                        data = {"schema": 1, "verified_entry": True, "repo": self.repo, "signer": self.signer,
+                                "timestamp": timestamp, "checked_at": checked_at,
+                                "apps": {p: asdict(a) for p, a in apps.items()}}
+                        json.dump(data, output, ensure_ascii=False, separators=(",", ":"))
                     output.flush()
                     os.fsync(output.fileno())
                 os.replace(name, self.cache)
@@ -293,6 +324,10 @@ class Catalog:
         return app, app.select(code, digest)
 
     def search(self, query: str, wait=lambda: None, limit: int = 15, *, all_architectures=False) -> list[App]:
+        if core is not None:
+            apps = self.apps(wait, allow_stale=True)
+            packages = core.src_fd_search(apps, query.casefold(), all_architectures)
+            return [apps[p] for p in packages[:limit]]
         words = query.casefold().split()
         matches = [a for a in self.apps(wait, allow_stale=True).values()
                    if (a.choices() or all_architectures and a.builds)
@@ -303,8 +338,11 @@ class Catalog:
     def download(self, build: Build, dest: Path, wait=lambda: None) -> None:
         wait()
         self.http.download(self.repo + urllib.parse.quote(build.filename), dest)
-        with dest.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        if core is not None:
+            digest = core.file_digest(dest)
+        else:
+            with dest.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
         if digest != build.sha256:
             dest.unlink(missing_ok=True)
             raise SourceError("APK из F-Droid не совпал с SHA-256 в каталоге")
@@ -388,6 +426,8 @@ def parse(raw: bytes) -> dict[str, App]:
 
 def _parse_v1(data: dict) -> dict[str, App]:
     try:
+        if core is not None:
+            return core.src_fd_v1(data, App, Build)
         apps = {}
         for meta in data["apps"]:
             package = meta["packageName"]
@@ -410,13 +450,15 @@ def _parse_v1(data: dict) -> dict[str, App]:
             apps[package] = App(package, str(name), str(meta.get("sourceCode", "")),
                                 int(meta.get("suggestedVersionCode") or 0), tuple(builds))
         return apps
-    except (ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+    except (ValueError, KeyError, TypeError, OverflowError, AttributeError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
         raise SourceError("каталог F-Droid ответил в неизвестном формате") from None
 
 
 def parse_v2(raw: bytes) -> dict[str, App]:
     """Normalize the authenticated v2 format to the same small catalog used by the shelf."""
     try:
+        if core is not None:
+            return core.src_fd_v2(raw, App, Build)
         data = json.loads(raw)
         apps = {}
         for package, app in data["packages"].items():

@@ -117,6 +117,33 @@ def test_new_code_goes_live_only_after_checks_and_pip():
     assert text.index("pip\" install") < swap and "--no-deps --force-reinstall" in text
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(not BASH, reason="deployment scripts require Bash")
+def test_native_build_is_staged_and_an_error_blocks_the_swap(tmp_path):
+    text = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    assert text.index('build_engine "$(env_value') < text.index("systemctl stop appshelf-nightly.timer")
+    assert text.index('build_engine "$(env_value') < text.index("package_pending=1")
+    function = re.search(r"(?ms)^build_engine\(\) \{.*?^\}", text).group()
+    script = function + """
+R="$1"
+NEW="$R/.incoming"
+PATH="$R"
+build_engine auto
+build_engine python
+if build_engine wrong; then exit 10; fi
+if build_engine rust; then exit 11; fi
+"""
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.parent.mkdir(parents=True)
+    fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >> "$BUILD_LOG"\nexit 1\n', encoding="utf-8", newline="\n")
+    fake.chmod(0o755)
+    log = tmp_path / "build.log"
+    result = subprocess.run([BASH, "-euo", "pipefail", "-c", script, "test", tmp_path.as_posix()],
+                            env={**os.environ, "BUILD_LOG": log.as_posix()}, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["-I", (tmp_path / ".incoming" / "native" / "build.py").as_posix()]
+
+
 def test_failed_swap_puts_previous_code_back():
     # mv, упавший посреди подмены, оставлял на диске смесь нового и прежнего кода
     text = (DEPLOY / "install.sh").read_text(encoding="utf-8")

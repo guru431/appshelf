@@ -16,6 +16,7 @@ from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from .._native import core
 from .. import ipatool, jobs, notify, people, removed, store, webauth
 from ..android import net, play
 from ..android.sources import Sources
@@ -133,22 +134,36 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
                 return await app(scope, receive, send)
             request = Request(scope)
             path = scope["path"]
-            upload = UPLOAD_FORM_RE.fullmatch(path)
-            if re.fullmatch(r"/android/(public/)?uploads/[^/]+/parts/[^/]+", path):
+            types = request.headers.getlist("content-type")
+            if core is not None:
+                kind = core.request_kind(path, types)
+                upload, part, forbidden = kind == "file", kind == "part", kind == "forbidden"
+            else:
+                upload = UPLOAD_FORM_RE.fullmatch(path)
+                part = re.fullmatch(r"/android/(public/)?uploads/[^/]+/parts/[^/]+", path)
+                forbidden = not upload and not re.fullmatch(r"/fourpda/[^/]+/import", path) and any(
+                    value.lower().lstrip().startswith("multipart/") for value in types)
+            if part:
                 return await app(scope, receive, send)  # raw body capped by limited_body(CHUNK_SIZE)
-            if not upload and not re.fullmatch(r"/fourpda/[^/]+/import", path) and any(
-                    value.lower().lstrip().startswith("multipart/") for value in request.headers.getlist("content-type")):
+            if forbidden:
                 return await PlainTextResponse("Файлы здесь не принимаются", 415)(scope, receive, send)
             remaining = net.MAX_APK + MULTIPART_OVERHEAD if upload else 128 * 1024
             too_big = android.TOO_BIG if upload else "Слишком большой запрос"
             length = request.headers.get("content-length")
             if length is not None:
-                if not length.isascii() or not length.isdigit():
+                if core is not None:
+                    code, remaining = core.request_length(length, remaining)
+                elif not length.isascii() or not length.isdigit():
+                    code = 400
+                else:
+                    length = length.lstrip("0") or "0"
+                    code = 413 if len(length) > 10 or int(length) > remaining else 200
+                    if code == 200:
+                        remaining = int(length)
+                if code == 400:
                     return await PlainTextResponse("Неверный Content-Length", 400)(scope, receive, send)
-                length = length.lstrip("0") or "0"
-                if len(length) > 10 or int(length) > remaining:
+                if code == 413:
                     return await PlainTextResponse(too_big, 413)(scope, receive, send)
-                remaining = int(length)
 
             async def limited_receive():
                 nonlocal remaining
@@ -181,13 +196,17 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         # cookie браузер подставляет и в межсайтовые запросы: POST сверяем по Origin с адресом сайта. Не с
         # X-Forwarded-Host: Apache дописывает свой к присланному клиентом, а Host от Apache — localhost сокета
         origin = request.headers.get("origin")
-        if origin == "null" and request.headers.get("sec-fetch-site") == "same-origin":
-            # Referrer-Policy: no-referrer превращает Origin своего POST в null — страницы задают same-origin сами
-            # (meta в base.html), это — для открытых до того; Sec-Fetch-Site ставит браузер, со страницы не подделать
-            origin = None
-        if request.method == "POST" and (request.headers.get("sec-fetch-site") not in (None, "same-origin", "none")
-                                         or origin is not None and origin_of(origin) != site):
-            return PlainTextResponse("Forbidden: cross-origin POST", status_code=403)
+        if request.method == "POST":
+            fetch_site = request.headers.get("sec-fetch-site")
+            if core is not None:
+                allowed = core.same_origin(fetch_site, origin, site, origin_of)
+            else:
+                if origin == "null" and fetch_site == "same-origin":
+                    # Старые страницы с Referrer-Policy: no-referrer (Sec-Fetch-Site ставит браузер).
+                    origin = None
+                allowed = fetch_site in (None, "same-origin", "none") and (origin is None or origin_of(origin) == site)
+            if not allowed:
+                return PlainTextResponse("Forbidden: cross-origin POST", status_code=403)
         response = await call_next(request)
         # и для ответов без страницы (скрипт service worker); глобальный заголовок Apache может его заменить —
         # тогда страницы держит meta
@@ -218,10 +237,15 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             return PlainTextResponse(NO_APPLE_ID, status_code=409)
         if (kind := mutation_kind(path)) and (request.method == "POST" or kind in request.query_params):
             values = request.query_params.getlist(kind)
-            if len(values) != 1 or not re.fullmatch("[0-9]{1,19}", values[0]):
-                return PlainTextResponse("Контекст полки устарел. Обновите страницу и повторите действие.", status_code=409)
             targets = request.state.accounts if kind == "account" else request.state.users
-            target = next((x for x in targets if x.id == int(values[0])), None)
+            if core is not None:
+                code, index = core.shelf_target(values, [x.id for x in targets])
+                target = targets[index] if code == 200 else None
+            else:
+                code = 409 if len(values) != 1 or not re.fullmatch("[0-9]{1,19}", values[0]) else 200
+                target = next((x for x in targets if x.id == int(values[0])), None) if code == 200 else None
+            if code == 409:
+                return PlainTextResponse("Контекст полки устарел. Обновите страницу и повторите действие.", status_code=409)
             if target is None:
                 return PlainTextResponse("Нет доступа к указанной полке. Обновите страницу.", status_code=403)
             if kind == "account":
@@ -332,16 +356,20 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         else:
             if free < jobs.BANNER_FREE:
                 banners.append(f"Мало места: свободно {free / GB:.1f} ГБ.")
-        statuses = json.dumps({str(x.app_id): x.status for x in apps})
         since = datetime.fromisoformat(now()) - timedelta(days=NEW_VERSION_DAYS)
-        fresh = {x.app_id for x in apps if (x.previous is not None or x.app_id in updated)
-                 and datetime.fromisoformat(x.current["downloaded_at"]) >= since}
-        # метки над списком — те же условия, что у фильтров filter_shelf; только ненулевые
-        counts = {"recent": len(fresh),
-                  "errors": sum(x.status in ("error", "nolicense") or x.check_result == "error" for x in apps),
-                  "active": sum(x.status in ("queued", "downloading") for x in apps)}
+        if core is not None:
+            status_map, fresh, counts, checkable = core.apple_status(apps, updated, since)
+            statuses = json.dumps(status_map)
+        else:
+            statuses = json.dumps({str(x.app_id): x.status for x in apps})
+            fresh = {x.app_id for x in apps if (x.previous is not None or x.app_id in updated)
+                     and datetime.fromisoformat(x.current["downloaded_at"]) >= since}
+            # метки над списком — те же условия, что у фильтров filter_shelf; только ненулевые
+            counts = {"recent": len(fresh),
+                      "errors": sum(x.status in ("error", "nolicense") or x.check_result == "error" for x in apps),
+                      "active": sum(x.status in ("queued", "downloading") for x in apps)}
+            checkable = any(x.current is not None and x.status in ("ok", "error") for x in apps)
         state_links = [(mode, label, counts[mode]) for mode, label in STATE_LINKS if counts[mode]]
-        checkable = any(x.current is not None and x.status in ("ok", "error") for x in apps)
         apps, filters = filter_shelf(apps, request, fresh)
         return w.page(request, "catalog.html", "catalog", status_code, apps=apps, banners=banners, nightly=nightly,
                       refreshing=refreshing, refresh_error=refresh_error, last=last,
@@ -404,14 +432,17 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
             busy = store.has_active_jobs(c, aid)
             checking, _ = store.removed_progress(c, aid)
         needle = q.strip().casefold()  # в Python: lower()/LIKE SQLite кириллицу не понимают
-        if needle:
-            alias = removed.search_terms()  # «vk» найдёт «ВКонтакте», «зенит» — скачанный клон «DriveFlow»
-            rows = [r for r in rows if matches(needle, alias, r["app_id"], r["name"], r["bundle_id"])]
+        alias = removed.search_terms() if needle else {}
         sort = sort if sort in HISTORY_SORTS else "name"
         label, default_dir, key = HISTORY_SORTS[sort]
         dir = dir if dir in ("asc", "desc") else default_dir
-        rows = sorted(rows, key=lambda r: (r["name"].casefold(),))       # стабильный второй ключ — название
-        rows = sorted(rows, key=key, reverse=dir == "desc")
+        if core is not None:
+            rows = core.history(rows, needle, alias, sort, dir == "desc", parse_app_id(needle))
+        else:
+            if needle:
+                rows = [r for r in rows if matches(needle, alias, r["app_id"], r["name"], r["bundle_id"])]
+            rows = sorted(rows, key=lambda r: (r["name"].casefold(),))  # стабильный второй ключ — название
+            rows = sorted(rows, key=key, reverse=dir == "desc")
         links = []
         for k, (lbl, kdir, _) in HISTORY_SORTS.items():
             ndir = ("asc" if dir == "desc" else "desc") if k == sort else kdir
@@ -438,34 +469,39 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         # техническая ошибка в последней проверке и в идущей: до id, ещё не спрошенного заново, идущая не дошла;
         # спрошенный заново стал «есть» или «нет в аккаунте» — эти статусы сильнее
         failed = set(deferred) | {i for p in (last, progress) if p for i in p.get("failed", [])}
-        items = []
-        for e in catalog:
-            row = rows.get(e["id"])
-            # добавленное по ссылке (manual) — не покупка, пока лицензию не подтвердит скачивание или справочник
-            if row is not None and row["source"] != "manual" and e["id"] not in no_license:
-                status = "owned"
-            else:
-                status = "missing" if e["id"] in no_license else "failed" if e["id"] in failed else "unknown"
-            # имя строки — только из IPA или DAAP (есть bundle id); заглушка по ссылке — «App Store <id>»
-            items.append({"id": e["id"], "name": row["name"] if row is not None and row["bundle_id"] else e["name"],
-                          "catalog_name": e["name"], "aliases": " ".join(e.get("aliases", [])),
-                          "version": row["version"] if row is not None else "",
-                          "version_at": row["version_at"] if row is not None else "", "status": status,
-                          "published": e["id"] in published, "deferred": deferred.get(e["id"], "")})
-        counts = {s: sum(1 for i in items if i["status"] == s) for s in ("owned", "missing", "unknown", "failed")}
-        # фильтр по состоянию; по умолчанию — что есть в аккаунте, если есть, иначе всё
-        if shown not in BLOCKED_FILTERS:
-            shown = "owned" if counts["owned"] else "all"
-        if shown != "all":
-            items = [i for i in items if i["status"] == shown]
-        needle = q.strip().casefold()
-        if exact := parse_app_id(needle):
-            items = [i for i in items if i["id"] == exact]
-        elif needle:
-            items = [i for i in items if needle in i["name"].casefold() or needle in i["catalog_name"].casefold()
-                     or needle in i["aliases"]]
-        order = {"owned": 0, "failed": 1, "unknown": 1, "missing": 2}
-        items.sort(key=lambda i: (order[i["status"]], i["name"].casefold()))
+        if core is not None:
+            items = core.blocked_rows(catalog, rows, no_license, failed, published, deferred)
+            needle = q.strip().casefold()
+            items, counts, shown = core.blocked(items, shown, needle, parse_app_id(needle))
+        else:
+            items = []
+            for e in catalog:
+                row = rows.get(e["id"])
+                # добавленное по ссылке (manual) — не покупка, пока лицензию не подтвердит скачивание или справочник
+                if row is not None and row["source"] != "manual" and e["id"] not in no_license:
+                    status = "owned"
+                else:
+                    status = "missing" if e["id"] in no_license else "failed" if e["id"] in failed else "unknown"
+                # имя строки — только из IPA или DAAP (есть bundle id); заглушка по ссылке — «App Store <id>»
+                items.append({"id": e["id"], "name": row["name"] if row is not None and row["bundle_id"] else e["name"],
+                              "catalog_name": e["name"], "aliases": " ".join(e.get("aliases", [])),
+                              "version": row["version"] if row is not None else "",
+                              "version_at": row["version_at"] if row is not None else "", "status": status,
+                              "published": e["id"] in published, "deferred": deferred.get(e["id"], "")})
+            counts = {s: sum(1 for i in items if i["status"] == s) for s in ("owned", "missing", "unknown", "failed")}
+            # фильтр по состоянию; по умолчанию — что есть в аккаунте, если есть, иначе всё
+            if shown not in BLOCKED_FILTERS:
+                shown = "owned" if counts["owned"] else "all"
+            if shown != "all":
+                items = [i for i in items if i["status"] == shown]
+            needle = q.strip().casefold()
+            if exact := parse_app_id(needle):
+                items = [i for i in items if i["id"] == exact]
+            elif needle:
+                items = [i for i in items if needle in i["name"].casefold() or needle in i["catalog_name"].casefold()
+                         or needle in i["aliases"]]
+            order = {"owned": 0, "failed": 1, "unknown": 1, "missing": 2}
+            items.sort(key=lambda i: (order[i["status"]], i["name"].casefold()))
         filters = [(s, label, counts[s] if s != "all" else sum(counts.values()))
                    for s, label in BLOCKED_FILTERS.items() if s != "failed" or counts[s] or shown == s]
         return w.page(request, "blocked.html", "blocked", status_code, items=items, counts=counts, q=q,
@@ -511,10 +547,14 @@ def create_app(cfg: Config, tools, *, new_tool=None, now=jobs.now_iso, clock=tim
         target = safe_next(target)
         with w.conn() as c:
             wanted = set(ids)
-            rows = [r for r in store.list_purchases(c, a.id) if r["app_id"] in wanted and not r["published"]]
+            if core is not None:
+                rows = core.publish_batch(c, store, a.id, wanted, confirm == "1", now)
+            else:
+                rows = [r for r in store.list_purchases(c, a.id) if r["app_id"] in wanted and not r["published"]]
+                if confirm == "1":
+                    for row in rows:
+                        store.publish(c, a.id, row["app_id"], now())
             if confirm == "1":
-                for row in rows:
-                    store.publish(c, a.id, row["app_id"], now())
                 return done(request, target)
         return w.page(request, "confirm.html", "history", question=f"Публикация для {a.email}",
                       batch=rows, action="/apps/batch", button=f"Опубликовать {len(rows)}", cancel=target,

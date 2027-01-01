@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from ._native import core
 from . import ipa, notify, people, removed, store
 from .android import db as android_db, fetch as android_fetch, fourpda, play, sources as android_sources
 from .config import GB, Config
@@ -184,6 +185,8 @@ def version_dir_name(c, aid: int, root: Path, app_id: int, version: str, externa
     Каталог на диске без строки не перезаписываем: его может ещё удалять завершающееся снятие с публикации
     (store.unpublish удаляет каталоги после COMMIT). Остаток жёсткого падения между os.replace и COMMIT поэтому
     остаётся сиротой на полке."""
+    if core is not None:
+        return core.version_dir_name(c, store.dir_in_use, aid, root, app_id, version, external_id)
     base = f"{app_id}-{SAFE_RE.sub('_', version) or 'v'}"
     name, n = base, 1
     while store.dir_in_use(c, aid, name) or (root / name).exists():
@@ -268,6 +271,8 @@ def fetch_version(env: Env, c, acct, app_id: int, work_root: Path) -> str:
 
 def ipa_complete(cfg, acct, version) -> bool:
     root = cfg.shelf_root(acct) / version["dir"]
+    if core is not None:
+        return core.ipa_complete(root, version["size"])
     app = root / "app.ipa"
     return (app.is_file() and app.stat().st_size == version["size"]
             and all((root / name).is_file() and (root / name).stat().st_size > 0
@@ -327,6 +332,8 @@ def account_removal(c, uid: int, *, aid: int | None = None, gid: int | None = No
     last = len(apple) + len(google) == 1
     shelf = android_db.shelf_for_user(c, uid)
     apps, versions = [], []
+    if core is not None:
+        return core.account_removal(c, store, uid, aid, gid, (apple, google), shelf.id if shelf else None)
     if last and shelf is not None:
         apps = sorted(r[0] for r in c.execute("SELECT package FROM android_apps WHERE shelf_id=?", (shelf.id,)))
         versions = sorted(store.version_snapshot(r) for r in c.execute(
@@ -479,6 +486,8 @@ def user_removal(c, uid: int):
     shelf = android_db.shelf_for_user(c, uid)
     apple = [(a.id, a.shelf, a.shelf_next) for a in people.accounts_of(c, uid)]
     google = sorted(g.id for g in people.google_of(c, uid))
+    if core is not None:
+        return core.user_removal(c, store, uid, apple, google, (shelf.id, shelf.shelf, shelf.shelf_next) if shelf else None)
     apps, versions = [], []
     for aid, *_ in apple:
         apps.extend((aid, r[0]) for r in c.execute("SELECT app_id FROM apps WHERE account_id=?", (aid,)))
@@ -583,22 +592,25 @@ def link_conflicts(c, keep_uid: int, gone_uid: int) -> tuple[list[dict], str]:
     if src is None or dst is None:
         return [], ""
 
-    def history(sid, pkg):
-        return [dict(v) for v in c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? ORDER BY id",
-                                           (sid, pkg))]
+    if core is not None:
+        rows = core.link_conflicts(c, src.id, dst.id)
+    else:
+        def history(sid, pkg):
+            return [dict(v) for v in c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? ORDER BY id",
+                                               (sid, pkg))]
 
-    for app in c.execute("SELECT a.* FROM android_apps a JOIN android_apps b ON a.package=b.package "
-                         "WHERE a.shelf_id=? AND b.shelf_id=? ORDER BY a.package", (src.id, dst.id)):
-        pkg = app["package"]
-        versions, kept = history(src.id, pkg), history(dst.id, pkg)
-        current = next((v for v in kept if v["role"] == "current"), None)
-        known = {v["sha256"] for v in kept}
-        for v in versions:
-            v["eligible"] = bool(current and v["role"] not in ("pending", "candidate") and v["sha256"] not in known
-                                 and v["signer"] == current["signer"] and v["version_code"] <= current["version_code"])
-            known.add(v["sha256"])
-        rows.append({"package": pkg, "name": app["name"], "paid": app["paid"], "versions": versions, "kept": kept,
-                     "current": current, "count": len(versions), "pinned": sum(v["pinned"] for v in versions)})
+        for app in c.execute("SELECT a.* FROM android_apps a JOIN android_apps b ON a.package=b.package "
+                             "WHERE a.shelf_id=? AND b.shelf_id=? ORDER BY a.package", (src.id, dst.id)):
+            pkg = app["package"]
+            versions, kept = history(src.id, pkg), history(dst.id, pkg)
+            current = next((v for v in kept if v["role"] == "current"), None)
+            known = {v["sha256"] for v in kept}
+            for v in versions:
+                v["eligible"] = bool(current and v["role"] not in ("pending", "candidate") and v["sha256"] not in known
+                                     and v["signer"] == current["signer"] and v["version_code"] <= current["version_code"])
+                known.add(v["sha256"])
+            rows.append({"package": pkg, "name": app["name"], "paid": app["paid"], "versions": versions, "kept": kept,
+                         "current": current, "count": len(versions), "pinned": sum(v["pinned"] for v in versions)})
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() if rows else ""
     return rows, digest
 
@@ -608,6 +620,14 @@ def link_space(cfg, c, keep_uid: int, gone_uid: int, selected=(), *, disk_free=N
     if src is None or dst is None:
         return None
     root = _archive(cfg)
+    if core is not None:
+        result = core.link_space(
+            c, src.id, dst.id, list(selected),
+            lambda v: _link_destination(c, root / src.shelf, root / dst.shelf, dst.id, v),
+            lambda: disk_free(root) if disk_free is not None else shutil.disk_usage(root).free, RESERVE)
+        if result is None:
+            raise LinkConfirmationChanged()
+        return result
     versions = c.execute("""SELECT v.* FROM android_versions v JOIN android_apps a
         ON a.shelf_id=v.shelf_id AND a.package=v.package
         WHERE v.shelf_id=? AND NOT EXISTS (
@@ -662,8 +682,11 @@ def link_users(cfg: Config, c, keep_uid: int, gone_uid: int, *, confirmed_confli
                     if confirmed_conflicts is not None and digest != confirmed_conflicts:
                         raise LinkConfirmationChanged()
                     selected, pins = set(selected) | set(pins), set(pins)
-                    eligible = {v["id"] for app in conflicts for v in app["versions"] if v["eligible"]}
-                    if not selected <= eligible:
+                    if core is not None:
+                        valid = core.link_selection(conflicts, selected, pins)
+                    else:
+                        valid = selected <= {v["id"] for app in conflicts for v in app["versions"] if v["eligible"]}
+                    if not valid:
                         raise LinkConfirmationChanged()
                     dst = android_db.shelf_for_user(c, keep_uid)
                     for app in conflicts:
@@ -739,6 +762,9 @@ def _merge_shelves(cfg: Config, c, src, dst, copied: list[Path]) -> None:
     """Пакеты src, которых нет на dst: карточка, версии и ждущие задания — на dst, каталоги — в корень dst (занятое
     строкой или на диске имя — android_db.version_dir). Совпавшие остаются у dst как были."""
     src_root, dst_root = cfg.archive / src.shelf, cfg.archive / dst.shelf
+    if core is not None:
+        return core.merge_shelves(c, android_db, src.id, dst.id,
+                                  lambda v: _copy_link_version(c, src_root, dst_root, dst.id, v, copied))
     theirs = {r["package"] for r in c.execute("SELECT package FROM android_apps WHERE shelf_id=?", (dst.id,))}
     for (pkg,) in c.execute("SELECT package FROM android_apps WHERE shelf_id=?", (src.id,)).fetchall():
         if pkg in theirs:
@@ -935,6 +961,8 @@ def merge_progress(prev: dict | None, cur: dict) -> dict:
     """Ход проверки справочника для jobs.progress — накопительно по проходам задания (уступила очередь, ждала входа,
     перезапуск службы). id с технической ошибкой нигде не запоминаются, и следующий проход спрашивает их снова:
     прежние ошибки из счёта уходят, остаются ошибки этого прохода."""
+    if core is not None:
+        return core.merge_progress(prev, cur)
     if prev:
         base = prev["done"] - prev["errors"]
         cur = {**cur, "done": base + cur["done"], "total": base + cur["total"],
@@ -994,7 +1022,16 @@ class Worker:
         deleted = set()
         for home in cfg.accounts_dir.glob("*"):
             aid = home.name.removeprefix(DELETED_HOME)
-            if home.name.startswith(".new-"):
+            if core is not None:
+                action = core.home_recovery(home.name, DELETED_HOME, aid in known, aid in buried,
+                                            aid in known and (cfg.accounts_dir / aid).exists())
+                if action == "restore":
+                    home.replace(cfg.accounts_dir / aid)
+                elif action in ("temporary", "deleted"):
+                    shutil.rmtree(home, ignore_errors=True)
+                    if action == "deleted":
+                        deleted.add(aid)
+            elif home.name.startswith(".new-"):
                 shutil.rmtree(home, ignore_errors=True)
             elif home.name.startswith(DELETED_HOME) and aid.isdigit():
                 if aid not in known:  # удаление Apple ID дошло до COMMIT, а каталог убрать не успели
@@ -1050,6 +1087,10 @@ class Worker:
 
     def take_job(self, c):
         """Приоритет человеку; платформы по очереди, фону — минимум один ID за ограниченный пакет действий."""
+        if core is not None:
+            platform, job, self._last_platform, self._interactive_count, self._background_slice = core.take_job(
+                c, store.take_job, android_db.take_job, self._last_platform, self._interactive_count, INTERACTIVE_BATCH)
+            return platform, job
         self._background_slice = False
         if self._interactive_count >= INTERACTIVE_BATCH:
             job = store.take_job(c, ("check_removed",))
@@ -1081,31 +1122,34 @@ class Worker:
             return
         table, job_id = self._unfinished
         with store.tx(c):
-            job = c.execute(f"SELECT * FROM {table} WHERE id=? AND status IN ('queued', 'running')",
-                            (job_id,)).fetchone()
-            if job is not None:
-                if table == "jobs":
-                    store.requeue_job(c, job_id)
-                    if job["app_id"] is not None:
-                        store.set_app_status(c, job["account_id"], job["app_id"], "queued")
-                else:
-                    lost = False
-                    if job["kind"] == "upload":
-                        try:
-                            path = json.loads(job["payload"] or "{}").get("path", "")
-                            lost = not path or not Path(path).exists()
-                        except (ValueError, TypeError, AttributeError):
-                            lost = True
-                    if lost:
-                        android_db.finish_job(c, job_id, "error", self.env.now(), android_fetch.UPLOAD_LOST)
+            if core is not None:
+                core.retry_job(c, table, job_id, store, android_db, android_fetch, self.env.now)
+            else:
+                job = c.execute(f"SELECT * FROM {table} WHERE id=? AND status IN ('queued', 'running')",
+                                (job_id,)).fetchone()
+                if job is not None:
+                    if table == "jobs":
+                        store.requeue_job(c, job_id)
+                        if job["app_id"] is not None:
+                            store.set_app_status(c, job["account_id"], job["app_id"], "queued")
                     else:
-                        android_db.requeue_job(c, job_id)
-                    if job["package"]:
+                        lost = False
+                        if job["kind"] == "upload":
+                            try:
+                                path = json.loads(job["payload"] or "{}").get("path", "")
+                                lost = not path or not Path(path).exists()
+                            except (ValueError, TypeError, AttributeError):
+                                lost = True
                         if lost:
-                            android_fetch.app_failed(c, job["shelf_id"], job["package"],
-                                                     android_fetch.SourceError(android_fetch.UPLOAD_LOST), self.env.now())
+                            android_db.finish_job(c, job_id, "error", self.env.now(), android_fetch.UPLOAD_LOST)
                         else:
-                            android_db.set_status(c, job["shelf_id"], job["package"], "queued")
+                            android_db.requeue_job(c, job_id)
+                        if job["package"]:
+                            if lost:
+                                android_fetch.app_failed(c, job["shelf_id"], job["package"],
+                                                         android_fetch.SourceError(android_fetch.UPLOAD_LOST), self.env.now())
+                            else:
+                                android_db.set_status(c, job["shelf_id"], job["package"], "queued")
         self._unfinished = None
 
     def run_job(self, c, job, acct) -> None:

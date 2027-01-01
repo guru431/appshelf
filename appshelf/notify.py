@@ -7,6 +7,7 @@ import subprocess
 import traceback
 from email.message import EmailMessage
 
+from ._native import core
 from . import store
 
 HOST = socket.gethostname()
@@ -69,6 +70,11 @@ def digest_enabled(c, uid: int) -> bool:
 
 
 def set_digest(c, uid: int, on: bool) -> None:
+    if core is not None:
+        if on:
+            return core.digest_setting(c, uid, True, DIGEST_OFF, DIGEST_PENDING)
+        with store.tx(c):
+            return core.digest_setting(c, uid, False, DIGEST_OFF, DIGEST_PENDING)
     if on:
         c.execute("DELETE FROM state WHERE key=?", (DIGEST_OFF + str(uid),))
     else:

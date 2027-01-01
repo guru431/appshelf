@@ -4,6 +4,33 @@
 
 При исправлении сначала воспроизведи сбой. Проверь затронутый модуль и быстрый набор. Для времени и внешних зависимостей используй подмены из [helpers.py](../tests/helpers.py) и [conftest.py](../tests/conftest.py). Если быстрый набор вышел за 60 с, повтори замер с `--durations=10`. Перед изменением маркеров сравни выборки `--collect-only` для обычного запуска и `-m integration`.
 
+## Rust
+
+Для разработки достаточно актуального стабильного Rust с Cargo, компоновщика и виртуального окружения из README.
+На Windows подходит MSVC с Build Tools или GNU. В Linux для `cargo test` нужна также библиотека разработки
+Python. Соберите расширение под той ОС и архитектурой, на которой будет работать процесс.
+
+```powershell
+cargo fmt --manifest-path native\Cargo.toml --check
+cargo clippy --locked --manifest-path native\Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path native\Cargo.toml --no-run
+.venv\Scripts\python -c "import subprocess; subprocess.run(['cargo', 'test', '--locked', '--manifest-path', 'native/Cargo.toml'], timeout=30, check=True)"
+.venv\Scripts\python native\build.py
+$env:APPSHELF_ENGINE = "rust"
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\python -m pytest -q -m "integration and not live"
+$env:APPSHELF_ENGINE = "python"
+.venv\Scripts\python -m pytest -q
+Remove-Item Env:APPSHELF_ENGINE
+```
+
+Для тестов Cargo на Windows выберите нужный интерпретатор через `PYO3_PYTHON` и добавьте каталог его
+`python3.dll` в PATH текущего процесса. Для быстрой отладки доступна сборка `native/build.py --debug`.
+В рабочей копии после изменения исходников Rust нужна новая сборка. Сборщик сверяет отпечаток исходников
+и наличие функций, вызываемых адаптерами. Перед заменой библиотеки на Windows закройте использующие её процессы.
+В CI быстрые тесты проходят в каждом режиме. Файлы `tests/test_rust_*.py` дополнительно проверяют совместимость
+при переключении между реализациями.
+
 ## Локальные наборы
 
 Эти команды работают без внешней сети. Запускай соответствующие строки после изменения интерфейса, обработки файлов или установки. Метка `browser` выбирает локальные сценарии Chrome, `live` — внешние запросы и SSH.

@@ -12,6 +12,7 @@ from functools import cache
 from importlib import resources
 
 from . import people, store
+from ._native import core
 from .ipatool import IpatoolError, LicenseNotFound, SessionExpired
 
 
@@ -28,6 +29,8 @@ def load() -> list[dict]:
 def search_terms() -> dict[int, str]:
     """id → поисковые слова одной строкой: название в справочнике и синонимы («vk вк» для ВКонтакте, «max макс» для
     МАКС). Название держит бренд клона («Банк Зенит (DriveFlow)»), а строка «Покупок» после скачивания — имя из IPA."""
+    if core is not None:
+        return core.pkg_removed_terms(load())
     return {a["id"]: " ".join([a["name"].casefold(), *a.get("aliases", [])]) for a in load()}
 
 
@@ -51,15 +54,52 @@ def check(env, c, acct, catalog: list[dict] | None = None, full: bool = False,
     rows = {r["app_id"]: r for r in store.list_purchases(c, acct.id)}
     skip = set() if full else store.no_license_ids(c, acct.id)
     apps = load() if catalog is None else catalog
+
+    def allowed(app_id):
+        return store.removed_retry_allowed(c, acct.id, app_id, acct.last_login_at, env.now())
+
+    def refresh(app_id, latest):
+        _fill_version(env, c, acct, app_id, latest)
+
+    def query(app, new):
+        app_id = app["id"]
+        try:
+            latest = tool.latest_version_id(app_id)
+        except SessionExpired as e:
+            # 2042 на одном приложении не доказывает истечение входа или отсутствие лицензии.
+            alive = _session_alive(tool)
+            state = "отдаётся" if alive else "тоже нет" if alive is False else "не удалось проверить"
+            print(f"appshelf: Apple ID #{acct.id}: list-versions {app_id} — {e.message}; "
+                  f"список покупок {state}", file=sys.stderr)
+            c.execute("DELETE FROM removed_checks WHERE account_id=? AND app_id=?", (acct.id, app_id))
+            store.mark_removed_retry(c, acct.id, app_id, acct.last_login_at, env.now())
+            return "error", e if alive is False else None
+        except LicenseNotFound:
+            return "missing", store.mark_no_license(c, acct.id, app_id, env.now())
+        except IpatoolError:  # технический отказ снимает устаревший отрицательный ответ
+            store.clear_no_license(c, acct.id, app_id)
+            return "error", None
+        if new:
+            store.add_known(c, acct.id, app_id, app["name"], "license")
+        else:
+            store.confirm_license(c, acct.id, app_id, env.now())
+        store.clear_no_license(c, acct.id, app_id)
+        return "licensed", latest
+
+    position = min(max(cursor, 0), len(apps))
+    if core is not None:
+        result = core.pkg_removed_check(apps, rows, skip, (full, position), (allowed, query, refresh), stop, progress)
+        if result is None:
+            raise Interrupted
+        return result
+
     def eligible(a):
         return (a["id"] not in rows or rows[a["id"]]["source"] == "manual") and a["id"] not in skip and \
-            store.removed_retry_allowed(c, acct.id, a["id"], acct.last_login_at, env.now())
+            allowed(a["id"])
 
     total = sum(1 for a in apps if eligible(a))
     added = missing = errors = done = 0
     failed = []
-
-    position = min(max(cursor, 0), len(apps))
 
     def report(finished=False):
         if progress is not None:
@@ -73,9 +113,8 @@ def check(env, c, acct, catalog: list[dict] | None = None, full: bool = False,
         app = apps[index]
         row = rows.get(app["id"])
         if row is not None and row["source"] != "manual":
-            if full and row["source"] != "daap" and store.removed_retry_allowed(
-                    c, acct.id, app["id"], acct.last_login_at, env.now()):
-                _fill_version(env, c, acct, app["id"])
+            if full and row["source"] != "daap" and allowed(app["id"]):
+                refresh(app["id"], "")
             continue
         if not eligible(app):
             continue
@@ -85,41 +124,22 @@ def check(env, c, acct, catalog: list[dict] | None = None, full: bool = False,
             raise Interrupted
         done += 1
         position = index + 1
-        try:
-            latest = tool.latest_version_id(app["id"])
-        except SessionExpired as e:
-            # list-versions считает «вход истёк» и 2042 AuthTokenResumeFreeBuy на одно приложение — вход проверяем
-            # списком покупок. Такой ответ никогда не подтверждает отсутствие лицензии.
-            alive = _session_alive(tool)
-            state = "отдаётся" if alive else "тоже нет" if alive is False else "не удалось проверить"
-            print(f"appshelf: Apple ID #{acct.id}: list-versions {app['id']} — {e.message}; "
-                  f"список покупок {state}", file=sys.stderr)
-            c.execute("DELETE FROM removed_checks WHERE account_id=? AND app_id=?", (acct.id, app["id"]))
-            store.mark_removed_retry(c, acct.id, app["id"], acct.last_login_at, env.now())
+        kind, value = query(app, row is None)
+        if kind == "error":
             errors += 1
             failed.append(app["id"])
             report()
-            if alive is False:
-                raise
+            if value is not None:
+                raise value
             continue
-        except LicenseNotFound:
-            missing += store.mark_no_license(c, acct.id, app["id"], env.now())
-            report()
-            continue
-        except IpatoolError:  # технический отказ снимает устаревший отрицательный ответ
-            store.clear_no_license(c, acct.id, app["id"])
-            errors += 1
-            failed.append(app["id"])
+        if kind == "missing":
+            missing += value
             report()
             continue
         if row is None:
-            store.add_known(c, acct.id, app["id"], app["name"], "license")
             added += 1
-        else:
-            store.confirm_license(c, acct.id, app["id"], env.now())
-        store.clear_no_license(c, acct.id, app["id"])
         report()  # до версии: лицензия уже записана, а за версией может истечь вход
-        _fill_version(env, c, acct, app["id"], latest)
+        refresh(app["id"], value)
     report(finished=True)
     return added, missing, errors
 

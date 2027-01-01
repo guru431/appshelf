@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
+from ._native import core
 from . import integrity, ipatool, jobs, nightly, people, store
 from .android import db as android_db, fetch as android_fetch, fourpda, net, play
 from .android.sources import Sources
@@ -62,16 +63,20 @@ def main(argv=None) -> int:
     bak.add_argument("--keep", type=int,
                      help=f"сколько ночных снимков хранить (APPSHELF_BACKUP_KEEP или {DEFAULT_BACKUP_KEEP})")
     args = p.parse_args(argv)
-    if args.cmd == "backup":
-        if args.keep is not None and args.keep < 1:
-            p.error("--keep — от 1")
-        if args.daily and args.age_recipients:
-            p.error("--age-recipients применяется только с --out")
-    if args.cmd == "rotate-token":
-        if args.android and not (args.email or args.user_id):
-            p.error("--android — только с --email или --user-id")
-        if args.user_id is not None and (args.user_id < 1 or not args.android):
-            p.error("--user-id — положительный номер участника, только с --android")
+    if core is not None:
+        if error := core.cli_error(args):
+            p.error(error)
+    else:
+        if args.cmd == "backup":
+            if args.keep is not None and args.keep < 1:
+                p.error("--keep — от 1")
+            if args.daily and args.age_recipients:
+                p.error("--age-recipients применяется только с --out")
+        if args.cmd == "rotate-token":
+            if args.android and not (args.email or args.user_id):
+                p.error("--android — только с --email или --user-id")
+            if args.user_id is not None and (args.user_id < 1 or not args.android):
+                p.error("--user-id — положительный номер участника, только с --android")
     try:
         cfg = from_env()
     except ValueError as error:
@@ -238,14 +243,17 @@ def daily(cfg, keep: int) -> int:
                                          recipients=cfg.backup_age_recipients)
             if not dst.is_file():
                 raise integrity.BackupError("опубликованный снимок не найден")
-            cfg.status_dir.mkdir(parents=True, exist_ok=True)
-            stamp = cfg.status_dir / integrity.STAMP
-            pending = stamp.with_suffix(".tmp")
-            try:
-                pending.write_text(jobs.now_iso() + "\n", encoding="utf-8")
-                os.replace(pending, stamp)
-            finally:
-                pending.unlink(missing_ok=True)
+            if core is not None:
+                core.write_stamp(cfg.status_dir / integrity.STAMP, jobs.now_iso(), os.replace)
+            else:
+                cfg.status_dir.mkdir(parents=True, exist_ok=True)
+                stamp = cfg.status_dir / integrity.STAMP
+                pending = stamp.with_suffix(".tmp")
+                try:
+                    pending.write_text(jobs.now_iso() + "\n", encoding="utf-8")
+                    os.replace(pending, stamp)
+                finally:
+                    pending.unlink(missing_ok=True)
     except (integrity.DbError, integrity.BackupError, OSError, sqlite3.Error) as e:
         print(e, file=sys.stderr)
         return 2

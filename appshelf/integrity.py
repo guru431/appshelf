@@ -25,6 +25,7 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 
 from . import apk, ipa, jobs, people, store, webauth
+from ._native import core
 from .android import db as android_db, fetch as android_fetch
 from .config import TOKEN_RE, Config
 
@@ -159,6 +160,16 @@ def check(cfg: Config, c, deep: bool = False, homes: bool = False) -> Report:
     _check_catalog(c, rep)
     if homes:
         _homes(cfg, c, rep)
+    if core is not None:
+        def inspect(android, owner, versions):
+            try:
+                (_android_shelf if android else _shelf)(cfg, owner, versions, deep, rep)
+            except OSError:
+                label = "Android-полки" if android else "Apple ID"
+                raise jobs.ArchiveUnavailable(f"не удалось прочитать архив {label} №{owner.id}") from None
+
+        core.pkg_archive_check(cfg, c, rep, (people.all_accounts, android_db.all_shelves), inspect)
+        return rep
     rows = defaultdict(list)
     for r in c.execute("SELECT * FROM versions ORDER BY account_id, app_id, id"):
         rows[r["account_id"]].append(r)
@@ -199,6 +210,8 @@ def check(cfg: Config, c, deep: bool = False, homes: bool = False) -> Report:
 
 
 def _check_catalog(c, rep: Report) -> None:
+    if core is not None:
+        return core.pkg_catalog_problems(c, rep.add)
     for apps, versions, shelf, app, owners in (
         ("apps", "versions", "account_id", "app_id", "accounts"),
         ("android_apps", "android_versions", "shelf_id", "package", "android_shelves"),
@@ -237,17 +250,21 @@ def restore_report(cfg: Config, db: Path, secrets_dir: Path, cookie_key: Path, *
     """
     with closing(open_ro(db)) as c:
         report = check(cfg, c, deep=deep)
-        apple = c.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
-        google = c.execute("SELECT COUNT(*) FROM google_accounts WHERE play!='none'").fetchone()[0]
-        users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        schema = c.execute("PRAGMA user_version").fetchone()[0]
-    files = {"appshelf.env": _nonempty(secrets_dir / "appshelf.env"),
-             # другой длины ключ appshelf-web не примет и не стартует (webauth.load_key)
-             "cookie-key": cookie_key.is_file() and cookie_key.stat().st_size == webauth.KEY_LEN}
-    if cfg.sources_ca is not None:  # корни НУЦ: без них RuStore не скачивает; в наборе — рядом с appshelf.env
-        files["APPSHELF_SOURCES_CA"] = _nonempty(secrets_dir / cfg.sources_ca.name)
-    if cfg.backup_age_recipients is not None:
-        files["APPSHELF_BACKUP_AGE_RECIPIENTS"] = _nonempty(secrets_dir / cfg.backup_age_recipients.name)
+        if core is not None:
+            apple, google, users, schema, files = core.pkg_restore_status(
+                c, secrets_dir, cookie_key, webauth.KEY_LEN, (cfg.sources_ca, cfg.backup_age_recipients))
+        else:
+            apple = c.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+            google = c.execute("SELECT COUNT(*) FROM google_accounts WHERE play!='none'").fetchone()[0]
+            users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            schema = c.execute("PRAGMA user_version").fetchone()[0]
+            files = {"appshelf.env": _nonempty(secrets_dir / "appshelf.env"),
+                     # другой длины ключ appshelf-web не примет и не стартует (webauth.load_key)
+                     "cookie-key": cookie_key.is_file() and cookie_key.stat().st_size == webauth.KEY_LEN}
+            if cfg.sources_ca is not None:  # корни НУЦ для RuStore, в наборе рядом с appshelf.env
+                files["APPSHELF_SOURCES_CA"] = _nonempty(secrets_dir / cfg.sources_ca.name)
+            if cfg.backup_age_recipients is not None:
+                files["APPSHELF_BACKUP_AGE_RECIPIENTS"] = _nonempty(secrets_dir / cfg.backup_age_recipients.name)
     return {"code_version": package_version("appshelf"), "schema_version": schema,
             "offline_ok": report.ok and all(files.values()), "archive": report.as_dict(),
             "protected_files": files,
@@ -282,6 +299,14 @@ def _shelf(cfg: Config, acct, versions: list, deep: bool, rep: Report) -> None:
     if not root.is_dir():
         if versions:
             rep.add("no_shelf", acct.id, detail=f"версий в базе: {len(versions)}")
+        return
+    if core is not None:
+        def inspect(folder, row, present):
+            bundle = _manifest(cfg, acct, folder, row, rep)
+            if deep and present:
+                _deep(folder / "app.ipa", row, bundle, acct.id, f"{row['dir']}/app.ipa", rep)
+
+        core.pkg_shelf_check(root, versions, (store.DIR_RE, None, None, None), rep.add, (acct.id, None), inspect, deep)
         return
     for v in versions:
         _version(cfg, acct, root, v, deep, rep)
@@ -328,6 +353,11 @@ def _manifest(cfg: Config, acct, vd: Path, v, rep: Report) -> str | None:
         rep.add("bad_manifest", aid, path, type(e).__name__)
         return None
     token = cfg.shelf_token(acct)
+    if core is not None:
+        want = cfg.shelf_url(acct, v["dir"], "app.ipa"), cfg.shelf_url(acct, v["dir"], "icon.png")
+        for kind, detail in core.pkg_manifest_issues(urls, want, token, TOKEN_RE, version, v["version"]):
+            rep.add(kind, aid, path, detail)
+        return bundle
     for kind, file in (("software-package", "app.ipa"), ("display-image", "icon.png")):
         want, got = cfg.shelf_url(acct, v["dir"], file), str(urls.get(kind) or "")
         if got != want:  # свой токен — «<токен>», любой другой — «<другой токен>»: видно, что ссылка устарела
@@ -348,6 +378,10 @@ def _deep(app: Path, v, bundle: str | None, aid: int, path: str, rep: Report) ->
     except Exception as e:  # IpaError, битый zip или plist
         rep.add("bad_ipa", aid, path, str(e)[:200] if isinstance(e, ipa.IpaError) else type(e).__name__)
         return
+    if core is not None:
+        for kind, detail in core.pkg_ipa_issues(info, v, bundle):
+            rep.add(kind, aid, path, detail)
+        return
     if info.item_id != v["app_id"]:
         rep.add("ipa_item_id", aid, path, f"в IPA {info.item_id}, в базе {v['app_id']}")
     if info.external_version_id != v["external_version_id"]:
@@ -364,6 +398,10 @@ def _android_shelf(cfg: Config, shelf, versions: list, deep: bool, rep: Report) 
     if not root.is_dir():
         if versions:
             rep.add("no_shelf", None, detail=f"версий в базе: {len(versions)}", shelf=shelf.id)
+        return
+    if core is not None:
+        rules = android_db.ANDROID_DIR_RE, apk.PACKAGE_RE, android_db.PENDING_DIR_RE, android_fetch.apk_name
+        rep.no_sha256 += core.pkg_shelf_check(root, versions, rules, rep.add, (None, shelf.id), ipa.sha256, deep)
         return
     for v in versions:
         _apk(root, shelf.id, v, deep, rep)
@@ -487,19 +525,28 @@ def daily_backup(db: Path, dest: Path, work: Path, day: str, keep: int, *, recip
         raise BackupError(f"нет каталога {dest} — смонтирована ли шара? Каталог создаётся один раз, при установке")
     suffix = ".age" if recipients is not None else ""
     final = dest / f"appshelf-{day}.db{suffix}"
-    existing = sorted(p for p in dest.iterdir()
-                      if p.name.endswith(suffix) and DAILY_RE.fullmatch(p.name.removesuffix(suffix)))
-    if any(p.is_symlink() or not p.is_file() for p in existing):
-        raise BackupError("имя ночного снимка занято ссылкой или файлом неподдерживаемого типа")
-    if existing and existing[-1].name > final.name:
-        raise BackupError("в каталоге уже есть снимок с более поздней датой — проверьте часы")
+    if not DAILY_RE.fullmatch(f"appshelf-{day}.db"):
+        raise BackupError("неверное имя ночного снимка")
+    if core is not None:
+        try:
+            retire = core.pkg_daily_rotation(dest, final.name, bool(suffix), keep)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from None
+    else:
+        existing = sorted(p for p in dest.iterdir()
+                          if p.name.endswith(suffix) and DAILY_RE.fullmatch(p.name.removesuffix(suffix)))
+        if any(p.is_symlink() or not p.is_file() for p in existing):
+            raise BackupError("имя ночного снимка занято ссылкой или файлом неподдерживаемого типа")
+        if existing and existing[-1].name > final.name:
+            raise BackupError("в каталоге уже есть снимок с более поздней датой — проверьте часы")
+        retire = sorted({*existing, final})[:-keep]
     shutil.rmtree(work, ignore_errors=True)
     try:
         snapshot = backup(db, work)
         _publish_snapshot(_encrypt(snapshot, recipients) if recipients else snapshot, final)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    for old in sorted({*existing, final})[:-keep]:
+    for old in retire:
         old.unlink()
     return final
 
@@ -509,6 +556,13 @@ def _restore_inventory(cfg: Config, c) -> dict[Path, str]:
     shelves = {s.id: s for s in android_db.all_shelves(c)}
     if any(a.shelf_next for a in accounts.values()) or any(s.shelf_next for s in shelves.values()):
         raise BackupError("переносится каталог полки — повторите после переноса")
+    if core is not None:
+        tokens = ({i: cfg.shelf_token(a) for i, a in accounts.items()}, {i: s.shelf for i, s in shelves.items()})
+        rules = TOKEN_RE, store.DIR_RE, android_db.ANDROID_DIR_RE, apk.PACKAGE_RE
+        try:
+            return core.pkg_restore_inventory(c, tokens, rules, android_fetch.apk_name)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from None
     files = {}
     for v in c.execute("SELECT * FROM versions"):
         acct = accounts.get(v["account_id"])
@@ -534,6 +588,11 @@ def compare_snapshots(before: Path, after: Path) -> dict:
         result = {}
         with closing(open_ro(path, any_schema=True)) as c:
             c.execute("BEGIN")
+            if core is not None:
+                try:
+                    return core.pkg_snapshot_read(c, side)
+                except ValueError as exc:
+                    raise DbError(str(exc)) from None
             for platform, table, shelf, app, label in (
                 ("IPA", "versions", "account_id", "app_id", "version"),
                 ("APK", "android_versions", "shelf_id", "package", "version_name"),
@@ -558,6 +617,8 @@ def compare_snapshots(before: Path, after: Path) -> dict:
         return result
 
     older, newer = read(before, "before"), read(after, "after")
+    if core is not None:
+        return core.pkg_snapshot_compare(older, newer)
     removed = [older[key] for key in sorted(older.keys() - newer.keys())]
     added = [newer[key] for key in sorted(newer.keys() - older.keys())]
     changes = [{"before": older[key], "after": newer[key]} for key in sorted(older.keys() & newer.keys())
@@ -620,6 +681,19 @@ class RestoreSpace:
 
 
 def _restore_plan(files, source: Path, archive: Path, snapshot: Path):
+    remaining, estimate = _restore_files(files, source, archive, snapshot.stat().st_size)
+    volume = archive
+    while not volume.exists():
+        volume = volume.parent
+    return remaining, RestoreSpace(*estimate, shutil.disk_usage(volume).free)
+
+
+def _restore_files(files, source: Path, archive: Path, database_size: int):
+    if core is not None:
+        try:
+            return core.pkg_restore_plan(files, source, archive, database_size, ipa.sha256)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from None
     remaining = []
     total = reused = growth = peak = 0
     for relative, digest in files.items():
@@ -638,14 +712,8 @@ def _restore_plan(files, source: Path, archive: Path, snapshot: Path):
         remaining.append((src, target, expected))
         peak = max(peak, growth + size)  # старый файл ещё занимает место до os.replace
         growth += size - old_size
-    database_size = snapshot.stat().st_size
     peak = max(peak, growth + database_size)
-    volume = archive
-    while not volume.exists():
-        volume = volume.parent
-    estimate = RestoreSpace(len(files) + 1, total + database_size, reused, total + database_size - reused,
-                            peak, shutil.disk_usage(volume).free)
-    return remaining, estimate
+    return remaining, (len(files) + 1, total + database_size, reused, total + database_size - reused, peak)
 
 
 def prepare_restore(cfg: Config, out: Path, *, estimate_only: bool = False, report_space=None) -> Path | RestoreSpace:
@@ -734,10 +802,14 @@ def builds(cfg: Config, today: date) -> list[str]:
     for name, parts in (("ipatool", [src / "UPSTREAM", *sorted(src.glob("patches/*.patch"), key=lambda p: p.name)]),
                         ("ipatool-auth", [src / "auth" / "UPSTREAM",
                                           *sorted((src / "auth").glob("*.go"), key=lambda p: p.name)])):
-        h = hashlib.sha256()
         try:
-            for p in parts:
-                h.update(p.read_bytes())
+            if core is not None:
+                digest = core.pkg_build_digest(parts)
+            else:
+                h = hashlib.sha256()
+                for p in parts:
+                    h.update(p.read_bytes())
+                digest = h.hexdigest()
         except FileNotFoundError:  # исходников этой сборки в выложенном коде нет — сверять не с чем
             continue
         stamp = bin_dir / f"{name}.src-sha256"
@@ -747,7 +819,7 @@ def builds(cfg: Config, today: date) -> list[str]:
             continue
         try:
             built = datetime.fromtimestamp(stamp.stat().st_mtime, timezone.utc).date()
-            same = stamp.read_text(encoding="ascii", errors="replace").strip() == h.hexdigest()
+            same = stamp.read_text(encoding="ascii", errors="replace").strip() == digest
         except FileNotFoundError:
             lines.append(f"{name}: не собран")
             continue
@@ -765,10 +837,6 @@ def build_inventory(cfg: Config, now: datetime) -> dict:
     current = (bin_dir / "current").resolve()
     dirs = [p for p in release_dir.glob("release.*") if p.is_dir() and not p.is_symlink()
             and all((p / name).is_file() for name in ("ipatool", "ipatool-auth"))]
-    dates = {p.name: p.stat().st_mtime for p in dirs}
-    dirs.sort(key=lambda p: (dates[p.name], p.name), reverse=True)
-    previous = next((p.name for p in dirs if p != current and
-                     (current.name not in dates or dates[p.name] <= dates[current.name])), None)
     proc = Path("/proc")
     running, complete = set(), proc.is_dir()
     for pid in proc.glob("[0-9]*"):
@@ -781,6 +849,13 @@ def build_inventory(cfg: Config, now: datetime) -> dict:
             continue
         if path.parent in dirs:
             running.add(path.parent.name)
+    if core is not None:
+        return core.pkg_release_report(dirs, current, running, complete, now.timestamp())
+    dates = {p.name: p.stat().st_mtime for p in dirs}
+    dirs.sort(key=lambda p: (dates[p.name], p.name), reverse=True)
+    previous = next((p.name for p in dirs if p != current and
+                     (current.name not in dates or dates[p.name] <= dates[current.name])), None)
+
     def release_size(directory):
         # pathlib.rglob silently suppresses PermissionError.
         total = 0

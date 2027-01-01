@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 import urllib.parse
 
+from .._native import core
 from ..apk import PACKAGE_RE
 from .net import FetchError, SourceError, check_url
 from . import forge, fourpda, github
@@ -66,6 +67,8 @@ def parse(url: str) -> tuple[str, str]:
 
 def page_url(source: str, ref: str, saved: str = "") -> str:
     """Публичная страница источника; только проверенные адреса, без сетевых запросов."""
+    if core is not None and source not in ("fourpda", "appgallery"):
+        return core.src_page_url(source, ref)
     if source == "fourpda":
         if not saved:
             return ""
@@ -106,6 +109,8 @@ def page_url(source: str, ref: str, saved: str = "") -> str:
 def _page(u: urllib.parse.SplitResult) -> tuple[str, str] | None:
     """Адрес — страница приложения в магазине: (источник, то, что стоит на месте пакета или ID); нет — None."""
     host = (u.hostname or "").lower()
+    if core is not None:
+        return core.src_store_page(host, u.path, u.query, u.fragment, u.geturl())
     parts = [urllib.parse.unquote(p) for p in u.path.split("/") if p]
     if host == "4pda.to":
         return "fourpda", u.geturl()

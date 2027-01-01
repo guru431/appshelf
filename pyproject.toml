@@ -28,7 +28,7 @@ appshelf = "appshelf.cli:main"
 include = ["appshelf*"]
 
 [tool.setuptools.package-data]
-"appshelf" = ["data/*.json", "data/*.java"]
+"appshelf" = ["data/*.json", "data/*.java", "_appshelf.abi3.so", "_appshelf.pyd"]
 "appshelf.web" = ["templates/*.html", "templates/*.js"]
 
 [tool.pytest.ini_options]

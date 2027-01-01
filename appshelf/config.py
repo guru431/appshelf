@@ -9,6 +9,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._native import core
+
 GB = 1024 ** 3
 DEFAULT_BACKUP_KEEP = 2
 DEFAULT_IPATOOL = Path("/var/_sh/appshelf/bin/ipatool")
@@ -104,6 +106,8 @@ class Config:
     def hmac_token(self, aid: int) -> str:
         """Каталог Apple ID версии 2 — HMAC от PUB_TOKEN: PUB_TOKEN из ссылки полки владельца раскрывал все полки,
         поэтому такие каталоги переезжают на случайные токены (jobs.move_shelves)."""
+        if core is not None:
+            return core.mac(self.pub_token.encode(), f"account:{aid}")[:32]
         return hmac.new(self.pub_token.encode(), f"account:{aid}".encode(), hashlib.sha256).hexdigest()[:32]
 
     def shelf_root(self, acct) -> Path:
@@ -115,22 +119,25 @@ class Config:
 
 def from_env(env=None) -> Config:
     env = os.environ if env is None else env
-    token = env.get("PUB_TOKEN", "")
-    if not TOKEN_RE.fullmatch(token):  # fullmatch, а не match с «$»: «$» совпадает и перед хвостовым «\n»
-        raise ValueError("PUB_TOKEN в appshelf.env — 32 символа 0-9a-f")
-    base = env.get("APPSHELF_PUBLIC_BASE", "")
-    if not base.startswith(("https://", "http://")):
-        raise ValueError("APPSHELF_PUBLIC_BASE в appshelf.env — адрес сайта, например https://apps.example.com")
-    plain = env.get("APPSHELF_BACKUP_DIR", "").strip()
-    encrypted = env.get("APPSHELF_BACKUP_AGE_DIR", "").strip()
-    recipients = env.get("APPSHELF_BACKUP_AGE_RECIPIENTS", "").strip()
-    if plain and encrypted:
-        raise ValueError("задайте только один из APPSHELF_BACKUP_DIR и APPSHELF_BACKUP_AGE_DIR")
-    if bool(encrypted) != bool(recipients):
-        raise ValueError("APPSHELF_BACKUP_AGE_DIR и APPSHELF_BACKUP_AGE_RECIPIENTS задаются вместе")
-    keep = env.get("APPSHELF_BACKUP_KEEP", "").strip() or str(DEFAULT_BACKUP_KEEP)
-    if not re.fullmatch(r"[0-9]{1,9}", keep) or int(keep) < 1:
-        raise ValueError("APPSHELF_BACKUP_KEEP — положительное целое число до 9 цифр")
+    if core is not None:
+        token, base, plain, encrypted, recipients, keep = core.validate_config(env, DEFAULT_BACKUP_KEEP)
+    else:
+        token = env.get("PUB_TOKEN", "")
+        if not TOKEN_RE.fullmatch(token):  # fullmatch, а не match с «$»: «$» совпадает и перед хвостовым «\n»
+            raise ValueError("PUB_TOKEN в appshelf.env — 32 символа 0-9a-f")
+        base = env.get("APPSHELF_PUBLIC_BASE", "")
+        if not base.startswith(("https://", "http://")):
+            raise ValueError("APPSHELF_PUBLIC_BASE в appshelf.env — адрес сайта, например https://apps.example.com")
+        plain = env.get("APPSHELF_BACKUP_DIR", "").strip()
+        encrypted = env.get("APPSHELF_BACKUP_AGE_DIR", "").strip()
+        recipients = env.get("APPSHELF_BACKUP_AGE_RECIPIENTS", "").strip()
+        if plain and encrypted:
+            raise ValueError("задайте только один из APPSHELF_BACKUP_DIR и APPSHELF_BACKUP_AGE_DIR")
+        if bool(encrypted) != bool(recipients):
+            raise ValueError("APPSHELF_BACKUP_AGE_DIR и APPSHELF_BACKUP_AGE_RECIPIENTS задаются вместе")
+        keep = env.get("APPSHELF_BACKUP_KEEP", "").strip() or str(DEFAULT_BACKUP_KEEP)
+        if not re.fullmatch(r"[0-9]{1,9}", keep) or int(keep) < 1:
+            raise ValueError("APPSHELF_BACKUP_KEEP — положительное целое число до 9 цифр")
     return Config(
         data_dir=Path(env.get("APPSHELF_DATA", "/var/lib/appshelf")),
         pub_token=token,
@@ -154,6 +161,8 @@ def from_env(env=None) -> Config:
 
 
 def _host(text: str) -> str:
+    if core is not None:
+        return core.appgallery_host(text)
     host = text.strip().lower()
     if host and not HOST_RE.fullmatch(host):
         raise ValueError(f"APPSHELF_APPGALLERY_HOST в appshelf.env — только имя хоста, без https:// и пути: «{host}»")
@@ -163,6 +172,8 @@ def _host(text: str) -> str:
 def _proxies(text: str) -> dict[str, str]:
     """«имя=url имя=url»; url — http://хост:порт или socks5h://[логин:пароль@]хост:порт. В тексте ошибки — только
     имя: в url бывает пароль."""
+    if core is not None:
+        return core.proxies(text)
     proxies: dict[str, str] = {}
     for item in text.split():
         name, _, url = item.partition("=")

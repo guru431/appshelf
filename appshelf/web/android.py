@@ -20,6 +20,7 @@ from anyio import to_thread
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
+from .._native import core
 from .. import apk, ipatool, jobs, notify, people, store, webauth
 from ..android import db, fdroid_index, fetch, forge, github, links, net, pin, play
 from ..config import GB
@@ -68,6 +69,8 @@ def _owner_shelf(c, request: Request):
 
 def default_section(user_agent: str, cookie: str | None, explicit: str | None) -> str:
     """?os= → он; телефон Android → android, iPhone/iPad/iPod → apple; иначе раздел, открытый последним, или apple."""
+    if core is not None:
+        return core.section(user_agent, cookie, explicit)
     if explicit in ("apple", "android"):
         return explicit
     if "Android" in user_agent:
@@ -100,9 +103,20 @@ def nightly_part(result: str) -> str:
     return next((p for p in result.split(SEP) if p.startswith("Android:")), "")
 
 
+def _app_file(token: str, file: str) -> str | None:
+    if core is not None:
+        return core.src_app_file(token, file)
+    package = file.removesuffix(".apk")
+    if file.endswith(".apk") and apk.PACKAGE_RE.fullmatch(package) and TOKEN_RE.fullmatch(token):
+        return package
+    return None
+
+
 def _job_view(j, filename: str = "", *, edit: bool = True) -> dict:
     """filename — имя файла докачки (android_uploads), если в задании его нет: подпись вместо «Свой файл»."""
     p = db.job_payload(j)
+    if core is not None:
+        return core.src_job_view(j, p, filename, edit)
     private_link = not edit and p.get("source") == "link"
     ref = p.get("ref", "") if j["kind"] == "add" and not private_link else ""
     title = (p.get("name") or ref or p.get("filename") or filename or ("APK по ссылке" if private_link else "Свой файл"))
@@ -115,6 +129,8 @@ def _fresh(apps, now: str, updated: set[str]) -> set[str]:
     """Метка «новая версия»: текущая скачана за NEW_VERSION_DAYS и пришла обновлением — есть предыдущая или
     (её удалили вручную) метка ротации db.updated_packages."""
     since = datetime.fromisoformat(now) - timedelta(days=NEW_VERSION_DAYS)
+    if core is not None:
+        return core.src_fresh(apps, updated, since, datetime.fromisoformat)
     return {a.package for a in apps if (a.previous is not None or a.package in updated)
             and datetime.fromisoformat(a.current["available_at"] or a.current["downloaded_at"]) >= since}
 
@@ -165,13 +181,19 @@ def register_routes(app, w) -> None:
             target = db.public_shelf(c)
             plan = db.copy_preview(c, source, target, package)
             selected = db.copy_selection(plan, set(digest))
-            if not snapshot or plan["snapshot"] != snapshot or {v["sha256"] for v in selected} != set(digest):
+            if core is not None:
+                error = core.src_public_selection(
+                    plan["snapshot"], snapshot, set(digest), [(v["sha256"], v["signer"]) for v in selected],
+                    db.copy_signer(plan, selected) if selected else "")
+            elif not snapshot or plan["snapshot"] != snapshot or {v["sha256"] for v in selected} != set(digest):
                 error = "Версии изменились. Проверьте сравнение и подтвердите заново"
             elif not selected:
                 error = "Выберите версии для копирования"
             elif sum(v["signer"] != db.copy_signer(plan, selected) for v in selected) > 1:
                 error = "Можно скопировать только один APK с другой подписью за раз. Измените выбор"
             else:
+                error = ""
+            if not error:
                 target = db.ensure_public_shelf(c, w.now())
                 payload = {"from_shelf": source.id, "snapshot": snapshot, "digests": sorted(set(digest)),
                            "name": original["name"], "labels": {v["sha256"]: db.build_label(v) for v in selected}}
@@ -282,8 +304,8 @@ def register_routes(app, w) -> None:
     def app_link(token: str, file: str, version: int = 0):
         """Ссылка на приложение: последняя версия либо явно выбранная сохранённая. Без входа,
         как сами файлы /d/: секрет — токен каталога полки, его смена (rotate-token, смена PIN) гасит и ссылку."""
-        package = file.removesuffix(".apk")
-        if not file.endswith(".apk") or not apk.PACKAGE_RE.fullmatch(package) or not TOKEN_RE.fullmatch(token):
+        package = _app_file(token, file)
+        if not package:
             return PlainTextResponse("not found", status_code=404)
         with w.conn() as c:
             shelf = db.shelf_by_token(c, token)
@@ -297,8 +319,8 @@ def register_routes(app, w) -> None:
 
     @app.get("/apk/{token}/{file}/qr.png")
     def app_qr(token: str, file: str, version: int = 0):
-        package = file.removesuffix(".apk")
-        if not file.endswith(".apk") or not apk.PACKAGE_RE.fullmatch(package) or not TOKEN_RE.fullmatch(token):
+        package = _app_file(token, file)
+        if not package:
             return PlainTextResponse("not found", status_code=404)
         with w.conn() as c:
             shelf = db.shelf_by_token(c, token)
@@ -355,6 +377,13 @@ def _register_scope(app, w, scope: Scope):
             return people.google_of(c, request.state.who.id)
         return [g for u in people.list_users(c) if u.role == people.OWNER for g in people.google_of(c, u.id)]
 
+    def play_account(c, request, account, *, single=False):
+        accounts = google_accounts(c, request)
+        if core is not None:
+            return core.src_play_account(accounts, account, single)
+        choices = [g for g in accounts if g.play == "ok"]
+        return next((g for g in choices if g.id == account or single and not account and len(choices) == 1), None)
+
     def own(c, request: Request, package: str):
         """(полка области, карточка пакета на ней); полки или карточки нет — None на их месте."""
         shelf = shelf_of(c, request)
@@ -394,9 +423,13 @@ def _register_scope(app, w, scope: Scope):
             unpublished = {a.package for a in public_apps} - public_packages
             missing = {v["id"] for a in apps for v in a.versions if not fetch.available(cfg, shelf, v)}
             play_accounts = [g for g in google_accounts(c, request) if g.play == "ok"] if edit else []
-            operations, changes, copies, paused = {}, {}, {}, set()
-            if shelf:
-                for job in db.card_jobs(c, shelf.id):
+            operations, changes, copies, reports = {}, {}, {}, {}
+            card_jobs = db.card_jobs(c, shelf.id) if shelf else []
+            if core is not None:
+                operations, changes, reports = core.src_card_jobs(
+                    [(job, db.job_payload(job)) for job in card_jobs], edit, apps, missing)
+            else:
+                for job in card_jobs:
                     pkg = job["package"]
                     payload = db.job_payload(job)
                     switch = payload.get("source_change")
@@ -409,8 +442,7 @@ def _register_scope(app, w, scope: Scope):
                         changes[pkg] = {**switch, "error": job["error"], "status": job["status"]}
                     if edit and job["kind"] == "copy":
                         copies[pkg] = (job, payload)
-                paused = {pkg for pkg in operations if db.paused_checks(c, shelf.id, pkg)}
-            reports = {}
+            paused = {pkg for pkg in operations if db.paused_checks(c, shelf.id, pkg)}
             for pkg, (job, payload) in copies.items():
                 if job["status"] != "error":
                     continue
@@ -477,19 +509,25 @@ def _register_scope(app, w, scope: Scope):
             return PlainTextResponse("Введите название приложения", status_code=400)
         if only and only not in {*SOURCES, "fourpda"}:
             return PlainTextResponse("Неизвестный источник поиска", status_code=400)
-        packages = tuple(p for p in request.query_params.getlist("package")[:5] if apk.PACKAGE_RE.fullmatch(p))
+        requested_packages = request.query_params.getlist("package")[:5]
         with w.conn() as c:
             shelf = shelf_of(c, request)
             apps = db.list_apps(c, shelf.id) if shelf else []
             on_shelf = {a.package for a in apps if fetch.available(cfg, shelf, a.current)}
-            not_ready = {a.package: a.status for a in apps if a.package not in on_shelf}
             saved_hashes = {v["sha256"] for v in c.execute(
                 "SELECT sha256 FROM android_versions WHERE shelf_id=?", (shelf.id,))} if shelf else set()
             google = google_accounts(c, request)
             accounts = [g for g in google if g.play == "ok"]
-            split_packages = {a.package for a in apps if "набором файлов" in a.last_error}
-            if shelf:
-                for job in db.open_jobs(c, shelf.id):
+            open_jobs = db.open_jobs(c, shelf.id) if shelf else []
+            if core is not None:
+                packages, not_ready, split_packages = core.src_search_shelf(
+                    requested_packages, apps, on_shelf, [(job, db.job_payload(job)) for job in open_jobs])
+                packages = tuple(packages)
+            else:
+                packages = tuple(pkg for pkg in requested_packages if apk.PACKAGE_RE.fullmatch(pkg))
+                not_ready = {a.package: a.status for a in apps if a.package not in on_shelf}
+                split_packages = {a.package for a in apps if "набором файлов" in a.last_error}
+                for job in open_jobs:
                     ref = db.job_payload(job).get("ref", "")
                     if "набором файлов" in job["error"] and apk.PACKAGE_RE.fullmatch(ref):
                         split_packages.add(ref)
@@ -584,17 +622,25 @@ def _register_scope(app, w, scope: Scope):
         with w.conn() as c, store.tx(c):
             shelf = shelf_of(c, request)
             connected = {g.id for g in google_accounts(c, request) if g.play == "ok"}
-            for a in db.list_apps(c, shelf.id) if shelf else ():
-                row = db.get_app(c, shelf.id, a.package)
-                if db.active_for(c, shelf.id, a.package):
-                    active += 1
-                elif a.source in ("upload", "fourpda") or a.source in fdroid_index.REPOSITORIES and "@" in a.source_ref:
-                    manual += 1
-                elif a.source == "play" and row["google_account_id"] not in connected:
-                    offline += 1
-                else:
-                    requeue(c, shelf, row)
-                    queued += 1
+            rows = [(db.get_app(c, shelf.id, a.package), db.active_for(c, shelf.id, a.package))
+                    for a in db.list_apps(c, shelf.id)] if shelf else []
+            if core is not None:
+                queue, active, manual, offline = core.src_bulk_check(rows, connected)
+            else:
+                queue = []
+                for i, (row, busy) in enumerate(rows):
+                    if busy:
+                        active += 1
+                    elif row["source"] in ("upload", "fourpda") or (
+                            row["source"] in fdroid_index.REPOSITORIES and "@" in row["source_ref"]):
+                        manual += 1
+                    elif row["source"] == "play" and row["google_account_id"] not in connected:
+                        offline += 1
+                    else:
+                        queue.append(i)
+            for i in queue:
+                requeue(c, shelf, rows[i][0])
+            queued = len(queue)
         return catalog_page(request, error=f"В очередь добавлено {queued}, уже проверяется {active}, "
                             f"ручной выбор {manual}, требуется подключение {offline}.")
 
@@ -604,20 +650,24 @@ def _register_scope(app, w, scope: Scope):
         ничего."""
         package = app["package"]
         with nullcontext() if c.in_transaction else store.tx(c):
-            if app["source"] == "upload" or db.active_for(c, shelf.id, package):
+            if db.active_for(c, shelf.id, package):
                 return
-            if app["source"] == "fourpda" and db.has_current(c, shelf.id, package):
-                return  # вложение 4PDA закреплено: проверять нечего, новую версию выбирают в теме
-            if app["source"] == "fourpda" and scope.public:
-                return  # копия с полки владельца: 4PDA публичной недоступен, повтор — копированием заново
-
-            db.set_status(c, shelf.id, package, "queued")
-            if db.has_current(c, shelf.id, package):
-                db.enqueue(c, shelf.id, "check", w.now(), package=package)
+            current = db.has_current(c, shelf.id, package)
+            if core is not None:
+                plan = core.src_requeue(app, current, scope.public)
+                if plan is None:
+                    return
+                kind, payload = plan
+            elif app["source"] == "upload" or app["source"] == "fourpda" and (current or scope.public):
+                return  # Вложение закреплено. Публичная копия не обращается к форуму.
+            elif current:
+                kind, payload = "check", {}
             else:
+                kind = "add"
                 payload = {"source": app["source"], "ref": app["source_ref"], "name": app["name"],
                            "source_page": app["source_page"]}
-                db.enqueue(c, shelf.id, "add", w.now(), package=package, payload=payload)
+            db.set_status(c, shelf.id, package, "queued")
+            db.enqueue(c, shelf.id, kind, w.now(), package=package, payload=payload)
 
     @app.get(p, response_class=HTMLResponse)
     def android_catalog(request: Request):
@@ -726,9 +776,14 @@ def _register_scope(app, w, scope: Scope):
         """Выбранный результат поиска: поля проверяются независимо от формы."""
         ref, name = ref.strip(), name.strip()[:200]
         try:
-            if len(ref) > MAX_URL or package and not apk.PACKAGE_RE.fullmatch(package):
+            if core is not None:
+                try:
+                    core.src_validate_result(source, ref, package, MAX_URL)
+                except ValueError as e:
+                    raise net.SourceError(str(e)) from None
+            elif len(ref) > MAX_URL or package and not apk.PACKAGE_RE.fullmatch(package):
                 raise net.SourceError("не похоже на приложение Android")
-            if source in fdroid_index.REPOSITORIES:
+            elif source in fdroid_index.REPOSITORIES:
                 expected, _ = fdroid_index.split_ref(ref)
                 if package != expected:
                     raise net.SourceError("пакет не совпал с выбранным результатом")
@@ -771,7 +826,7 @@ def _register_scope(app, w, scope: Scope):
         if not package:
             return add_page(request, status_code=400, error=PLAY_PACKAGE)
         with w.conn() as c:
-            acct = next((g for g in google_accounts(c, request) if g.id == account and g.play == "ok"), None)
+            acct = play_account(c, request, account)
         if acct is None:
             return add_page(request, status_code=400, error=NEED_PLAY)
         return add_checked_play(request, package, acct)
@@ -802,8 +857,7 @@ def _register_scope(app, w, scope: Scope):
             return add_page(request, status_code=400, error=f"{url[:200]}: {e}", link_url=url[:MAX_URL])
         if source == "play":
             with w.conn() as c:
-                choices = [g for g in google_accounts(c, request) if g.play == "ok"]
-                acct = next((g for g in choices if g.id == account or not account and len(choices) == 1), None)
+                acct = play_account(c, request, account, single=True)
             if acct is None:
                 return add_page(request, status_code=400, error=NEED_PLAY, link_url=url)
             return add_checked_play(request, ref, acct, link_url=url)
@@ -1010,9 +1064,7 @@ def _register_scope(app, w, scope: Scope):
             return not_found()
         ref = ref.strip()
         original_link = ref if source == "link" else ""
-        if source in (*BY_PACKAGE, "play"):
-            ref = package
-        elif source == "link":
+        if source == "link":
             try:
                 if len(ref) > MAX_URL:
                     raise net.FetchError("ссылка слишком длинная")
@@ -1021,17 +1073,26 @@ def _register_scope(app, w, scope: Scope):
                     check_fourpda(request)
             except (net.FetchError, net.SourceError) as e:
                 return catalog_page(request, 400, f"{ref[:200]}: {e}")
-            want = fdroid_index.split_ref(ref)[0] if source in fdroid_index.REPOSITORIES else ref
-            if source not in ("link", "appgallery", "github", "fourpda", *forge.SOURCES) and want != package:
-                return catalog_page(request, 400, f"На странице — приложение {ref}, а на карточке — {package}")
+        if core is not None:
+            try:
+                change_data = core.src_change(source, ref, original_link, package, ack)
+            except ValueError as e:
+                return catalog_page(request, 400, str(e))
         else:
-            return catalog_page(request, 400, "Источник — магазин, его страница или ссылка на APK")
-        change_data = {"source": source, "ref": ref, "ack": ack == "1"}
-        if original_link:
-            change_data["link"] = original_link
+            if original_link:
+                want = fdroid_index.split_ref(ref)[0] if source in fdroid_index.REPOSITORIES else ref
+                if source not in ("link", "appgallery", "github", "fourpda", *forge.SOURCES) and want != package:
+                    return catalog_page(request, 400, f"На странице — приложение {ref}, а на карточке — {package}")
+            elif source in (*BY_PACKAGE, "play"):
+                ref = package
+            else:
+                return catalog_page(request, 400, "Источник — магазин, его страница или ссылка на APK")
+            change_data = {"source": source, "ref": ref, "ack": ack == "1"}
+            if original_link:
+                change_data["link"] = original_link
         if source == "play":
             with w.conn() as c:
-                acct = next((g for g in google_accounts(c, request) if g.id == account and g.play == "ok"), None)
+                acct = play_account(c, request, account)
             if acct is None:
                 return catalog_page(request, 400, NEED_PLAY)
             change_data["account"] = acct.id
@@ -1066,11 +1127,16 @@ def _register_scope(app, w, scope: Scope):
             job = c.execute("SELECT * FROM android_jobs WHERE id=? AND shelf_id=? AND kind='add' AND status='error'",
                             (job_id, shelf.id)).fetchone() if shelf else None
             payload = json.loads(job["payload"] or "{}") if job else {}
-            package = payload.get("ref", "")
-            allowed = {a["source"] for a in payload.get("alternatives", [])}
-            if not payload.get("split_only") or source not in allowed or source not in ("rustore", "appgallery", "fdroid") \
-                    or not apk.PACKAGE_RE.fullmatch(package):
-                return not_found()
+            if core is not None:
+                package = core.src_alternative(source, payload)
+                if not package:
+                    return not_found()
+            else:
+                package = payload.get("ref", "")
+                allowed = {a["source"] for a in payload.get("alternatives", [])}
+                if not payload.get("split_only") or source not in allowed or source not in ("rustore", "appgallery", "fdroid") \
+                        or not apk.PACKAGE_RE.fullmatch(package):
+                    return not_found()
             if db.has_current(c, shelf.id, package) or db.active_for(c, shelf.id, package):
                 return shelf_back(request)
             db.put_app(c, shelf.id, package, payload.get("name") or package, source, package, w.now())

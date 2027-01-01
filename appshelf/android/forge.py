@@ -10,6 +10,7 @@ import json
 import re
 import urllib.parse
 
+from .._native import core
 from .github import GithubApp, _rank
 from .net import FetchError, Http, SourceError, safe_project_path
 
@@ -25,6 +26,8 @@ UPLOAD_RE = re.compile(r"\]\((/uploads/[0-9a-f]{32}/[^)/\s\\]+)\)")
 
 def parse_ref(source: str, text: str) -> str:
     """owner/repo (GitLab — и с подгруппами) либо страница проекта на своём сервере → путь; иначе пустая строка."""
+    if core is not None:
+        return core.src_repository(source, text)
     text = text.strip()
     if "://" in text:
         try:
@@ -59,7 +62,7 @@ def info(http: Http, source: str, ref: str, *, wait=lambda: None) -> GithubApp:
         raise SourceError(f"нужна ссылка на репозиторий {NAMES[source]}")
     try:
         app = _codeberg(http, ref) if source == "codeberg" else _gitlab(http, ref, wait)
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         raise SourceError(f"{NAMES[source]} ответил в неизвестном формате") from None
     if app is None:
         raise SourceError(f"в последнем выпуске {NAMES[source]} нет одного APK для ARM")
@@ -81,6 +84,8 @@ def _own(url, host: str, prefixes) -> bool:
     """Ссылка на файл того же проекта на том же сервере; prefixes — начала пути без учёта регистра."""
     if not isinstance(url, str):
         return False
+    if core is not None:
+        return core.src_owned(url, host, prefixes, False)
     try:
         u = urllib.parse.urlsplit(url)
         path = u.path.lower()
@@ -100,6 +105,9 @@ def _best(candidates) -> tuple[str, str] | None:
 
 def _codeberg(http: Http, ref: str) -> GithubApp | None:
     d = _json(http, "codeberg", f"{API['codeberg']}/repos/{ref}/releases/latest")
+    if core is not None:
+        row = core.src_release("codeberg", ref, d)
+        return GithubApp(ref, ref.rsplit("/", 1)[1], *row) if row else None
     if (not isinstance(d["tag_name"], str) or not d["tag_name"] or d.get("draft") or d.get("prerelease")
             or not isinstance(d["assets"], list)):
         raise ValueError
@@ -128,6 +136,9 @@ def _gitlab(http: Http, ref: str, wait) -> GithubApp | None:
     d = next((r for r in releases if isinstance(r, dict) and not r.get("upcoming_release")), None)
     if d is None:
         raise SourceError("в GitLab нет опубликованного выпуска")
+    if core is not None:
+        row = core.src_gitlab(pid, path, d)
+        return GithubApp(path, path.rsplit("/", 1)[1], *row) if row else None
     if not isinstance(d["tag_name"], str) or not d["tag_name"]:
         raise ValueError
     text = d.get("description") if isinstance(d.get("description"), str) else ""

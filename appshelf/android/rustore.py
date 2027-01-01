@@ -7,6 +7,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 
+from .._native import core
 from .net import Http, SourceError
 
 BASE = "https://backapi.rustore.ru"
@@ -41,6 +42,8 @@ def info(http: Http, package: str) -> StoreApp:
     """Без целого versionCode > 0 — неизвестный формат: проверка обновлений иначе молча отвечала бы «новее нет».
     Поиск разбирается мягко."""
     body = _body(http.json(f"{BASE}/applicationData/overallInfo/{urllib.parse.quote(package)}", headers=HEADERS))
+    if core is not None:
+        return _app(body, strict=True)
     code = body.get("versionCode")
     if not isinstance(code, int) or isinstance(code, bool) or code <= 0:
         raise SourceError(UNKNOWN)
@@ -54,6 +57,13 @@ def apk_url(http: Http, app_id: int) -> str:
         "appId": app_id, "firstInstall": True, "supportedAbis": ["arm64-v8a", "armeabi-v7a"], "screenDensity": 420,
         "sdkVersion": 34, "withoutSplits": True}))
     urls = body.get("downloadUrls")
+    if core is not None:
+        try:
+            return core.src_rustore_apk(urls)
+        except ValueError as e:
+            raise SourceError(str(e)) from None
+        except (KeyError, TypeError):
+            raise SourceError(UNKNOWN) from None
     if isinstance(urls, list) and len(urls) > 1:
         raise SourceError("RuStore отдаёт набор файлов, а не один APK")
     if isinstance(urls, list) and not urls:
@@ -71,13 +81,15 @@ def _body(resp) -> dict:
     return resp["body"]
 
 
-def _app(a) -> StoreApp:
+def _app(a, *, strict=False) -> StoreApp:
     try:
+        if core is not None:
+            return StoreApp(*core.src_rustore(a, strict))
         sig = re.sub(r"[^0-9a-f]", "", str(a.get("signature") or "").lower())
         return StoreApp(app_id=int(a["appId"]), package=str(a["packageName"]), name=str(a.get("appName") or ""),
                         version_name=str(a.get("versionName") or ""), version_code=int(a.get("versionCode") or 0),
                         signature=sig if len(sig) == 64 else "", price=int(a.get("price") or 0),
                         icon_url=str(a.get("iconUrl") or ""), size=int(a.get("fileSize") or 0),
                         whats_new=a["whatsNew"] if isinstance(a.get("whatsNew"), str) else "")
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         raise SourceError(UNKNOWN) from None

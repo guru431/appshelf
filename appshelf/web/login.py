@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .._native import core
 from ..ipatool import AuthCodeRequired, IpatoolError
 
 TTL = 600.0
@@ -130,6 +131,9 @@ class _Finishing:
 def _rejection(error, *secrets) -> tuple[type[IpatoolError], str, str] | None:
     if not isinstance(error, IpatoolError):
         return None
+    if core is not None:
+        code, message = core.login_rejection(error.error, error.message, secrets)
+        return type(error), code, message
     code, message = error.error, error.message
     for secret in filter(None, secrets):
         if code == secret:
@@ -161,11 +165,14 @@ class LoginFlow:
     def purge(self) -> None:
         now = self.clock()
         with self._lock:
-            dead = [(k, p) for k, p in self._pending.items() if now >= p.expires]
-            for k, _ in dead:
-                del self._pending[k]
-            for k in [k for k, f in self._finishing.items() if now >= f.expires]:
-                del self._finishing[k]
+            if core is not None:
+                dead = core.purge_logins(self._pending, self._finishing, now)
+            else:
+                dead = [(k, p) for k, p in self._pending.items() if now >= p.expires]
+                for k, _ in dead:
+                    del self._pending[k]
+                for k in [k for k, f in self._finishing.items() if now >= f.expires]:
+                    del self._finishing[k]
         for _, p in dead:
             _drop(p)
             self.discard(p.intent)
@@ -187,11 +194,18 @@ class LoginFlow:
         в _pending одним захватом lock, при прочих исходах освобождается. Повтор того же входа места не занимает."""
         self.purge()
         with self._lock:
-            other = self._running.get(intent.email)
-            same = other is not None and hmac.compare_digest(password.encode(), other.password.encode())
-            full = other is None and len(self._pending) + len(self._running) >= self.limit
-            if other is None and not full:
-                mine = self._running[intent.email] = _Running(password)
+            if core is not None:
+                kind, entry = core.begin_login(self._pending, self._running, intent.email, password, self.limit, _Running)
+                other = entry if kind in ("join", "conflict") else None
+                same, full = kind == "join", kind == "full"
+                if kind == "start":
+                    mine = entry
+            else:
+                other = self._running.get(intent.email)
+                same = other is not None and hmac.compare_digest(password.encode(), other.password.encode())
+                full = other is None and len(self._pending) + len(self._running) >= self.limit
+                if other is None and not full:
+                    mine = self._running[intent.email] = _Running(password)
         if other is not None or full:
             self.discard(intent)
             if full:
@@ -298,25 +312,41 @@ class Limiter:
         self.clock = clock
         self.fail_limit, self.fail_window = fail_limit, fail_window
         self.email_limit, self.email_window = email_limit, email_window
-        self._fails: deque[float] = deque()
-        self._emails: dict[str, list[float]] = {}
+        self._attempts = core.LoginAttempts() if core is not None else None
+        if self._attempts is None:
+            self._failure_times: deque[float] = deque()
+            self._email_times: dict[str, list[float]] = {}
         self._lock = threading.Lock()
+
+    @property
+    def _fails(self):
+        return self._attempts.failures if self._attempts is not None else self._failure_times
+
+    @property
+    def _emails(self):
+        return self._attempts.emails if self._attempts is not None else self._email_times
 
     def blocked(self) -> bool:
         t = self.clock()
         with self._lock:
+            if self._attempts is not None:
+                return self._attempts.blocked(t, self.fail_window, self.fail_limit)
             while self._fails and t - self._fails[0] > self.fail_window:
                 self._fails.popleft()
             return len(self._fails) >= self.fail_limit
 
     def fail(self) -> None:
         with self._lock:
+            if self._attempts is not None:
+                return self._attempts.fail(self.clock())
             self._fails.append(self.clock())
 
     def email_wait(self, email: str) -> float:
         """Сколько секунд ещё закрыт вход этим Apple ID; 0 — открыт."""
         t = self.clock()
         with self._lock:
+            if self._attempts is not None:
+                return self._attempts.email_wait(email, t, self.email_window, self.email_limit)
             times = [x for x in self._emails.get(email, []) if t - x < self.email_window]
             if times:
                 self._emails[email] = times
@@ -327,6 +357,8 @@ class Limiter:
     def email_fail(self, email: str) -> None:
         t = self.clock()
         with self._lock:
+            if self._attempts is not None:
+                return self._attempts.email_fail(email, t, self.email_window)
             # адреса, которыми больше не входят, email_wait не почистит — старые неудачи уходят здесь
             for old in [e for e, times in self._emails.items() if t - times[-1] >= self.email_window]:
                 del self._emails[old]

@@ -193,7 +193,7 @@ def test_owner_sees_other_local_upload_and_its_latest_progress(upload_server, lo
 
 @pytest.mark.timeout(45)
 @pytest.mark.parametrize("width,theme", [(320, "light"), (320, "dark"), (1280, "dark")])
-def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path, local_chromium, width, theme):
+def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path, local_chromium, acct, width, theme):
     server = upload_server
     # Part 1 can arrive before part 0 because the browser sends them concurrently.
     server.state.hold_first = True
@@ -248,7 +248,9 @@ def test_resumable_browser_pause_reload_and_retry(upload_server, conn, tmp_path,
             page.locator('form[data-apk-upload] input[type="file"]').set_input_files(apk)
             page.locator("form[data-apk-upload]").get_by_role("button", name="Загрузить", exact=True).click()
             assert server.state.finished.wait(12)
-            wait_until(page, "document.querySelector('[aria-label=\"Загрузки APK\"]') === null || document.querySelector('[aria-label=\"Загрузки APK\"]').hidden", timeout=10000)
+            # The server acknowledges finish before the client navigates away from the upload form.
+            page.wait_for_url(server.base + f"/android?person={acct.user_id}", timeout=10000)
+            playwright.expect(page.locator('[aria-label="Загрузки APK"]')).to_be_hidden()
             assert not errors
             assert server.state.lost_ack
             assert all(server.state.accepted[int(index)] == 1 for index in saved)

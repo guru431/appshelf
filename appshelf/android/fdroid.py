@@ -10,6 +10,7 @@ import json
 import urllib.parse
 from dataclasses import dataclass
 
+from .._native import core
 from .net import FetchError, Http, SourceError
 
 API = "https://f-droid.org/api/v1/packages/"
@@ -35,6 +36,9 @@ def info(http: Http, package: str) -> FdPackage:
     if status != 200:
         raise FetchError(f"f-droid.org ответил {status}")
     try:
+        if core is not None:
+            suggested, versions = core.src_fd_package(body)
+            return FdPackage(package, suggested, tuple(versions))
         d = json.loads(body)
         return FdPackage(package=package, suggested=int(d["suggestedVersionCode"]),
                          versions=tuple((str(v["versionName"]), int(v["versionCode"])) for v in d["packages"]))
@@ -44,6 +48,8 @@ def info(http: Http, package: str) -> FdPackage:
 
 def candidates(pkg: FdPackage) -> list[int]:
     """versionCode для скачивания по порядку: рекомендуемый, затем другие сборки той же версии."""
+    if core is not None:
+        return core.src_fd_candidates(pkg.suggested, pkg.versions)
     name = next((n for n, code in pkg.versions if code == pkg.suggested), None)
     same = [code for n, code in pkg.versions if n == name and code != pkg.suggested]
     return [pkg.suggested] + same

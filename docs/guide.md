@@ -181,9 +181,19 @@ token in the link close it to the internet.
 ## Deploy and build
 
 From the repository root on the deployment machine, run `bash deploy/deploy.sh` to update the code and restart the service.
-[deploy.sh](../deploy/deploy.sh) uses `git archive` to ship only `pyproject.toml`, `appshelf/`, `deploy/` and `ipatool/`
+[deploy.sh](../deploy/deploy.sh) uses `git archive` to ship only `pyproject.toml`, `setup.py`, `appshelf/`, `native/`, `deploy/` and `ipatool/`
 from the committed `HEAD`. It refuses to deploy if those paths have uncommitted changes.
 The local `.env` sets the target ([template](../.env.example)).
+
+Set `APPSHELF_ENGINE` in the server's `appshelf.env` before deployment. The default `auto` builds the Rust
+extension when Cargo is on the installer's PATH. Without Cargo the installer deploys Python. Use `rust` to
+require the extension or `python` to skip the build. Rust requires a current stable toolchain, a linker and
+access to the crates locked in `native/Cargo.lock` through the local cache or registry.
+
+The installer runs `.venv/bin/python -I native/build.py` in the staged release before replacing any code.
+A failed build aborts deployment. The web service and CLI package use the same compiled library.
+Rollback restores the previous package and its library if present. A release built without Rust needs a
+new deployment to enable it. The SQLite schema, cookies, file formats and single-worker requirement stay the same.
 
 [install.sh](../deploy/install.sh) runs as root on the server. It blocks deployment during the nightly check
 (`appshelf-nightly.service`, up to 4 h) because the running process imports modules from the old code on demand.

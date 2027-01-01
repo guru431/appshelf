@@ -13,6 +13,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 
+from .._native import core
 from .. import apk, ipa, jobs, notify, people, store
 from ..ipatool import IpatoolError
 from . import db, fdroid_index, links, net, play
@@ -125,13 +126,34 @@ def store_apk(env, c, shelf: db.Shelf, path: Path, *, source: str, source_ref: s
     existing = c.execute("SELECT * FROM android_versions WHERE shelf_id=? AND package=? AND sha256=?",
                          (shelf.id, info.package, digest)).fetchone()
     new_key = app is not None and bool(app["signer"]) and app["signer"] != info.signer
-    if promote_source and new_key:
-        if existing is not None and existing["role"] in ("pending", "candidate"):
-            raise SourceError("Сначала проверьте новую подпись и повторите смену источника")
-        if db.rejected_apk(c, shelf.id, info.package, digest):
-            raise SourceError("Эта сборка уже была отклонена. Выберите другой источник")
-        allow_older = True
-    if existing is not None and not available(cfg, shelf, existing):
+    missing = existing is not None and not available(cfg, shelf, existing)
+    rejected = db.rejected_apk(c, shelf.id, info.package, digest) if existing is None or promote_source and new_key else False
+    if core is not None:
+        action = core.apk_action(roles, info.version_code, existing["role"] if existing is not None else None, missing,
+                                 (promote_source, new_key, allow_older, rejected))
+    else:
+        switch_key = promote_source and new_key
+        allow_older = allow_older or switch_key
+        action = "store"
+        if switch_key and existing is not None and existing["role"] in ("pending", "candidate"):
+            action = "confirm"
+        elif switch_key and rejected:
+            action = "rejected"
+        elif missing:
+            action = "repair"
+        elif (existing is not None or rejected or
+              not allow_older and "current" in roles and info.version_code <= roles["current"]):
+            action = "same"
+        elif new_key and "pending" in roles:
+            if not allow_older:
+                action = "same"
+            elif "candidate" in roles:
+                action = "busy"
+    if action == "confirm":
+        raise SourceError("Сначала проверьте новую подпись и повторите смену источника")
+    if action == "rejected":
+        raise SourceError("Эта сборка уже была отклонена. Выберите другой источник")
+    if action == "repair":
         if (existing["size"] != size or existing["signer"] != info.signer
                 or not db.ANDROID_DIR_RE.fullmatch(existing["dir"])):
             raise apk.ApkError("Файл не соответствует записи APK")
@@ -141,14 +163,10 @@ def store_apk(env, c, shelf: db.Shelf, path: Path, *, source: str, source_ref: s
         db.set_status(c, shelf.id, info.package, "ok")
         db.set_checked(c, shelf.id, info.package, now, "restored")
         return info.package, "restored"
-    if (existing is not None or db.rejected_apk(c, shelf.id, info.package, digest)
-            or not allow_older and "current" in roles and info.version_code <= roles["current"]):
+    if action == "same":
         return info.package, "same"
-    if new_key and "pending" in roles:
-        if not allow_older:
-            return info.package, "same"
-        if "candidate" in roles:
-            raise apk.ApkError("Сначала выберите, какой из двух APK оставить для проверки подписи")
+    if action == "busy":
+        raise apk.ApkError("Сначала выберите, какой из двух APK оставить для проверки подписи")
     rotation = signature.rotation(app["signer"], info.signer) if app is not None else 0
     free = env.disk_free(jobs._archive(cfg))
     if free - size < jobs.RESERVE:
@@ -280,16 +298,20 @@ def _download(env, c, shelf: db.Shelf, source: str, ref: str, work: Path, *, exp
             if want and (found := info.package) != want:
                 # сверяли подпись и карточку этого пакета, а пришёл другой — не на полку
                 raise apk.ApkError(f"в файле приложение {found}, а в {SOURCE_NAMES[source]} — {want}")
-            expected, signer_from, notice = got.expected_signer, "", ""
-            if source == "apkpure":
-                expected, signer_from, notice = (reference, "rustore", "") if reference else ("", "", NOT_VERIFIED)
-            elif source == "appgallery" or source in fdroid_index.REPOSITORIES:
+            compare = source == "appgallery" or source in fdroid_index.REPOSITORIES
+            if compare:
                 try:
                     reference = env.sources.rustore_signature(want)
                 except SourceError:  # метка — подсказка, не защита: RuStore не ответил — без неё
                     reference = None
-                if reference and info.signer != reference:
-                    notice = SIGNER_DIFFERS
+            if core is not None:
+                expected, signer_from, notice = core.apk_reference(
+                    source, compare, got.expected_signer, info.signer, reference, NOT_VERIFIED, SIGNER_DIFFERS)
+            elif source == "apkpure":
+                expected, signer_from, notice = (reference, "rustore", "") if reference else ("", "", NOT_VERIFIED)
+            else:
+                expected, signer_from = got.expected_signer, ""
+                notice = SIGNER_DIFFERS if compare and reference and info.signer != reference else ""
             source_ref = got.ref or ref
             if source_ref != ref:
                 # У AppGallery исходный ID позволяет сохранить страницу, даже если API вернул только пакет.
@@ -394,11 +416,18 @@ def _publish_check(env, c, shelf, app, work, latest, account, *, force, retry_sp
         pending is not None and (pending["source"], pending["version_code"]) == (app["source"], latest.version_code)
         or db.rejected_code(c, shelf.id, pkg, app["source"], latest.version_code))
     missing = current is not None and not available(env.cfg, shelf, current)
-    if not missing and not force and known is not None and (latest.version_code is not None and latest.version_code <= known
-                                            or latest.version_code is None and not latest.changed or decided):
+    skip_split = not retry_split and bool(split_mark) and app["source_etag"] == split_mark
+    if core is not None:
+        action = core.apk_check(known, latest.version_code, latest.changed, bool(decided), missing, force, skip_split)
+    elif not missing and not force and known is not None and (latest.version_code is not None and latest.version_code <= known
+                                                             or latest.version_code is None and not latest.changed or decided):
+        action = "same"
+    else:
+        action = "split" if not force and known is not None and skip_split else "fetch"
+    if action == "same":
         result = "same"
         note = _notice(app["last_error"])  # не скачивали — сверку с RuStore не повторяли
-    elif not force and not retry_split and known is not None and split_mark and app["source_etag"] == split_mark:
+    elif action == "split":
         result, note = "same", SPLIT_UPDATE
     else:
         try:
@@ -488,6 +517,8 @@ def check_all(env, c, work: Path) -> str:
 def app_failed(c, shelf_id: int, package: str, e: Exception, now: str) -> None:
     """Ошибка — у карточки. Есть текущая версия — приложение остаётся «ok» со строкой ошибки и итогом проверки error:
     ставить можно, повторит ночь или «Проверить обновление»."""
+    if core is not None:
+        return core.failure_android(c, db, shelf_id, package, describe(e), NOTICES, now)
     app = db.get_app(c, shelf_id, package)
     if app is None:
         return
@@ -511,22 +542,31 @@ def _copy_to_public(env, c, shelf: db.Shelf, package: str, payload: dict, work: 
         _space(env)
         with store.tx(c):
             user = people.get_user(c, source.user_id) if source is not None and source.user_id is not None else None
-            if shelf.user_id is not None or user is None or user.role != people.OWNER:
+            owner = user is not None and user.role == people.OWNER
+            original = db.get_app(c, source_id, package) if owner and shelf.user_id is None else None
+            listed = original is not None and db.current_version(c, source_id, package) is not None
+            if core is not None:
+                error = core.copy_guard(shelf.user_id is None, owner, listed, bool(original and original["paid"]))
+                if error:
+                    raise SourceError(error)
+            elif shelf.user_id is not None or not owner:
                 raise SourceError("Копировать в публичную можно только с полки владельца")
-            original = db.get_app(c, source_id, package)
-            if original is None or db.current_version(c, source_id, package) is None:
+            elif not listed:
                 raise SourceError("Приложение больше не доступно на полке владельца")
-            if original["paid"]:
+            elif original["paid"]:
                 raise SourceError("Купленное в Google Play нельзя добавлять на публичную полку")
             plan = db.copy_preview(c, source, shelf, package)
             chosen = set(payload.get("digests", ()))
             versions = db.copy_selection(plan, chosen)
-            if (not chosen or plan["snapshot"] != payload.get("snapshot")
-                    or {v["sha256"] for v in versions} != chosen):
-                raise SourceError("Версии изменились — откройте сравнение на личной полке и подтвердите заново")
             target = plan["target"]
-            signer = db.copy_signer(plan, versions)
-            if sum(v["signer"] != signer for v in versions) > 1:
+            signer = db.copy_signer(plan, versions) if versions else ""
+            confirmed = plan["snapshot"] == payload.get("snapshot")
+            if core is not None:
+                if error := core.copy_checked(versions, chosen, confirmed, signer):
+                    raise SourceError(error)
+            elif not chosen or not confirmed or {v["sha256"] for v in versions} != chosen:
+                raise SourceError("Версии изменились — откройте сравнение на личной полке и подтвердите заново")
+            elif sum(v["signer"] != signer for v in versions) > 1:
                 raise SourceError("Можно скопировать только один APK с другой подписью за раз. Измените выбор")
             if target is None:
                 db.put_app(c, shelf.id, package, original["name"], original["source"], original["source_ref"], env.now(),
@@ -746,22 +786,28 @@ def recover(c, now: str) -> None:
     """После перезапуска appshelf-web (его tmp/web уже очищен): прерванные задания — снова в очередь, загрузки,
     чей файл пропал вместе с tmp, — ошибка с просьбой загрузить заново и у карточки (иначе «скачивается…» навсегда)."""
     with store.tx(c):
-        for row in c.execute("SELECT id, payload FROM android_jobs WHERE status='running'").fetchall():
-            payload = db.job_payload(row)
-            if payload.get("interrupted"):
-                db.finish_job(c, row["id"], "error", now, "Загрузка дважды прервана. Проверьте APK и повторите вручную")
-            else:
-                payload["interrupted"] = True
-                c.execute("UPDATE android_jobs SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
-        db.requeue_running(c)
+        if core is not None:
+            core.recover_android(c, db, now)
+        else:
+            for row in c.execute("SELECT id, payload FROM android_jobs WHERE status='running'").fetchall():
+                payload = db.job_payload(row)
+                if payload.get("interrupted"):
+                    db.finish_job(c, row["id"], "error", now, "Загрузка дважды прервана. Проверьте APK и повторите вручную")
+                else:
+                    payload["interrupted"] = True
+                    c.execute("UPDATE android_jobs SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
+            db.requeue_running(c)
     for job in c.execute("SELECT id, shelf_id, package, payload FROM android_jobs "
                          "WHERE kind='upload' AND status='queued'").fetchall():
-        try:
-            payload = json.loads(job["payload"] or "{}")
-            path = payload.get("path") if isinstance(payload, dict) else None
-            available = isinstance(path, str) and bool(path) and Path(path).is_file()
-        except (ValueError, OSError):
-            available = False
+        if core is not None:
+            available = core.upload_available(job["payload"] or "{}", True)
+        else:
+            try:
+                payload = json.loads(job["payload"] or "{}")
+                path = payload.get("path") if isinstance(payload, dict) else None
+                available = isinstance(path, str) and bool(path) and Path(path).is_file()
+            except (ValueError, OSError):
+                available = False
         if not available:
             with store.tx(c):
                 db.finish_job(c, job["id"], "error", now, UPLOAD_LOST)

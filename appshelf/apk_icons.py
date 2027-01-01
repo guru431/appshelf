@@ -9,6 +9,7 @@ from xml.etree import ElementTree as ET
 import resvg_py
 
 from . import apk
+from ._native import core
 
 SIZE = 192
 MAX_NODES = 256
@@ -18,6 +19,8 @@ MAX_CHUNKS = 100_000  # чанки ResTable_type, просмотренные п�
 
 
 def _tree(raw):
+    if core is not None:
+        return core.pkg_drawable_tree(raw, apk.Ref, MAX_NODES, MAX_SVG)
     if struct.unpack_from("<H", raw)[0] != 3:
         raise ValueError("not compiled XML")
     strings, stack, root, nodes = [], [], None, 0
@@ -86,6 +89,17 @@ def render_icon(archive, name, table=None, budget=None):
     resources, pool, types = table
     if budget is None:
         budget = icon_budget()
+    if core is not None:
+        def load(info):
+            if info.filename.endswith(apk.RASTER):
+                png = apk._largest(archive, [info.filename])
+                if png is None:
+                    raise ValueError("invalid drawable bitmap")
+                return png
+            return _tree(apk.read_member(archive, info, apk.ICON_MAX))
+
+        svg = core.pkg_drawable_svg(archive, name, table, budget, load, apk.Ref, (SIZE, MAX_SVG))
+        return resvg_py.svg_to_bytes(svg_string=svg, width=SIZE, height=SIZE, skip_system_fonts=True)
     found, built = {}, {}  # id → значения ресурса; файл → (узел, его доля SVG)
 
     def spend(kind, amount=1):

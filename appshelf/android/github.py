@@ -11,6 +11,7 @@ import urllib.parse
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
+from .._native import core
 from .net import FetchError, Http, SourceError, join_link, safe_project_path
 
 API = "https://api.github.com"
@@ -37,6 +38,8 @@ class GithubApp:
 
 def parse_ref(text: str) -> str:
     """owner/repo либо страница репозитория/выпуска → owner/repo; чужой адрес или неверное имя → пустая строка."""
+    if core is not None:
+        return core.src_repository("github", text)
     text = text.strip()
     if "://" in text:
         try:
@@ -80,6 +83,11 @@ def info(http: Http, ref: str, *, wait=lambda: None) -> GithubApp:
     except _RateLimited:
         return _html_info(http, ref, wait)
     try:
+        if core is not None:
+            row = core.src_release("github", ref, d)
+            if row is None:
+                raise SourceError(NO_APK)
+            return GithubApp(ref, ref.rsplit("/", 1)[1], *row)
         if not isinstance(d, dict) or not isinstance(d["assets"], list) or not isinstance(d["tag_name"], str):
             raise ValueError
         if d.get("draft") or d.get("prerelease") or not d["tag_name"]:
@@ -105,7 +113,7 @@ def info(http: Http, ref: str, *, wait=lambda: None) -> GithubApp:
                          mark=_mark(d["tag_name"], a["browser_download_url"]) +
                               f"|{release_id}:{asset_id}:{a.get('updated_at') or ''}",
                          whats_new=d.get("body") if isinstance(d.get("body"), str) else "")
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         raise SourceError(UNKNOWN) from None
 
 
@@ -116,6 +124,8 @@ def _mark(tag, url):
 
 def compare_marks(stored, current):
     # Keep the last API identity across an HTML fallback, so a later re-upload remains detectable.
+    if core is not None:
+        return core.src_marks(stored, current)
     if stored.startswith("github:") and stored.partition("|")[0] == current.partition("|")[0]:
         if "|" not in current or "|" not in stored:
             return (current if "|" in current else stored), False
@@ -125,6 +135,8 @@ def compare_marks(stored, current):
 def _asset_url(url, ref: str) -> bool:
     if not isinstance(url, str):
         return False
+    if core is not None:
+        return core.src_owned(url, "github.com", (f"/{ref}/releases/download/",), False)
     try:
         u = urllib.parse.urlsplit(url)
         prefix = f"/{ref}/releases/download/"
@@ -136,6 +148,8 @@ def _asset_url(url, ref: str) -> bool:
 
 
 def _rank(name: str) -> int | None:
+    if core is not None:
+        return core.src_rank(name)
     text = name.lower()
     if not text.endswith(".apk") or any(v in text for v in ("x86", "x64", "amd64", "split", "config.", "debug", "unsigned")):
         return None
@@ -187,6 +201,11 @@ def _html_info(http: Http, ref: str, wait) -> GithubApp:
     raw_tag = urllib.parse.urlsplit(fragment).path[len(prefix):]
     wait()
     assets = _page(http, fragment)
+    if core is not None:
+        row = core.src_html_release(ref, raw_tag, [join_link(fragment, href) for href in assets.links])
+        if row is None:
+            raise SourceError(NO_APK)
+        return GithubApp(ref, ref.rsplit("/", 1)[1], *row)
     candidates = []
     for href in assets.links:
         url = join_link(fragment, href)
@@ -209,6 +228,8 @@ def _html_info(http: Http, ref: str, wait) -> GithubApp:
 
 
 def _fragment_url(url: str, prefix: str) -> bool:
+    if core is not None:
+        return core.src_owned(url, "github.com", (prefix,), True)
     try:
         u = urllib.parse.urlsplit(url)
         return (u.scheme == "https" and u.hostname == "github.com" and u.port in (None, 443)

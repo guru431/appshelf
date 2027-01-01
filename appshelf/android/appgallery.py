@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import ipa
+from .._native import core
 from .net import Http, SourceError
 
 HOST = "store-drru.hispace.dbankcloud.ru"   # APPSHELF_APPGALLERY_HOST — другой хост того же API
@@ -43,6 +44,14 @@ def info(http: Http, host: str, package: str) -> AgApp:
     resp = http.form(f"https://{host}/hwmarket/api/clientApi", {
         "method": "client.updateCheck", "pkgInfo": pkg_info, "deviceSpecParams": DEVICE, "serviceCountry": COUNTRY},
         headers=HEADERS)
+    if core is not None:
+        try:
+            row = core.src_gallery(resp, package)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise SourceError(UNKNOWN) from None
+        if row is None:
+            raise SourceError(f"AppGallery не нашёл приложение {package} (зона {COUNTRY})")
+        return AgApp(*row)
     if not isinstance(resp, dict) or resp.get("rtnCode") != 0 or not isinstance(resp.get("list"), list):
         raise SourceError(UNKNOWN)
     rec = next((r for r in resp["list"] if isinstance(r, dict) and r.get("package") == package), None)
@@ -60,10 +69,15 @@ def info(http: Http, host: str, package: str) -> AgApp:
 
 def package_of(http: Http, app_id: str) -> str:
     """ID со страницы → пакет: appdl/<ID> ведёт на …/<пакет>.<число>.apk, неизвестный ID — на главную."""
-    m = FILE_RE.search(http.head(APPDL + app_id).url.split("?")[0])
-    if m is None:
+    url = http.head(APPDL + app_id).url
+    if core is not None:
+        package = core.src_gallery_package(url)
+    else:
+        m = FILE_RE.search(url.split("?")[0])
+        package = m.group(1) if m else None
+    if package is None:
         raise SourceError(f"AppGallery не нашёл приложение {app_id}")
-    return m.group(1)
+    return package
 
 
 def download(http: Http, app: AgApp, dest: Path) -> None:

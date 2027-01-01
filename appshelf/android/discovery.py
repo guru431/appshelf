@@ -8,6 +8,7 @@ from __future__ import annotations
 import urllib.parse
 from html.parser import HTMLParser
 
+from .._native import core
 from ..apk import PACKAGE_RE
 from .net import FetchError, Http, SourceError
 
@@ -25,6 +26,8 @@ def _package(href: str) -> str:
         u = urllib.parse.urlsplit(href)
     except ValueError:
         return ""
+    if core is not None:
+        return core.src_play_link(u.scheme, u.netloc, u.path, u.query)
     if u.scheme and u.scheme != "https" or u.netloc and u.netloc != "play.google.com":
         return ""
     if u.path != "/store/apps/details":

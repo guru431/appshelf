@@ -106,7 +106,19 @@ python -m venv .venv
 
 The fast suite uses temporary databases and simulated services. [Integration tests](docs/guide.md#development) and [screenshot capture](docs/screenshots/README.md#reproduce) run separately.
 
+To run the server with the Rust extension, install a current stable Rust toolchain, Cargo and a linker. Build from the repository root and select the engine before starting Python.
+
+```powershell
+.venv\Scripts\python native\build.py
+$env:APPSHELF_ENGINE = "rust"
+.venv\Scripts\python -m pytest -q
+```
+
+The default `auto` loads the extension when present. Set `APPSHELF_ENGINE=python` to run the compatibility implementation. See [deployment and rollback](docs/guide.md#deploy-and-build).
+
 ## Architecture
+
+The [Rust extension](native/src/lib.rs) runs in the same process as FastAPI. It handles session checks, shelf selection, SQLite operations on the caller's connection, scheduling, store responses, IPA and APK metadata, resumable uploads and recovery checks. Python runs the HTTP server, templates, database transactions and external tools.
 
 ```mermaid
 flowchart LR

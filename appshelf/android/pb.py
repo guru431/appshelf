@@ -2,6 +2,8 @@
 номерам и разбор в {номер: [значения]}. Схем нет: номера полей — в play.py, по заметкам живой проверки."""
 from __future__ import annotations
 
+from .._native import core
+
 MAX_GROUP_DEPTH = 100  # protobuf-java и upb ограничивают вложенность сотней
 
 class PbError(ValueError):
@@ -11,6 +13,8 @@ class PbError(ValueError):
 def varint(n: int) -> bytes:
     if not 0 <= n < 1 << 64:
         raise PbError(f"число вне 0…2**64: {n}")
+    if core is not None:
+        return core.src_varint(n)
     out = bytearray()
     while True:
         b = n & 0x7F
@@ -22,6 +26,11 @@ def varint(n: int) -> bytes:
 
 def encode(fields: list[tuple[int, object]]) -> bytes:
     """int/bool → varint, bytes/str → length-delimited, list — вложенное сообщение; None — поля нет."""
+    if core is not None:
+        try:
+            return core.src_encode(fields)
+        except (ValueError, OverflowError) as e:
+            raise PbError(str(e)) from None
     out = bytearray()
     for num, val in fields:
         if val is None:
@@ -80,6 +89,11 @@ def _skip(data: bytes, p: int, wt: int, num: int, depth: int = 0) -> int:
 
 def decode(data: bytes) -> dict[int, list]:
     """{номер: [значения]}: varint, fixed64 и fixed32 — int, length-delimited — bytes; группы пропускаются."""
+    if core is not None:
+        try:
+            return core.src_decode(data)
+        except ValueError as e:
+            raise PbError(str(e)) from None
     out: dict[int, list] = {}
     p = 0
     while p < len(data):
@@ -111,6 +125,11 @@ def _payload(data: bytes, p: int) -> bytes:
 
 def path(data: bytes, *nums: int) -> list:
     """Все значения последнего поля по пути: на каждом шаге — первое вложенное сообщение; нет поля — []."""
+    if core is not None:
+        try:
+            return core.src_path(data, nums)
+        except ValueError as e:
+            raise PbError(str(e)) from None
     msg = decode(data)
     for num in nums[:-1]:
         vals = msg.get(num)

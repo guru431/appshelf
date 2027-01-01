@@ -13,6 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from ._native import core
 from .safezip import open_zip, read_member
 
 INFO_RE = re.compile(r"^Payload/[^/]+\.app/Info\.plist$")
@@ -54,7 +55,7 @@ def _read_plist(z: zipfile.ZipFile, entry: zipfile.ZipInfo) -> dict:
 def read_info(path: Path) -> IpaInfo:
     with open_zip(path, IpaError) as z:
         names = z.namelist()
-        info_name = next((n for n in names if INFO_RE.match(n)), None)
+        info_name = core.pkg_ipa_plist(names) if core is not None else next((n for n in names if INFO_RE.match(n)), None)
         if info_name is None:
             raise IpaError("в IPA нет Payload/*.app/Info.plist")
         if "iTunesMetadata.plist" not in names:
@@ -63,6 +64,11 @@ def read_info(path: Path) -> IpaInfo:
         info = _read_plist(z, entry)
         meta = _read_plist(z, z.getinfo("iTunesMetadata.plist"))
         y, m, d = entry.date_time[:3]
+    if core is not None:
+        try:
+            return IpaInfo(*core.pkg_ipa_fields(info, meta, (y, m, d)))
+        except ValueError as exc:
+            raise IpaError(str(exc)) from None
     version = str(info.get("CFBundleShortVersionString") or "")
     if not version:
         raise IpaError("в Info.plist нет CFBundleShortVersionString")
@@ -95,6 +101,8 @@ def read_info(path: Path) -> IpaInfo:
 
 def sha256(path: Path) -> str:
     """SHA-256 файла кусками по 1 МБ: IPA бывают в гигабайты."""
+    if core is not None:
+        return core.file_digest(path)
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while chunk := f.read(1 << 20):
@@ -105,10 +113,13 @@ def sha256(path: Path) -> str:
 def extract_icon(path: Path) -> bytes:
     """PNG иконки: iTunesArtwork → самая большая AppIcon*.png (часто CgBI) → нейтральная заглушка."""
     with open_zip(path, IpaError) as z:
-        icons = sorted((entry for entry in z.infolist()
-                        if ICON_RE.fullmatch(entry.filename) and entry.file_size <= MAX_ICON),
-                       key=lambda entry: entry.file_size, reverse=True)
-        candidates = ([z.getinfo("iTunesArtwork")] if "iTunesArtwork" in z.namelist() else []) + icons[:6]
+        if core is not None:
+            candidates = core.pkg_ipa_icons(z.infolist(), MAX_ICON)
+        else:
+            icons = sorted((entry for entry in z.infolist()
+                            if ICON_RE.fullmatch(entry.filename) and entry.file_size <= MAX_ICON),
+                           key=lambda entry: entry.file_size, reverse=True)
+            candidates = ([z.getinfo("iTunesArtwork")] if "iTunesArtwork" in z.namelist() else []) + icons[:6]
         for entry in candidates:
             try:
                 return _to_png(read_member(z, entry, MAX_ICON))
@@ -155,6 +166,14 @@ def _chunk(ctype: bytes, data: bytes) -> bytes:
 
 def _cgbi_to_png(raw: bytes) -> bytes:
     """Apple CgBI → обычный PNG: zlib-заголовок для IDAT, BGRA → RGBA, снять premultiplied alpha."""
+    if core is not None:
+        try:
+            width, height, rgba = core.pkg_cgbi(raw, MAX_ICON_PIXELS)
+        except ValueError as exc:
+            raise IpaError(str(exc)) from None
+        out = io.BytesIO()
+        Image.frombytes("RGBA", (width, height), rgba).save(out, "PNG")
+        return out.getvalue()
     ihdr, idat, pos = b"", bytearray(), 8
     while pos + 8 <= len(raw):
         length, ctype = struct.unpack(">I4s", raw[pos:pos + 8])

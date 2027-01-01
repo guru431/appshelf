@@ -11,7 +11,7 @@ NEW="$R/.incoming"
 OLD="$R/.previous"
 GROUP="${1:-root}"
 ENV_FILE=/etc/appshelf/appshelf.env
-PARTS=(pyproject.toml appshelf deploy ipatool)
+PARTS=(pyproject.toml setup.py appshelf deploy ipatool)
 
 # spec 2026-10-08 §6: без Apple ID владельца новый код не стартует (MigrationError) — не ставим его вовсе
 env_value() {
@@ -72,6 +72,18 @@ if sudo -u www-data test -r "$ENV_FILE"; then
   echo "ОШИБКА: www-data читает $ENV_FILE (PUB_TOKEN): убрать www-data из группы appshelf, /etc/appshelf — 0711" >&2
   exit 1
 fi
+# Собираем до остановки таймера и замены пакета. Каталог Cargo останется в .incoming.
+build_engine() {
+  local engine="${1:-auto}"
+  case "${engine,,}" in
+    python) return 0 ;;
+    auto) if ! command -v cargo >/dev/null; then echo "AppShelf: Python (Cargo не установлен)"; return 0; fi ;;
+    rust) ;;
+    *) echo "APPSHELF_ENGINE: auto, rust или python" >&2; return 1 ;;
+  esac
+  "$R/.venv/bin/python" -I "$NEW/native/build.py"
+}
+build_engine "$(env_value APPSHELF_ENGINE "$ENV_FILE")"
 # ночная проверка (до 4 ч) держит прежний код в памяти и догружает модули лениво: после pip и подмены — смесь версий.
 # Таймер стоит до конца установки, чтобы 04:30 не наступило между проверкой и подменой; пропуск догонит Persistent=true.
 nightly_timer=0
@@ -88,7 +100,8 @@ backup_timer_pending=0
 reinstall_package() {  # из копии: в исходном каталоге pip оставляет build/ и appshelf.egg-info
   local src rc
   src="$(mktemp -d)" || return 1
-  cp -r "$R/pyproject.toml" "$R/appshelf" "$src/" &&
+  { [ ! -f "$R/setup.py" ] || cp "$R/setup.py" "$src/"; } &&
+    cp -r "$R/pyproject.toml" "$R/appshelf" "$src/" &&
     "$R/.venv/bin/pip" install --quiet --root-user-action=ignore --no-deps --force-reinstall "$src"
   rc=$?
   rm -rf "$src"
@@ -309,7 +322,8 @@ fi
 DATA="$(env_value APPSHELF_DATA "$ENV_FILE")"
 old_schema="$(sed -n 's/^SCHEMA_VERSION = \([0-9][0-9]*\)$/\1/p' "$OLD/appshelf/store.py" 2>/dev/null || true)"
 for p in "${PARTS[@]}"; do
-  if [ ! -e "$OLD/$p" ]; then old_schema=''; break; fi
+  # До появления расширения Rust у пакета не было setup.py.
+  if [ "$p" != setup.py ] && [ ! -e "$OLD/$p" ]; then old_schema=''; break; fi
 done
 if [ -n "$old_schema" ] && sudo -u appshelf "$R/.venv/bin/python" -I - "${DATA:-/var/lib/appshelf}/appshelf.db" "$old_schema" <<'PY'
 import sqlite3, sys

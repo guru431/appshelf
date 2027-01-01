@@ -13,6 +13,8 @@ import os
 import secrets
 from pathlib import Path
 
+from ._native import core
+
 COOKIE = "appshelf_auth"
 COOKIE_AGE = 365 * 86400
 KEY_LEN = 32
@@ -58,6 +60,8 @@ def _mac(key: bytes, uid: int, epoch: int, expires: int) -> str:
 def make_entry(key: bytes, user, now: int) -> str:
     """Запись одного человека; она же — cookie браузера, в котором вошёл он один."""
     expires = now + COOKIE_AGE
+    if core is not None:
+        return core.auth_entry(key, user.id, user.epoch, expires)
     return f"{user.id}:{user.epoch}:{expires}:{_mac(key, user.id, user.epoch, expires)}"
 
 
@@ -78,6 +82,8 @@ def _check_entry(key: bytes, entry: str, now: int, get_user):
 def signed_users(key: bytes, value: str, now: int, get_user) -> list[tuple]:
     """Вошедшие люди и их записи — по порядку cookie, то есть по порядку входа. Негодная запись пропускается,
     остальные действуют; у повторившегося человека считается первая годная. get_user(uid) → people.User | None."""
+    if core is not None:
+        return core.signed_users(key, value, now, get_user)
     found, seen = [], set()
     for entry in value.split(SEP):
         user = _check_entry(key, entry, now, get_user)
@@ -91,6 +97,8 @@ def with_user(key: bytes, signed: list[tuple], user, now: int) -> str:
     """Cookie после входа человека: его запись — новая, на месте прежней или в конце; записи остальных — как
     есть, со своим сроком: вход соседа чужой вход не продлевает. signed — из signed_users."""
     fresh = make_entry(key, user, now)
+    if core is not None:
+        return core.edit_session(signed, user.id, fresh)
     entries = [(u.id, e) for u, e in signed]
     if all(uid != user.id for uid, _ in entries):
         entries.append((user.id, fresh))
@@ -99,4 +107,6 @@ def with_user(key: bytes, signed: list[tuple], user, now: int) -> str:
 
 def without_user(signed: list[tuple], uid: int) -> str:
     """Cookie без записи человека; '' — записей не осталось. signed — из signed_users."""
+    if core is not None:
+        return core.edit_session(signed, uid, None)
     return SEP.join(e for u, e in signed if u.id != uid)

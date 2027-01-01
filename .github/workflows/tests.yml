@@ -5,23 +5,41 @@ on: [push, pull_request]
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [python, rust]
+    env:
+      APPSHELF_ENGINE: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"   # как на сервере (Debian 13)
       - run: pip install -e ".[test]"
+      - if: matrix.engine == 'rust'
+        run: |
+          cargo fmt --manifest-path native/Cargo.toml --check
+          cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path native/Cargo.toml --no-run
+          timeout 30 cargo test --locked --manifest-path native/Cargo.toml
+          python native/build.py
+          pip install --no-deps --force-reinstall .
+          python -I -c "from appshelf._native import core; assert core.API_VERSION == 1"
       - run: pytest -q
       - run: pytest -q -m integration tests/test_deploy.py tests/test_integrity.py tests/test_web_android_public.py
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      APPSHELF_ENGINE: rust
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - run: pip install -e ".[test,fourpda]"
+      - run: python native/build.py
       - run: google-chrome --version
       - run: pytest -q -n 2 -m browser
   # Настоящие AOSP apksig, JDK и age из того же выпуска Debian, что на сервере.

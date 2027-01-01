@@ -8,7 +8,7 @@ set -euo pipefail
 D="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -f "$D/.env" ]; then set -a; . "$D/.env"; set +a; fi
 : "${APPSHELF_SSH:?нет APPSHELF_SSH=user@host в .env (образец — .env.example)}"
-PARTS=(pyproject.toml appshelf deploy ipatool)
+PARTS=(pyproject.toml setup.py appshelf deploy ipatool native)
 if [ -n "$(git -C "$D" status --porcelain -- "${PARTS[@]}")" ]; then
   echo "ОШИБКА: незакоммиченные изменения в ${PARTS[*]} — выкладывается только закоммиченный HEAD" >&2
   exit 1

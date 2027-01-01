@@ -17,6 +17,7 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from .._native import core
 from .. import google, jobs, people, store, webauth
 from ..android import pin
 from ..config import GB, Config
@@ -38,6 +39,8 @@ def origin_of(value):
 
 
 def public_upload(path):
+    if core is not None:
+        return core.public_upload(path)
     return path.startswith("/android/public/uploads") or (
         path.startswith("/android/public/") and path.endswith("/upload"))
 
@@ -109,6 +112,10 @@ class WebCtx:
         if not users:
             return None
         want = self.cookie(request, ACCT_COOKIE)
+        if core is not None:
+            holder, index, active = core.browser_shelves(
+                [u.id for u in users], [(a.id, a.user_id) for a in accounts], want, self.cookie(request, WHO_COOKIE))
+            return users, users[holder], accounts, accounts[index] if index is not None else None, users[active]
         acct = next((a for a in accounts if str(a.id) == want), accounts[0] if accounts else None)
         holder = next(u for u in users if u.id == acct.user_id) if acct is not None else None
         whom = self.cookie(request, WHO_COOKIE)
@@ -156,19 +163,24 @@ class WebCtx:
             ctx.setdefault("relogin", relogin_query(ctx["acct"], here))
         theme = request.cookies.get("theme", "")
         section = request.cookies.get("appshelf_os", "apple")
-        if nav.startswith("a_"):
-            section = "android"
-        elif nav in ("catalog", "history", "blocked"):
-            section = "apple"
         ua = request.headers.get("user-agent", "")
-        device = ("android" if "Android" in ua else
-                  "apple" if any(x in ua for x in ("iPhone", "iPad", "iPod")) else "desktop")
+        users = ctx["users"] or []
+        if core is not None:
+            section, device, ios_other = core.page_device(ua, nav, section, IOS_OTHER_BROWSERS)
+            ctx["labels"] = core.labels([(u.id, u.name) for u in users])
+        else:
+            if nav.startswith("a_"):
+                section = "android"
+            elif nav in ("catalog", "history", "blocked"):
+                section = "apple"
+            device = ("android" if "Android" in ua else
+                      "apple" if any(x in ua for x in ("iPhone", "iPad", "iPod")) else "desktop")
+            ios_other = device == "apple" and any(x in ua for x in IOS_OTHER_BROWSERS)
+            ctx["labels"] = {u.id: (f"№{u.id} · {u.name}" if sum(v.name == u.name for v in users) > 1 else u.name)
+                             for u in users}
         ctx.update(cfg=self.cfg, nav=nav, here=here, theme=theme if theme in THEMES else "",
                    section=section, post_url=lambda path: mutation_url(path, ctx["acct"], ctx["who"], ctx["users"]),
-                   device=device, ios_other=device == "apple" and any(x in ua for x in IOS_OTHER_BROWSERS))
-        users = ctx["users"] or []
-        ctx["labels"] = {u.id: (f"№{u.id} · {u.name}" if sum(v.name == u.name for v in users) > 1 else u.name)
-                         for u in users}
+                   device=device, ios_other=ios_other)
         ctx["iphone"] = "iPhone" in ua
         if ctx.get("cancel") in ("/?os=apple", "/android", "/android/public"):
             ctx["cancel"] = ctx["post_url"](ctx["cancel"])
@@ -186,6 +198,8 @@ class WebCtx:
 def mutation_kind(path: str) -> str:
     """Routes whose target otherwise comes from a shared selection cookie."""
     path = urlsplit(path).path
+    if core is not None:
+        return core.mutation_kind(path)
     if path in ("/", "/api/status", "/history", "/blocked") or path.startswith(("/apps/", "/history/", "/blocked/")):
         return "account"
     if (path in ("/api/android/status", "/android", "/android/public", "/android/public/add",
@@ -196,6 +210,9 @@ def mutation_kind(path: str) -> str:
 
 
 def mutation_url(path: str, acct, who, users=None) -> str:
+    if core is not None:
+        owner = next((u.id for u in users or [] if u.role == people.OWNER), None)
+        return core.mutation_url(path, urlsplit(path).path, acct.id if acct else None, who.id if who else None, owner)
     kind = mutation_kind(path)
     target = acct if kind == "account" else who
     if urlsplit(path).path == "/android/public/add/from-shelf" or public_upload(urlsplit(path).path):
@@ -210,6 +227,8 @@ APP_ID_RE = re.compile(r"^\s*(?:id)?(\d{5,12})\s*$|/id(\d{5,12})(?:[/?#]|$)")
 
 def parse_app_id(ref: str) -> int | None:
     """ID App Store из ввода: 492224193, id492224193 или ссылка apps.apple.com/…/id492224193."""
+    if core is not None and (ref.isascii() or not any(c.isdecimal() and not c.isascii() for c in ref)):
+        return core.parse_app_id(ref)
     m = APP_ID_RE.search(ref.strip())
     return int(m.group(1) or m.group(2)) if m else None
 
@@ -236,8 +255,10 @@ def filter_shelf(apps, request: Request, fresh: set, *, android: bool = False):
                 and (mode != "errors" or a.status in ("error", "nolicense") or a.check_result == "error")
                 and (mode != "active" or a.status in ("queued", "downloading"))
                 and (mode != "pending" or bool(a.pending)))
-    return [a for a in apps if matches(a)], {"q": q, "filter_mode": mode, "source_filter": source,
-                                          "total": total, "filter_options": modes}
+    filtered = (core.filter_shelf(apps, fresh, android, q.casefold(), source, mode, exact)
+                if core is not None else [a for a in apps if matches(a)])
+    return filtered, {"q": q, "filter_mode": mode, "source_filter": source,
+                      "total": total, "filter_options": modes}
 
 
 def back(path: str = "/") -> RedirectResponse:
@@ -246,6 +267,8 @@ def back(path: str = "/") -> RedirectResponse:
 
 def safe_next(target: str) -> str:
     """Только свой путь. Браузер убирает табуляцию и переводы строк до разбора адреса."""
+    if core is not None:
+        return core.safe_next(target)
     if not target.startswith("/") or target.startswith("//") or re.search(r"[\\\x00-\x1f\x7f]", target):
         return "/"
     return target

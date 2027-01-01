@@ -16,6 +16,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
+from .._native import core
 from .. import jobs, notify, people, store, webauth
 from ..android import db as android_db, pin
 from ..ipatool import IpatoolError
@@ -62,6 +63,9 @@ def login_error_text(e: IpatoolError) -> str:
 
 def log_login_error(e: IpatoolError, step: int) -> None:
     """Только известный код и HTTP-статус; ответ Apple может содержать секреты."""
+    if core is not None:
+        print(core.login_log(step, e.error, e.message, LOGIN_ERRORS), file=sys.stderr, flush=True)
+        return
     code = e.error if e.error in LOGIN_ERRORS else "error"
     status = re.search(r"\b(?:HTTP |status=)([1-5][0-9]{2})\b", e.message)
     print(f"appshelf: Apple login step={step} error={code} http={status[1] if status else 'unknown'}",
@@ -126,6 +130,15 @@ def decide(w: WebCtx, c, request: Request, email: str, user_id: int | None) -> I
     """До обращения к Apple: кого пускаем. None — неизвестный Apple ID без права на регистрацию. Apple ID, который
     на сервере есть, пускаем и из «Добавить», чей бы он ни был: его человек не меняется, а после входа добавится
     к вошедшим в этом браузере — так подключают общий Apple ID."""
+    if core is not None:
+        kind, ref = core.apple_intent(c, people, email, user_id, w.cookie(request, INVITE_COOKIE), w.cfg.owner_email)
+        if kind == "known":
+            return Intent(email, account_id=ref, user_id=user_id)
+        if kind == "add":
+            return new_intent(w, email, user_id=ref)
+        if kind == "invite":
+            return new_intent(w, email, invite_id=ref)
+        return new_intent(w, email, owner=True) if kind == "owner" else None
     acct = people.account_by_email(c, email)
     if acct is not None:
         return Intent(email, account_id=acct.id, user_id=user_id)
@@ -150,20 +163,28 @@ def register(w: WebCtx, c, request: Request, intent: Intent, info: dict, now: st
     name, how = str(info.get("name") or intent.email), ""
     try:
         with store.tx(c):
-            if intent.invite_id is not None and not people.invite_active(c, intent.invite_id):
-                raise Refused(INVITE_GONE)
-            if intent.owner and people.owner_exists(c):
-                raise Refused(NOT_REGISTERED)
-            adder = next((u for u, _ in w.signed(c, request) if u.id == intent.user_id), None)
-            if intent.user_id is not None and adder is None:
-                # пока человек добавлял Apple ID, его удалили или погасили его вход («Выйти на всех устройствах»,
-                # «Выйти»): иначе верный код завёл бы участника и вход тому, у кого осталась прежняя cookie
-                raise Refused(SIGNED_OUT)
-            if adder is not None:
-                how = f"добавлен из панели участника {label(c, adder)}"
-            role = people.OWNER if intent.owner else people.MEMBER
-            uid = people.create_user(c, name, role, intent.invite_id, now)
-            aid = people.create_account(c, uid, intent.email, info, intent.device_mac, now, session="none")
+            if core is not None:
+                decision, aid, uid, adder = core.register_apple(
+                    c, people, intent, info, lambda: w.signed(c, request), name, now)
+                if decision != "ok":
+                    raise Refused({"expired": INVITE_GONE, "taken": NOT_REGISTERED, "signed_out": SIGNED_OUT}[decision])
+                if adder is not None:
+                    how = f"добавлен из панели участника {label(c, adder)}"
+            else:
+                if intent.invite_id is not None and not people.invite_active(c, intent.invite_id):
+                    raise Refused(INVITE_GONE)
+                if intent.owner and people.owner_exists(c):
+                    raise Refused(NOT_REGISTERED)
+                adder = next((u for u, _ in w.signed(c, request) if u.id == intent.user_id), None)
+                if intent.user_id is not None and adder is None:
+                    # пока человек добавлял Apple ID, его удалили или погасили его вход («Выйти на всех устройствах»,
+                    # «Выйти»): иначе верный код завёл бы участника и вход тому, у кого осталась прежняя cookie
+                    raise Refused(SIGNED_OUT)
+                if adder is not None:
+                    how = f"добавлен из панели участника {label(c, adder)}"
+                role = people.OWNER if intent.owner else people.MEMBER
+                uid = people.create_user(c, name, role, intent.invite_id, now)
+                aid = people.create_account(c, uid, intent.email, info, intent.device_mac, now, session="none")
     except sqlite3.IntegrityError:  # тот же новый Apple ID успел войти из другого браузера
         raise Refused(TAKEN) from None
     try:

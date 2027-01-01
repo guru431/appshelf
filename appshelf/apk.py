@@ -22,6 +22,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from ._native import core
 from .safezip import open_zip, read_member
 
 ATTRS = {0x01010001: "label", 0x01010002: "icon", 0x0101020c: "minSdkVersion", 0x0101021b: "versionCode",
@@ -72,7 +73,7 @@ class ApkInfo:
     signer: str                # SHA-256 DER сертификата, 64 hex
 
 
-def _open_zip(path: Path) -> zipfile.ZipFile:
+def _open_zip(path: Path):
     return open_zip(path, ApkError, MAX_ENTRIES, MAX_CD)
 
 
@@ -86,17 +87,42 @@ def read_apk(path: Path) -> ApkInfo:
             if z.getinfo("AndroidManifest.xml").file_size > MAX_MANIFEST:
                 raise ApkError("манифест APK слишком большой")
             manifest = read_member(z, "AndroidManifest.xml", MAX_MANIFEST)
-            v1 = sorted(n for n in names if V1_RE.match(n))
-            if v1 and z.getinfo(v1[0]).file_size > MAX_V1:
+            if core is not None:
+                v1, abis = core.pkg_apk_members(names)
+            else:
+                v1 = min((n for n in names if V1_RE.match(n)), default=None)
+                abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2} - {""})
+            if v1 and z.getinfo(v1).file_size > MAX_V1:
                 raise ApkError("файл подписи v1 в APK слишком большой")
-            pkcs7 = read_member(z, v1[0], MAX_V1) if v1 else b""
+            pkcs7 = read_member(z, v1, MAX_V1) if v1 else b""
+            return _apk_info(z.stream, manifest, abis, pkcs7)
     except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, EOFError):
         raise ApkError("файл не APK: это не zip-архив или он повреждён") from None
+
+
+def _apk_info(stream, manifest: bytes, abis: list[str], pkcs7: bytes) -> ApkInfo:
     try:
         tags = _manifest(manifest)
     except (struct.error, IndexError, KeyError, ValueError, UnicodeDecodeError):
         raise ApkError("манифест APK не разбирается") from None
     m, sdk, app = (tags.get(t, {}) for t in ELEMENTS)
+    if core is not None:
+        try:
+            fields = core.pkg_apk_fields(m, sdk, app)
+        except ValueError as exc:
+            raise ApkError(str(exc)) from None
+    else:
+        fields = _apk_fields(m, sdk, app)
+    try:
+        signer = _signer(stream, pkcs7)
+    except (struct.error, IndexError, ValueError):
+        raise ApkError("подпись APK не разбирается") from None
+    if signer is None:
+        raise ApkError("APK без подписи — Android его не поставит")
+    return ApkInfo(*fields, tuple(abis), signer)
+
+
+def _apk_fields(m, sdk, app):
     if m.get("split") or _true(m.get("isFeatureSplit")):
         raise ApkError("это часть набора split APK, а не целое приложение — браузер ставит только целый APK")
     if m.get("requiredSplitTypes") or _true(app.get("isSplitRequired")):
@@ -112,23 +138,9 @@ def read_apk(path: Path) -> ApkInfo:
         raise ApkError("в манифесте неверный versionCodeMajor")
     code = (major << 32) | (code & 0xFFFFFFFF)
     min_sdk = _int(sdk.get("minSdkVersion"), 1)
-    try:
-        signer = _signer(path, pkcs7)
-    except (struct.error, IndexError, ValueError):
-        raise ApkError("подпись APK не разбирается") from None
-    if signer is None:
-        raise ApkError("APK без подписи — Android его не поставит")
     label, name = app.get("label"), m.get("versionName")
-    return ApkInfo(
-        package=package,
-        version_code=code,
-        version_name=name[:100] if isinstance(name, str) else "",
-        min_sdk=min_sdk,
-        target_sdk=_int(sdk.get("targetSdkVersion"), min_sdk),
-        label=label.strip()[:200] if isinstance(label, str) else "",
-        abis=tuple(sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2} - {""})),
-        signer=signer,
-    )
+    return (package, code, name[:100] if isinstance(name, str) else "", min_sdk,
+            _int(sdk.get("targetSdkVersion"), min_sdk), label.strip()[:200] if isinstance(label, str) else "")
 
 
 def verifier_command() -> list[str]:
@@ -151,6 +163,8 @@ class Signature:
     ranges: tuple[tuple[int, int, str], ...] = ()
 
     def rotation(self, old: str, new: str) -> int:
+        if core is not None:
+            return core.pkg_rotation(self.lineage, self.ranges, old, new)
         if not self.lineage or self.lineage[-1][0] != new or (old, True) not in self.lineage[:-1]:
             return 0
         return next((max(28, low) for low, high, cert in self.ranges if cert == new and high >= 28), 0)
@@ -168,6 +182,12 @@ def verify_signature(path: Path) -> Signature:
         raise ApkError("криптографическая проверка APK не пройдена — проверьте файл и установку apksig")
     ranges, lineage = [], []
     invalid = ApkError("APK не содержит ровно одного проверенного подписанта для каждой версии Android")
+    if core is not None:
+        try:
+            lineage, ranges = core.pkg_verifier_result(result.stdout.splitlines())
+        except ValueError:
+            raise invalid from None
+        return Signature(ranges[0][2], tuple(lineage), tuple(ranges))
     for line in result.stdout.splitlines():
         if m := re.fullmatch(r"signer ([0-9]{1,10}) ([0-9]{1,10}) ([0-9a-f]{64})", line):
             ranges.append((int(m[1]), int(m[2]), m[3]))
@@ -196,8 +216,10 @@ def extract_icon(path: Path) -> bytes | None:
     """PNG самой большой ic_launcher из res/mipmap-*, иначе из res/drawable-*; нет или не читается — None."""
     with _open_zip(path) as z:
         names = z.namelist()
-        for pattern in (MIPMAP_RE, DRAWABLE_RE):
-            icon = _largest(z, [n for n in names if pattern.match(n)])
+        groups = core.pkg_launcher_names(names) if core is not None else (
+            [n for n in names if pattern.match(n)] for pattern in (MIPMAP_RE, DRAWABLE_RE))
+        for group in groups:
+            icon = _largest(z, group)
             if icon is not None:
                 return icon
     return None
@@ -208,6 +230,8 @@ def resource_label(path: Path) -> str:
     таблицы или она не разбирается — ""."""
     with _open_zip(path) as z:
         values, _ = _resolve(z, "label")
+    if core is not None:
+        return core.pkg_resource_label(values)
     ranked = sorted(values, key=lambda v: (v[0] != "ru", v[0] != ""))
     return next((s.strip()[:200] for _, _, s in ranked if s.strip()), "")
 
@@ -290,6 +314,8 @@ def _int(v, default: int) -> int:
 
 def _manifest(data: bytes) -> dict[str, dict]:
     """Атрибуты первых <manifest>, <uses-sdk>, <application>: {тег: {имя: str | int | bool | None}}."""
+    if core is not None:
+        return core.pkg_manifest(data, ATTRS, Ref)
     typ, header, _ = struct.unpack_from("<HHI", data, 0)
     if typ != 0x0003:
         raise ValueError("не AXML")
@@ -378,6 +404,8 @@ def _arsc_index(data: bytes) -> tuple[bytes | None, dict[tuple[int, int], list[t
     typ, header = struct.unpack_from("<HH", data, 0)
     if typ != 0x0002:
         raise ValueError("не таблица ресурсов")
+    if core is not None:
+        return core.pkg_resource_types(data, _chunks(data, header, len(data)))
     pool, types = None, {}
     for ctype, chead, start, end in _chunks(data, header, len(data)):
         if ctype == 0x0001 and pool is None:  # пул значений — до пакетов
@@ -392,6 +420,8 @@ def _arsc_index(data: bytes) -> tuple[bytes | None, dict[tuple[int, int], list[t
 
 def _arsc_lookup(data: bytes, pool: bytes | None, chunks, res_id: int) -> list[tuple[str, int, str | int | Ref]]:
     """Значения res_id из чанков его типа (см. _arsc_index): [(язык, плотность, значение)]."""
+    if core is not None:
+        return core.pkg_resource_lookup(data, pool, chunks, res_id, Ref)
     view, out = memoryview(data), []
     for th, ts, te in chunks:
         value = _type_entry(view[ts:te], th, res_id & 0xFFFF)
@@ -407,6 +437,8 @@ def _arsc_lookup(data: bytes, pool: bytes | None, chunks, res_id: int) -> list[t
 def _type_entry(t: bytes, header: int, index: int) -> tuple[int, int] | None:
     """(тип, данные) записи index чанка ResTable_type; записи нет или она составная (стиль, массив) — None.
     Смещения записей: u32, u16 ×4 (FLAG_OFFSET16) или пары (индекс, смещение ×4) (FLAG_SPARSE)."""
+    if core is not None:
+        return core.pkg_type_entry(t, header, index)
     flags = t[9]
     count, entries = struct.unpack_from("<II", t, 12)
     if flags & 0x01:  # пары упорядочены по индексу — двоичный поиск, как в AOSP: перебор шёл бы по всему чанку
@@ -454,9 +486,10 @@ def _len16(b: bytes, p: int) -> tuple[int, int]:
 
 # --- подпись -----------------------------------------------------------------
 
-def _signer(path: Path, pkcs7: bytes) -> str | None:
-    with open(path, "rb") as f:
-        cert = _block_cert(f)
+def _signer(stream, pkcs7: bytes) -> str | None:
+    if core is not None:
+        return core.pkg_signer(stream, pkcs7, MAX_SIG_BLOCK)
+    cert = _block_cert(stream)
     if cert is None and pkcs7:
         cert = _pkcs7_cert(pkcs7)
     return None if cert is None else hashlib.sha256(cert).hexdigest()
@@ -464,6 +497,8 @@ def _signer(path: Path, pkcs7: bytes) -> str | None:
 
 def _block_cert(f) -> bytes | None:
     """Первый сертификат первого подписанта v3, иначе v2; блока подписи нет — None."""
+    if core is not None:
+        return core.pkg_block_cert(f, MAX_SIG_BLOCK)
     size = f.seek(0, 2)
     tail_len = min(size, 0xFFFF + 22)
     f.seek(size - tail_len)
